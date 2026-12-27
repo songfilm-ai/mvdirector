@@ -117,6 +117,12 @@ from mvdirector.planning.planner import (
 )
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.telemetry import PromptEventSink
+from mvdirector.post import (
+    PostAssembleCallable,
+    PostAssembleHook,
+    PostAssembleResult,
+    run_post_assemble_hooks,
+)
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.cross_shot import (
     CrossShotScaleAuditReport,
@@ -131,6 +137,14 @@ from mvdirector.report import AttemptBucketStats, AttemptStatsSummary
 from mvdirector.retry import RetryPolicy
 from mvdirector.review import policy as review_policy
 from mvdirector.store import path_is_file
+from mvdirector.timeline import (
+    Timeline,
+    build_timeline,
+    timeline_is_stale_for,
+    timeline_sidecar_path,
+    video_fingerprint,
+    write_timeline,
+)
 
 __all__ = [
     # types
@@ -171,6 +185,7 @@ __all__ = [
     "check_llm",
     "clean",
     "export_schemas",
+    "export_timeline",
     "edit_plate",
     "generate",
     "generate_draft_grid",
@@ -199,6 +214,7 @@ __all__ = [
     "plan",
     "plan_shots_from_treatment",
     "plan_treatment",
+    "post_assemble",
     "prepare",
     "qc_report",
     "refine_previz",
@@ -3470,6 +3486,11 @@ def assemble(
         project, output or project.output_dir / f"{safe_title}{suffix}.mp4"
     )
     if manifest.mode is ProjectMode.MIX:
+        if project.config.video.emit_timeline:
+            log.info(
+                "video.emit_timeline is ignored in mix mode (declarative timeline export currently "
+                "applies to standard-mode projects)."
+            )
         result = mix_assemble.assemble_mix(
             project,
             manifest,
@@ -3489,6 +3510,124 @@ def assemble(
         )
     project.storage.push()  # the final cut is not referenced by the manifest
     return result
+
+
+def export_timeline(
+    project_dir: ProjectRef,
+    output: Path | None = None,
+    *,
+    force: bool = False,
+    draft: bool = False,
+    width: int | None = None,
+    height: int | None = None,
+    review_mode: ReviewMode | None = None,
+) -> Path:
+    """Export a versioned, framework-independent ``timeline.json`` matching ``mvd assemble``."""
+    project = open_project(project_dir, review_mode, pull=False)
+    manifest = project.load_manifest()
+    analysis: Analysis | None = None
+    with suppress(MVDError):
+        analysis = project.load_analysis()
+    safe_title = _safe_title(manifest.title)
+    suffix = "_draft" if (force or draft) else ""
+    target = output or project.output_dir / f"{safe_title}{suffix}.timeline.json"
+    timeline = build_timeline(
+        project,
+        manifest,
+        analysis,
+        force=force,
+        draft=draft,
+        width=width,
+        height=height,
+    )
+    return write_timeline(timeline, target, project_root=project.root)
+
+
+def post_assemble(
+    project_dir: ProjectRef,
+    *,
+    input_video: Path | None = None,
+    output: Path | None = None,
+    timeline_path: Path | None = None,
+    rebuild_timeline: bool = False,
+    hooks: Sequence[str] | None = None,
+    hook_callables: Sequence[tuple[str, PostAssembleHook | PostAssembleCallable]] = (),
+    options: Mapping[str, Any] | None = None,
+    force: bool = False,
+    draft: bool = False,
+    review_mode: ReviewMode | None = None,
+) -> PostAssembleResult:
+    """Run registered ``mvdirector.post_assemble`` hooks using the exported ``timeline.json``."""
+    from pydantic import ValidationError
+
+    from mvdirector.post import _ensure_inside_root
+
+    project = open_project(project_dir, review_mode, pull=False)
+    manifest = project.load_manifest()
+    analysis: Analysis | None = None
+    with suppress(MVDError):
+        analysis = project.load_analysis()
+    safe_title = _safe_title(manifest.title)
+    suffix = "_draft" if (force or draft) else ""
+    in_video = input_video or (project.output_dir / f"{safe_title}{suffix}.mp4")
+    out_video = output or (project.output_dir / f"{safe_title}{suffix}_post.mp4")
+
+    # Validate input_video confinement & existence before creating or touching timeline sidecars.
+    in_resolved = _ensure_inside_root(project.root, in_video, "input_video")
+    if not path_is_file(in_resolved):
+        raise MVDError(f"Post-assembly input video not found: {in_resolved}")
+
+    def _load_existing_timeline(candidate: Path, label: str) -> tuple[Timeline, Path]:
+        tl_resolved = _ensure_inside_root(project.root, candidate, label)
+        if not path_is_file(tl_resolved):
+            raise ConfigError(f"{label} not found: {tl_resolved}")
+        try:
+            raw_json = tl_resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"Could not read {label} {tl_resolved}: {exc}") from exc
+        try:
+            return Timeline.model_validate_json(raw_json), tl_resolved
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid timeline JSON in {tl_resolved}:\n{exc}") from exc
+
+    if timeline_path is not None:
+        timeline, tl_path = _load_existing_timeline(timeline_path, "timeline_path")
+        if timeline_is_stale_for(timeline, in_resolved):
+            log.warning(
+                "Timeline %s was written for a different render than %s; hooks may misalign.",
+                tl_path,
+                in_resolved,
+            )
+    else:
+        tl_target = timeline_sidecar_path(in_resolved)
+        reuse: tuple[Timeline, Path] | None = None
+        if not rebuild_timeline and path_is_file(tl_target):
+            reuse = _load_existing_timeline(tl_target, "timeline sidecar")
+            if timeline_is_stale_for(reuse[0], in_resolved):
+                log.info("Timeline sidecar %s is stale for %s; rebuilding.", tl_target, in_resolved)
+                reuse = None
+        if reuse is not None:
+            timeline, tl_path = reuse
+        else:
+            timeline = build_timeline(project, manifest, analysis, force=force, draft=draft)
+            timeline = timeline.model_copy(update={"source_video": video_fingerprint(in_resolved)})
+            tl_path = write_timeline(timeline, tl_target, project_root=project.root)
+
+    active_hook_names = (
+        list(hooks) if hooks is not None else list(project.config.plugins.post_assemble)
+    )
+    return run_post_assemble_hooks(
+        project_root=project.root,
+        timeline=timeline,
+        timeline_path=tl_path,
+        input_video=in_resolved,
+        output_video=out_video,
+        manifest=manifest,
+        analysis=analysis,
+        hook_names=active_hook_names,
+        hooks=hook_callables,
+        options=options,
+    )
 
 
 # --- reports ----------------------------------------------------------------------------------
@@ -3579,10 +3718,10 @@ def calibrate(
 
 
 def export_schemas(directory: Path) -> list[Path]:
-    """Write JSON Schemas for manifest.json and analysis.json."""
+    """Write JSON Schemas for manifest.json, analysis.json, and timeline.json."""
     directory.mkdir(parents=True, exist_ok=True)
     written = []
-    for name, model in (("manifest", Manifest), ("analysis", Analysis)):
+    for name, model in (("manifest", Manifest), ("analysis", Analysis), ("timeline", Timeline)):
         path = directory / f"{name}.schema.json"
         path.write_text(json.dumps(model.model_json_schema(), indent=2) + "\n", encoding="utf-8")
         written.append(path)

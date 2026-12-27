@@ -2778,17 +2778,34 @@ def _encode_guarded_aac(
     return pass2
 
 
-def assemble(
+@dataclass(frozen=True)
+class ResolvedAssemblyPlan:
+    """Canonical edit plan shared by ``assemble()`` and declarative ``timeline.json`` export."""
+
+    plans: list[ClipPlan]
+    overlaps: list[tuple[int, str | None]]
+    width: int
+    height: int
+    timeline_rate: Fraction
+    extra_tail_frames: int
+    mix_duration: float | None
+    mix_path: Path | None
+    analysis: Analysis | None
+    assembly_tempo: float | None = None
+
+
+def resolve_assembly_plan(
     project: Project,
     manifest: Manifest,
-    output: Path,
-    force: bool = False,
     *,
+    force: bool = False,
     draft: bool = False,
     width: int | None = None,
     height: int | None = None,
-) -> Path:
-    """Build the final video. Raises NotReadyError unless every shot is ready or ``force``."""
+    analysis: Analysis | None = None,
+    require_mix: bool = False,
+) -> ResolvedAssemblyPlan:
+    """Resolve the exact clip order, intercuts, tail extension, upscales, and xfade overlaps."""
     if (width is None) != (height is None):
         raise ConfigError("Set both width and height together when overriding assembly size.")
     if width is not None and height is not None:
@@ -2802,29 +2819,31 @@ def assemble(
     )
     video_cfg = project.config.video
     timeline_rate = effective_frame_rate(manifest, video_cfg)
-    timescale = mp4_video_track_timescale(timeline_rate)
-    analysis: Analysis | None = None
-    try:
-        analysis = project.load_analysis()
-    except Exception as exc:  # noqa: BLE001
-        if video_cfg.assembly_intercut:
-            log.warning("Skipping assembly intercut: could not load analysis (%s)", exc)
+    resolved_analysis = analysis
+    if resolved_analysis is None:
+        try:
+            resolved_analysis = project.load_analysis()
+        except Exception as exc:  # noqa: BLE001
+            if video_cfg.assembly_intercut:
+                log.warning("Skipping assembly intercut: could not load analysis (%s)", exc)
     assembly_tempo = (
-        analysis.tempo_bpm
-        if analysis is not None and math.isfinite(analysis.tempo_bpm) and analysis.tempo_bpm > 0.0
+        resolved_analysis.tempo_bpm
+        if resolved_analysis is not None
+        and math.isfinite(resolved_analysis.tempo_bpm)
+        and resolved_analysis.tempo_bpm > 0.0
         else None
     )
     assembly_genre = (
-        genre_mod.resolve_genre_name(analysis, project.config.music.genre)
-        if analysis is not None or project.config.music.genre != "auto"
+        genre_mod.resolve_genre_name(resolved_analysis, project.config.music.genre)
+        if resolved_analysis is not None or project.config.music.genre != "auto"
         else None
     )
-    if _will_intercut(video_cfg, manifest, analysis):
+    if _will_intercut(video_cfg, manifest, resolved_analysis):
         before_count = len(plans)
         plans = intercut_plans(
             plans,
             manifest,
-            analysis,
+            resolved_analysis,
             min_intensity=video_cfg.assembly_intercut_min_intensity,
             anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
             fps_rate=timeline_rate,
@@ -2835,7 +2854,75 @@ def assemble(
                 before_count,
                 len(plans),
             )
-    mix = project.input_path(project.config.inputs.mix, "mix")
+    mix: Path | None
+    if require_mix:
+        mix = project.input_path(project.config.inputs.mix, "mix")
+    else:
+        try:
+            mix = project.input_path(project.config.inputs.mix, "mix")
+        except MVDError:
+            mix = None
+
+    active_plans = [p for p in plans if p.frames > 0]
+    if not active_plans:
+        raise MVDError("No shots with frames to assemble.")
+    active_plans, extra_tail_frames, mix_duration = _apply_mix_tail_extension(
+        active_plans, mix, timeline_rate
+    )
+    if not draft:
+        active_plans = _apply_upscaled_sources(active_plans, project, manifest, timeline_rate)
+    overlaps = _compute_xfade_overlaps(
+        active_plans,
+        video_cfg,
+        timeline_rate,
+        assembly_tempo=assembly_tempo,
+        assembly_genre=assembly_genre,
+    )
+    return ResolvedAssemblyPlan(
+        plans=active_plans,
+        overlaps=overlaps,
+        width=out_w,
+        height=out_h,
+        timeline_rate=timeline_rate,
+        extra_tail_frames=extra_tail_frames,
+        mix_duration=mix_duration,
+        mix_path=mix,
+        analysis=resolved_analysis,
+        assembly_tempo=assembly_tempo,
+    )
+
+
+def assemble(
+    project: Project,
+    manifest: Manifest,
+    output: Path,
+    force: bool = False,
+    *,
+    draft: bool = False,
+    width: int | None = None,
+    height: int | None = None,
+) -> Path:
+    """Build the final video. Raises NotReadyError unless every shot is ready or ``force``."""
+    resolved = resolve_assembly_plan(
+        project,
+        manifest,
+        force=force,
+        draft=draft,
+        width=width,
+        height=height,
+        require_mix=True,
+    )
+    active_plans = resolved.plans
+    overlaps = resolved.overlaps
+    out_w, out_h = resolved.width, resolved.height
+    video_cfg = project.config.video
+    timeline_rate = resolved.timeline_rate
+    timescale = mp4_video_track_timescale(timeline_rate)
+    extra_tail_frames = resolved.extra_tail_frames
+    mix_duration = resolved.mix_duration
+    assembly_tempo = resolved.assembly_tempo
+    assert resolved.mix_path is not None
+    mix = resolved.mix_path
     output.parent.mkdir(parents=True, exist_ok=True)
 
     color_lut_vf = color_grade_filter(video_cfg.color_grade, 0.0)
@@ -2856,15 +2943,6 @@ def assemble(
 
     with tempfile.TemporaryDirectory(prefix="mvd_assemble_") as tmp:
         work = Path(tmp)
-        active_plans = [p for p in plans if p.frames > 0]
-        if not active_plans:
-            raise MVDError("No shots with frames to assemble.")
-        active_plans, extra_tail_frames, mix_duration = _apply_mix_tail_extension(
-            active_plans, mix, timeline_rate
-        )
-        if not draft:
-            active_plans = _apply_upscaled_sources(active_plans, project, manifest, timeline_rate)
-
         encoder = media.resolve_video_encoder(video_cfg.encoder)
         encode_args = media.encode_args_for(encoder, draft=draft)
         workers = max(1, min(8, video_cfg.assembly_workers))
@@ -2891,13 +2969,6 @@ def assemble(
                     dedup_mod.HASH_BITS,
                 )
 
-        overlaps = _compute_xfade_overlaps(
-            active_plans,
-            video_cfg,
-            timeline_rate,
-            assembly_tempo=assembly_tempo,
-            assembly_genre=assembly_genre,
-        )
         clips: list[tuple[ClipPlan, Path, int]] = []
         pair_names: list[str | None] = []
         for idx, (plan, (overlap, pair_name)) in enumerate(zip(active_plans, overlaps)):
@@ -3369,5 +3440,21 @@ def assemble(
         _write_duplicate_clips_sidecar(output, duplicate_pairs)
     except OSError as exc:
         log.warning("Could not write duplicate-clip findings for %s: %s", output, exc)
-    log.info("Wrote %s (%d shots)", output, len(plans))
+    if video_cfg.emit_timeline:
+        from pydantic import ValidationError
+
+        from mvdirector.timeline import (
+            build_timeline_from_plan,
+            timeline_sidecar_path,
+            video_fingerprint,
+            write_timeline,
+        )
+
+        try:
+            tl = build_timeline_from_plan(project, manifest, resolved)
+            tl = tl.model_copy(update={"source_video": video_fingerprint(output)})
+            write_timeline(tl, timeline_sidecar_path(output))
+        except (MVDError, OSError, ValidationError) as exc:
+            log.warning("Could not write timeline sidecar for %s: %s", output, exc)
+    log.info("Wrote %s (%d shots)", output, len(active_plans))
     return output

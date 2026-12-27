@@ -1,0 +1,508 @@
+{
+  "$defs": {
+    "ContinuityMode": {
+      "description": "How a shot connects visually to the preceding shot.\n\nInspired by ``afj176/open-cinema-studio`` (``cut`` / ``reframe`` / ``continue``).",
+      "enum": [
+        "cut",
+        "reframe",
+        "continue"
+      ],
+      "title": "ContinuityMode",
+      "type": "string"
+    },
+    "Framing": {
+      "enum": [
+        "close_up",
+        "medium_close",
+        "medium",
+        "wide"
+      ],
+      "title": "Framing",
+      "type": "string"
+    },
+    "ShotType": {
+      "enum": [
+        "lipsync",
+        "performance",
+        "broll"
+      ],
+      "title": "ShotType",
+      "type": "string"
+    },
+    "TimelineAudioTrack": {
+      "additionalProperties": false,
+      "description": "Soundtrack metadata and musical grid shared with downstream post-production tools.",
+      "properties": {
+        "mix_path": {
+          "title": "Mix Path",
+          "type": "string"
+        },
+        "vocals_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Vocals Path"
+        },
+        "tempo_bpm": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tempo Bpm"
+        },
+        "beats": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Beats",
+          "type": "array"
+        },
+        "bars": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Bars",
+          "type": "array"
+        }
+      },
+      "required": [
+        "mix_path"
+      ],
+      "title": "TimelineAudioTrack",
+      "type": "object"
+    },
+    "TimelineClip": {
+      "additionalProperties": false,
+      "description": "One frame-exact clip placement on the assembled timeline.",
+      "properties": {
+        "shot_id": {
+          "title": "Shot Id",
+          "type": "string"
+        },
+        "source_shot_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Shot Id"
+        },
+        "index": {
+          "minimum": 0,
+          "title": "Index",
+          "type": "integer"
+        },
+        "start": {
+          "minimum": 0.0,
+          "title": "Start",
+          "type": "number"
+        },
+        "end": {
+          "exclusiveMinimum": 0.0,
+          "title": "End",
+          "type": "number"
+        },
+        "frames": {
+          "minimum": 1,
+          "title": "Frames",
+          "type": "integer"
+        },
+        "source_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Project-relative POSIX path to the source video clip or still image.",
+          "title": "Source Path"
+        },
+        "is_video": {
+          "default": true,
+          "title": "Is Video",
+          "type": "boolean"
+        },
+        "in_point_seconds": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "In Point Seconds",
+          "type": "number"
+        },
+        "sync_delay_seconds": {
+          "default": 0.0,
+          "title": "Sync Delay Seconds",
+          "type": "number"
+        },
+        "drop_first_frame": {
+          "default": false,
+          "title": "Drop First Frame",
+          "type": "boolean"
+        },
+        "tail_handle_seconds": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Tail Handle Seconds",
+          "type": "number"
+        },
+        "continuity": {
+          "$ref": "#/$defs/ContinuityMode",
+          "default": "cut"
+        },
+        "shot_type": {
+          "$ref": "#/$defs/ShotType",
+          "default": "performance"
+        },
+        "framing": {
+          "$ref": "#/$defs/Framing",
+          "default": "medium"
+        },
+        "section": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Section"
+        },
+        "setting": {
+          "default": "",
+          "title": "Setting",
+          "type": "string"
+        },
+        "intensity": {
+          "default": 0.5,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Intensity",
+          "type": "number"
+        },
+        "lyrics": {
+          "default": "",
+          "title": "Lyrics",
+          "type": "string"
+        },
+        "composited_surface": {
+          "anyOf": [
+            {
+              "enum": [
+                "screen",
+                "mirror",
+                "sign"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Composited Surface"
+        },
+        "transition_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimelineTransition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "shot_id",
+        "index",
+        "start",
+        "end",
+        "frames"
+      ],
+      "title": "TimelineClip",
+      "type": "object"
+    },
+    "TimelineLook": {
+      "additionalProperties": false,
+      "description": "Project-wide color, grain, and aspect finishing settings.",
+      "properties": {
+        "color_grade": {
+          "default": "none",
+          "title": "Color Grade",
+          "type": "string"
+        },
+        "film_grain": {
+          "default": 0.0,
+          "maximum": 25.0,
+          "minimum": 0.0,
+          "title": "Film Grain",
+          "type": "number"
+        },
+        "paper_grain": {
+          "default": 0.0,
+          "maximum": 25.0,
+          "minimum": 0.0,
+          "title": "Paper Grain",
+          "type": "number"
+        },
+        "letterbox_aspect": {
+          "default": "none",
+          "title": "Letterbox Aspect",
+          "type": "string"
+        },
+        "live_action_color_match": {
+          "default": true,
+          "title": "Live Action Color Match",
+          "type": "boolean"
+        }
+      },
+      "title": "TimelineLook",
+      "type": "object"
+    },
+    "TimelineOverlay": {
+      "additionalProperties": false,
+      "description": "Declarative overlay, motion-graphic, or reserved compositing surface time window.",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "title",
+            "lyric_callout",
+            "hud",
+            "composited_surface",
+            "atmosphere",
+            "custom"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "start": {
+          "minimum": 0.0,
+          "title": "Start",
+          "type": "number"
+        },
+        "end": {
+          "minimum": 0.0,
+          "title": "End",
+          "type": "number"
+        },
+        "shot_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Shot Id"
+        },
+        "surface": {
+          "anyOf": [
+            {
+              "enum": [
+                "screen",
+                "mirror",
+                "sign"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Surface"
+        },
+        "text": {
+          "default": "",
+          "title": "Text",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "start",
+        "end"
+      ],
+      "title": "TimelineOverlay",
+      "type": "object"
+    },
+    "TimelineSourceVideo": {
+      "additionalProperties": false,
+      "description": "Fingerprint of the rendered video a timeline describes (size + modification time).",
+      "properties": {
+        "size_bytes": {
+          "minimum": 0,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "mtime_ns": {
+          "minimum": 0,
+          "title": "Mtime Ns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size_bytes",
+        "mtime_ns"
+      ],
+      "title": "TimelineSourceVideo",
+      "type": "object"
+    },
+    "TimelineTransition": {
+      "additionalProperties": false,
+      "description": "Transition joining the preceding clip into this clip.",
+      "properties": {
+        "kind": {
+          "description": "Transition kind (e.g. 'blend', 'whip', 'flash').",
+          "minLength": 1,
+          "title": "Kind",
+          "type": "string"
+        },
+        "duration_seconds": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Duration Seconds",
+          "type": "number"
+        },
+        "overlap_frames": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Overlap Frames",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "TimelineTransition",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Versioned declarative timeline emitted between video generation and post-production.",
+  "properties": {
+    "schema_version": {
+      "default": 1,
+      "minimum": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "title": {
+      "title": "Title",
+      "type": "string"
+    },
+    "width": {
+      "minimum": 64,
+      "title": "Width",
+      "type": "integer"
+    },
+    "height": {
+      "minimum": 64,
+      "title": "Height",
+      "type": "integer"
+    },
+    "fps": {
+      "minimum": 1,
+      "title": "Fps",
+      "type": "integer"
+    },
+    "fps_rational": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Fps Rational"
+    },
+    "duration": {
+      "minimum": 0.0,
+      "title": "Duration",
+      "type": "number"
+    },
+    "total_frames": {
+      "minimum": 0,
+      "title": "Total Frames",
+      "type": "integer"
+    },
+    "look": {
+      "$ref": "#/$defs/TimelineLook"
+    },
+    "audio": {
+      "$ref": "#/$defs/TimelineAudioTrack"
+    },
+    "clips": {
+      "items": {
+        "$ref": "#/$defs/TimelineClip"
+      },
+      "title": "Clips",
+      "type": "array"
+    },
+    "overlays": {
+      "items": {
+        "$ref": "#/$defs/TimelineOverlay"
+      },
+      "title": "Overlays",
+      "type": "array"
+    },
+    "source_video": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TimelineSourceVideo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Size/mtime of the render this timeline was written for. `mvd post` rebuilds a sidecar whose fingerprint no longer matches the input video."
+    }
+  },
+  "required": [
+    "title",
+    "width",
+    "height",
+    "fps",
+    "duration",
+    "total_frames",
+    "audio"
+  ],
+  "title": "Timeline",
+  "type": "object"
+}

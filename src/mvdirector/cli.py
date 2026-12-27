@@ -2174,6 +2174,82 @@ def assemble(
     sidecar = mix_assemble.chapters_sidecar_path(result)
     if sidecar.is_file():
         typer.echo(f"Wrote {sidecar}")
+    from mvdirector.timeline import timeline_sidecar_path
+
+    tl_sidecar = timeline_sidecar_path(result)
+    if tl_sidecar.is_file():
+        typer.echo(f"Wrote {tl_sidecar}")
+
+
+@app.command()
+def timeline(
+    project_dir: Path = ProjectDir,
+    output: Path | None = typer.Option(
+        None, help="Output JSON path. Defaults to output/<title>.timeline.json."
+    ),
+    force: bool = typer.Option(False, help="Export a draft timeline even if shots are unfinished."),
+    draft: bool = typer.Option(False, "--draft", help="Use draft resolution and ignore upscales."),
+    width: int | None = typer.Option(None, help="Override timeline width (even, 64-8192)."),
+    height: int | None = typer.Option(None, help="Override timeline height (even, 64-8192)."),
+    review_mode: ReviewMode = ModeOption,
+) -> None:
+    """Export a versioned, framework-independent declarative timeline.json."""
+    try:
+        written = api.export_timeline(
+            project_dir,
+            output,
+            force=force,
+            draft=draft,
+            width=width,
+            height=height,
+            review_mode=review_mode,
+        )
+    except MVDError as exc:
+        raise _fail(exc) from exc
+    typer.echo(f"Wrote {written}")
+
+
+@app.command()
+def post(
+    project_dir: Path = ProjectDir,
+    input_video: Path | None = typer.Option(
+        None, "--input", help="Assembled video to post-process (defaults to output/<title>.mp4)."
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", help="Output video path (defaults to output/<title>_post.mp4)."
+    ),
+    timeline_path: Path | None = typer.Option(
+        None, "--timeline", help="Existing timeline.json to pass to post hooks."
+    ),
+    rebuild_timeline: bool = typer.Option(
+        False,
+        "--rebuild-timeline",
+        help="Rebuild and overwrite an existing timeline.json sidecar before running hooks.",
+    ),
+    hook: list[str] = typer.Option(
+        [], "--hook", help="Registered mvdirector.post_assemble plugin name(s) to run in order."
+    ),
+    force: bool = typer.Option(False, help="Allow exporting a draft timeline when unfinished."),
+    draft: bool = typer.Option(False, "--draft", help="Target the _draft assembled output."),
+    review_mode: ReviewMode = ModeOption,
+) -> None:
+    """Run registered post-assembly hooks over an assembled video and declarative timeline.json."""
+    try:
+        res = api.post_assemble(
+            project_dir,
+            input_video=input_video,
+            output=output,
+            timeline_path=timeline_path,
+            rebuild_timeline=rebuild_timeline,
+            hooks=hook or None,
+            force=force,
+            draft=draft,
+            review_mode=review_mode,
+        )
+    except MVDError as exc:
+        raise _fail(exc) from exc
+    ran = ", ".join(res.hooks_run) if res.hooks_run else "none (passthrough)"
+    typer.echo(f"Wrote {res.output_video} (hooks: {ran}; timeline: {res.timeline_path})")
 
 
 @app.command("audio-qc")

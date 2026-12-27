@@ -889,6 +889,14 @@ class VideoConfig(_Section):
             "untouched)."
         ),
     )
+    emit_timeline: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Write a versioned declarative '<output>.timeline.json' sidecar during assembly for "
+            "downstream post-production hooks and external compositors."
+        ),
+    )
     driving_video_retime: bool = Field(
         default=True,
         description=(
@@ -2781,21 +2789,29 @@ class PluginsConfig(_Section):
             "(entry-point group mvdirector.clip_selectors)."
         ),
     )
+    post_assemble: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Ordered post-assembly hook plugins run by `mvd post` "
+            "(entry-point group mvdirector.post_assemble)."
+        ),
+    )
 
-    @field_validator("qc_checks")
+    @field_validator("qc_checks", "post_assemble")
     @classmethod
-    def _validate_qc_checks(cls, value: list[str]) -> list[str]:
+    def _validate_qc_checks(cls, value: list[str], info: ValidationInfo) -> list[str]:
         from mvdirector.plugins import validate_plugin_name
 
+        field_label = f"{info.field_name} plugin"
         validated: list[str] = []
         seen: set[str] = set()
         for name in value:
             try:
-                clean = validate_plugin_name(name, label="qc_checks plugin")
+                clean = validate_plugin_name(name, label=field_label)
             except ConfigError as exc:
                 raise ValueError(str(exc)) from exc
             if clean in seen:
-                raise ValueError(f"Duplicate plugin name {clean!r} in plugins.qc_checks.")
+                raise ValueError(f"Duplicate plugin name {clean!r} in plugins.{info.field_name}.")
             seen.add(clean)
             validated.append(clean)
         return validated

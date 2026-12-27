@@ -18,11 +18,15 @@ from mvdirector.generation.runner import load_templates
 from mvdirector.models import MANIFEST_SCHEMA_VERSION, Analysis, AssetKind, Manifest
 from mvdirector.planning.planner import build_manifest
 from mvdirector.project import Project
+from mvdirector.timeline import Timeline
 
 ROOT = Path(__file__).parent.parent
 
 
-@pytest.mark.parametrize(("name", "model"), [("manifest", Manifest), ("analysis", Analysis)])
+@pytest.mark.parametrize(
+    ("name", "model"),
+    [("manifest", Manifest), ("analysis", Analysis), ("timeline", Timeline)],
+)
 def test_committed_schema_matches_model(name, model):
     committed = json.loads((ROOT / "schemas" / f"{name}.schema.json").read_text())
     assert committed == model.model_json_schema(), "Run `mvd schema schemas` and commit the result."

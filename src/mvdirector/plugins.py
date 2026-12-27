@@ -25,6 +25,7 @@ QC_TIEBREAKERS_GROUP = "mvdirector.qc_tiebreakers"
 AUDIO_CONDITIONERS_GROUP = "mvdirector.audio_conditioners"
 PACING_GROUP = "mvdirector.pacing"
 CLIP_SELECTORS_GROUP = "mvdirector.clip_selectors"
+POST_ASSEMBLE_GROUP = "mvdirector.post_assemble"
 
 ALLOWED_GROUPS: frozenset[str] = frozenset(
     {
@@ -33,6 +34,7 @@ ALLOWED_GROUPS: frozenset[str] = frozenset(
         AUDIO_CONDITIONERS_GROUP,
         PACING_GROUP,
         CLIP_SELECTORS_GROUP,
+        POST_ASSEMBLE_GROUP,
     }
 )
 
