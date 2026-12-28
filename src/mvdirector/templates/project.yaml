@@ -179,6 +179,9 @@ qc:
   lipsync_backend: mediapipe     # mediapipe (Apache-2.0, CPU) | stable_syncnet (LatentSync OpenRAIL++ + MediaPipe)
   on_missing_dependency: fail    # fail (recommended) | skip
   # image: and video: thresholds are listed in the README; calibrate them on your own clips.
+  # image:
+  #   hand_crop_check: false     # opt-in 100% native-res hand-crop VLM anatomy trace
+  #   hand_crop_hard: false      # advisory (weight 0) by default until calibrated; true = hard fail
 
 retry:
   max_attempts: 4

@@ -378,7 +378,7 @@
             }
           ],
           "default": null,
-          "description": "Start of the outro's final decaying energy tail, held as one uncut shot.",
+          "description": "Start of the outro's final decaying energy tail.",
           "title": "Tail Start"
         },
         "word_spans": {

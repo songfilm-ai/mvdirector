@@ -20,11 +20,35 @@ from pydantic import Field
 
 from mvdirector.errors import ConfigError, MVDError
 from mvdirector.models import Analysis, Manifest, StrictModel
-from mvdirector.plugins import POST_ASSEMBLE_GROUP, load_plugin, validate_plugin_name
+from mvdirector.plugins import (
+    POST_ASSEMBLE_GROUP,
+    list_plugins,
+    load_plugin,
+    validate_plugin_name,
+)
 from mvdirector.store import path_is_file
 from mvdirector.timeline import Timeline
 
 log = logging.getLogger(__name__)
+
+BUILTIN_POST_ASSEMBLE_HOOK_NAMES: frozenset[str] = frozenset(
+    {"framing_overlays", "device_transitions"}
+)
+
+
+def _load_post_assemble_hook(name: str) -> Any:
+    """Resolve a registered post_assemble entry point, falling back to built-in hooks."""
+    if name in list_plugins(POST_ASSEMBLE_GROUP):
+        return load_plugin(POST_ASSEMBLE_GROUP, name)
+    if name == "framing_overlays":
+        from mvdirector.framing_post import framing_overlays_hook
+
+        return framing_overlays_hook
+    if name == "device_transitions":
+        from mvdirector.framing_post import device_transitions_hook
+
+        return device_transitions_hook
+    return load_plugin(POST_ASSEMBLE_GROUP, name)
 
 
 @dataclass(frozen=True)
@@ -144,7 +168,7 @@ def run_post_assemble_hooks(
         if clean in seen_names:
             raise ConfigError(f"Duplicate post_assemble hook name {clean!r}.")
         seen_names.add(clean)
-        loaded = load_plugin(POST_ASSEMBLE_GROUP, clean)
+        loaded = _load_post_assemble_hook(clean)
         chain.append((clean, _normalize_hook(clean, loaded)))
     for name, fn in hooks:
         clean = validate_plugin_name(name, label="post_assemble hook")

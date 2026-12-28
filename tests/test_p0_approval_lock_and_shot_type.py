@@ -474,10 +474,11 @@ def test_runner_blocks_weak_lipsync_cutaway_rescue_on_approved_still(
     assert len(shot.still.attempts) == 1
 
 
-def test_unapproved_unlocked_lead_vocal_lipsync_still_uses_cutaway_guard(
-    project: Project, tmp_path: Path, sample_png: bytes
+@pytest.mark.parametrize("max_workers", [1, 2])
+def test_unapproved_unlocked_lead_vocal_lipsync_uses_cutaway_in_broll_mode(
+    project: Project, tmp_path: Path, sample_png: bytes, max_workers: int
 ) -> None:
-    """Unapproved autopilot lead-vocal shots preserve c59bef6 cutaway guard (never closed mouth)."""
+    """Unapproved autopilot lead-vocal shots convert to BROLL when lipsync_fallback_mode='broll'."""
     mouth_fail = QCReport(
         passed=False,
         score=0.35,
@@ -502,9 +503,9 @@ def test_unapproved_unlocked_lead_vocal_lipsync_still_uses_cutaway_guard(
         sample_png,
         [shot],
         video_reports=[mouth_fail, mouth_fail, pass_qc],
-        lipsync_fallback_mode="performance",
+        lipsync_fallback_mode="broll",
         max_attempts=2,
-        max_workers=1,
+        max_workers=max_workers,
     )
     runner.run([AssetKind.STILL, AssetKind.VIDEO], shot_ids=["s001"])
 
@@ -512,6 +513,66 @@ def test_unapproved_unlocked_lead_vocal_lipsync_still_uses_cutaway_guard(
     assert shot.fallback_from is ShotType.LIPSYNC
     assert shot.video.status is AssetStatus.PASSED
     assert shot.video.attempts[-1].rendered_shot_type is ShotType.BROLL
+
+
+@pytest.mark.parametrize("max_workers", [1, 2])
+@pytest.mark.parametrize(
+    ("fallback_mode", "max_broll_share"),
+    [
+        ("performance", None),
+        ("performance", 0.0),
+        ("broll", 0.0),
+    ],
+)
+def test_unapproved_lead_vocal_lipsync_respects_performance_fallback_mode(
+    project: Project,
+    tmp_path: Path,
+    sample_png: bytes,
+    max_workers: int,
+    fallback_mode: str,
+    max_broll_share: float | None,
+) -> None:
+    """Unapproved Autopilot lead-vocal shots fall back to PERFORMANCE, never BROLL (SF-56)."""
+    mouth_fail = QCReport(
+        passed=False,
+        score=0.35,
+        checks=[
+            CheckResult(name="vision_spec", status=CheckStatus.FAILED, score=0.40, hard=True),
+            CheckResult(name="lipsync", status=CheckStatus.FAILED, score=0.10, hard=True),
+        ],
+    )
+    pass_qc = QCReport(passed=True, score=0.90, checks=[])
+    shot = _make_shot(
+        "s001",
+        0,
+        0.0,
+        3.0,
+        still_approved=False,
+        user_locked_type=False,
+        attempts_allowed=2,
+    )
+    project.config.planning.max_broll_share = max_broll_share
+    _, runner = _setup_runner_project(
+        project,
+        tmp_path,
+        sample_png,
+        [shot],
+        video_reports=[mouth_fail, mouth_fail, pass_qc],
+        lipsync_fallback_mode=fallback_mode,
+        max_attempts=2,
+        max_workers=max_workers,
+    )
+    runner.run([AssetKind.STILL, AssetKind.VIDEO], shot_ids=["s001"])
+
+    assert shot.type is ShotType.PERFORMANCE
+    assert shot.fallback_from is ShotType.LIPSYNC
+    assert shot.lock_mouth is True
+    assert shot.singers == []
+    assert shot.character == "lead"
+    assert shot.still.status is AssetStatus.PASSED
+    assert len(shot.still.attempts) == 1
+    assert shot.video.status is AssetStatus.PASSED
+    assert shot.video.attempts[-1].rendered_shot_type is ShotType.PERFORMANCE
 
 
 def test_direct_conversion_helpers_refuse_locked_shots(
@@ -668,7 +729,7 @@ def test_build_suggested_rescue_edge_cases_without_best_or_conversion_workflows(
     hint = runner._build_suggested_rescue(shot, AssetKind.VIDEO, shot.video, best=None)
     assert hint is not None
     assert "keep_best_take" not in hint.suggested_options
-    assert hint.recommended in hint.suggested_options
+    assert hint.recommended == "switch_to_performance"
 
     # With no non-lipsync conversion workflows configured, no conversion was blocked.
     runner._router = None

@@ -484,6 +484,22 @@ def is_vision_unverified_check(check: CheckResult) -> bool:
     return check.metrics.get("vision_unverified", 0.0) >= 0.5
 
 
+def is_advisory_check(check: CheckResult) -> bool:
+    """True when a non-hard check is purely advisory and never blocks passing."""
+    if check.hard:
+        return False
+    if check.name == "lipsync":
+        return True
+    return (
+        check.score is None
+        or isinstance(check.score, bool)
+        or not math.isfinite(check.score)
+        or isinstance(check.weight, bool)
+        or not math.isfinite(check.weight)
+        or check.weight <= 0.0
+    )
+
+
 def is_vision_unretryable_failure(qc: QCReport | None) -> bool:
     """True when every hard failure is a vision check the run's disabled judge cannot verify.
 
@@ -974,7 +990,7 @@ def is_conditioning_or_structural_failure(qc: QCReport | None, kind: AssetKind) 
     if kind is AssetKind.VIDEO and is_background_drift_failure(qc):
         return True
     for check in qc.failed_checks:
-        if is_vision_unverified_check(check):
+        if is_vision_unverified_check(check) or is_advisory_check(check):
             continue
         if check.metrics.get("conditioning_defect", 0.0) >= 0.5:
             return True
@@ -992,6 +1008,7 @@ _PROMPT_FAILURE_CHECKS = frozenset(
         "face_present",
         "face_presence",
         "lipsync",
+        "lipsync_still_readiness",
         "motion_smoothness",
         "color_exposure_drift",
         "mouth_leak",
@@ -1001,7 +1018,9 @@ _PROMPT_FAILURE_CHECKS = frozenset(
 
 def _is_prompt_failure_check(check: CheckResult) -> bool:
     """True when a failed check is best fixed by rewriting the prompt before new seeds."""
-    if is_vision_unverified_check(check):
+    if is_vision_unverified_check(check) or is_advisory_check(check):
+        return False
+    if not check.hard and check.weight <= 0.0:
         return False
     if check.name in _PROMPT_FAILURE_CHECKS:
         return True
@@ -1793,16 +1812,17 @@ class RetryPolicy:
             if a.number > state.strategy_reset_through
         ]
         last_report = next((a.qc for a in reversed(prior) if a.qc is not None), None)
-        issues = (
+        actionable_checks = (
             [
-                f"{c.name}: {c.detail}" if c.detail else c.name
+                c
                 for c in last_report.failed_checks
-                if not is_vision_unverified_check(c)
+                if not is_vision_unverified_check(c) and not is_advisory_check(c)
             ]
             if last_report
             else []
         )
-        hints = list(last_report.fix_hints) if last_report else []
+        issues = [f"{c.name}: {c.detail}" if c.detail else c.name for c in actionable_checks]
+        hints = [c.fix_hint.strip() for c in actionable_checks if c.fix_hint and c.fix_hint.strip()]
         if _has_actionable_director_note(state.director_note):
             assert state.director_note is not None
             hints = [state.director_note.strip(), *hints]
