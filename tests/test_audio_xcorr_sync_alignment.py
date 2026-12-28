@@ -693,26 +693,6 @@ def test_remote_executor_backward_compatibility_and_calibration_telemetry_filter
             qc_check_plugins: Any,
             compiled: Any = None,
         ) -> RemoteVideoQCResult:
-            del (
-                path,
-                shot,
-                manifest,
-                audio_slice,
-                reference_image,
-                reference_images,
-                expected_size,
-                prev_tail_frames,
-                beat_times,
-                preroll_seconds,
-                tempo_bpm,
-                genre,
-                margin,
-                effective_pass,
-                qc_config,
-                video_config,
-                qc_check_plugins,
-                compiled,
-            )
             self.called = True
             return RemoteVideoQCResult(checks=ok)
 
@@ -981,45 +961,32 @@ def test_assemble_and_runner_block_untrusted_mediapipe_sync_delay_and_clamp_hand
     assert timing_neg.in_point == pytest.approx(0.0)
 
 
-@needs_ffmpeg
-@pytest.mark.parametrize("outputs_audio", [True, False])
-def test_runner_forwards_profile_outputs_audio_to_video_qc(
-    project: Project, tmp_path: Path, sample_png: bytes, outputs_audio: bool
-) -> None:
-    """ShotRunner passes profile.capabilities.outputs_audio through to VideoQC.evaluate."""
-    ref = _synthetic_vocal(duration=2.5)
-    sf.write(
-        project.path(project.config.inputs.vocals or "inputs/vocals.wav"),
-        ref.astype(np.float32),
-        SR,
-    )
-    sf.write(project.path(project.config.inputs.mix), ref.astype(np.float32), SR)
-
-    clip_bytes = _mux_video_with_audio(
-        tmp_path / f"gen_{outputs_audio}.mp4",
-        _shift_waveform(ref, 3) if outputs_audio else None,
-        duration=2.5,
-    ).read_bytes()
-
-    bindings_raw = {
-        "workflow": "av_test.json",
-        "inputs": {
-            "image": [{"node": "1", "field": "image"}],
-            "audio": [{"node": "3", "field": "audio"}],
-            "prompt": [{"node": "2", "field": "prompt"}],
-            "seed": [{"node": "2", "field": "seed"}],
-            "length": [{"node": "2", "field": "length"}],
-        },
-        "output": {"node": "9", "extensions": [".mp4"]},
-        "profile": {
-            "capabilities": {
-                "modality": "video",
-                "inputs": ["single_still", "audio_stem"],
-                "outputs_audio": outputs_audio,
-            }
-        },
+def _make_av_profile(
+    *, outputs_audio: bool, vae_offset_seconds: float | None = None
+) -> tuple[WorkflowTemplate, ResolvedProfile]:
+    profile_cfg: dict[str, Any] = {
+        "capabilities": {
+            "modality": "video",
+            "inputs": ["single_still", "audio_stem"],
+            "outputs_audio": outputs_audio,
+        }
     }
-    bindings = WorkflowBindings.model_validate(bindings_raw)
+    if vae_offset_seconds is not None:
+        profile_cfg["temporal"] = {"audio_vae_offset_seconds": vae_offset_seconds}
+    bindings = WorkflowBindings.model_validate(
+        {
+            "workflow": "av_test.json",
+            "inputs": {
+                "image": [{"node": "1", "field": "image"}],
+                "audio": [{"node": "3", "field": "audio"}],
+                "prompt": [{"node": "2", "field": "prompt"}],
+                "seed": [{"node": "2", "field": "seed"}],
+                "length": [{"node": "2", "field": "length"}],
+            },
+            "output": {"node": "9", "extensions": [".mp4"]},
+            "profile": profile_cfg,
+        }
+    )
     graph = {
         "1": {"class_type": "LoadImage", "inputs": {"image": ""}},
         "2": {"class_type": "Sampler", "inputs": {"prompt": "", "seed": 0, "length": 60}},
@@ -1030,27 +997,36 @@ def test_runner_forwards_profile_outputs_audio_to_video_qc(
     prof = ResolvedProfile(
         profile_id="lipsync", template=tpl, metadata=tpl.effective_profile(profile_id="lipsync")
     )
+    return tpl, prof
 
+
+def _run_lipsync_attempt(
+    project: Project,
+    sample_png: bytes,
+    clip_bytes: bytes,
+    shot: Shot,
+    *,
+    outputs_audio: bool,
+    vae_offset_seconds: float | None = None,
+) -> tuple[ShotRunner, list[bool], list[Path]]:
+    """Run one lip-sync video attempt through ShotRunner and capture QC inputs."""
+    tpl, prof = _make_av_profile(outputs_audio=outputs_audio, vae_offset_seconds=vae_offset_seconds)
     still_rel = "assets/stills/s001_a01.png"
     still_path = project.path(still_rel)
     still_path.parent.mkdir(parents=True, exist_ok=True)
     still_path.write_bytes(sample_png)
-
-    shot = _lipsync_shot(duration=2.0, head_handle=0.25, tail_handle=0.25)
     shot.still = AssetState(
         status=AssetStatus.PASSED,
         selected_attempt=1,
         attempts_allowed=3,
         attempts=[
-            Attempt(
-                number=1, strategy=RetryStrategy.INITIAL, seed=1, prompt="still", path=still_rel
-            )
+            Attempt(number=1, strategy=RetryStrategy.INITIAL, seed=1, prompt="s", path=still_rel)
         ],
     )
     shot.video = AssetState(attempts_allowed=3)
     manifest = Manifest(
-        title="Runner Wiring",
-        duration=2.5,
+        title="Runner Sync Test",
+        duration=max(shot.audio_slice.end, shot.end),
         fps=FPS,
         visual_bible=VisualBible(style="cinema", palette="warm", lighting="soft"),
         shots=[shot],
@@ -1060,12 +1036,16 @@ def test_runner_forwards_profile_outputs_audio_to_video_qc(
     project.save_manifest(manifest)
 
     seen_outputs_audio: list[bool] = []
-    real_vqc = VideoQC(project.config.qc, project.config.video, None, None, None)
+    seen_qc_slices: list[Path] = []
+    delegate = VideoQC(project.config.qc, project.config.video, None, None, None)
 
     class _SpyVideoQC:
-        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
-            seen_outputs_audio.append(bool(kwargs.get("outputs_audio")))
-            return real_vqc.evaluate(*args, **kwargs)
+        def evaluate(
+            self, path: Path, sh: Shot, mf: Manifest, audio_slice: Path, *a: Any, **kw: Any
+        ) -> QCReport:
+            seen_outputs_audio.append(bool(kw.get("outputs_audio")))
+            seen_qc_slices.append(audio_slice)
+            return delegate.evaluate(path, sh, mf, audio_slice, *a, **kw)
 
     fake = FakeComfy(png=sample_png, mp4=clip_bytes)
     router = ProfileRouter(
@@ -1085,18 +1065,149 @@ def test_runner_forwards_profile_outputs_audio_to_video_qc(
         RunBudget(5),
         router=router,
     )
-    runner.run([AssetKind.VIDEO], shot_ids=["s001"])
+    runner.run([AssetKind.VIDEO], shot_ids=[shot.id])
+    return runner, seen_outputs_audio, seen_qc_slices
 
+
+@needs_ffmpeg
+@pytest.mark.parametrize("outputs_audio", [True, False])
+def test_runner_forwards_profile_outputs_audio_to_video_qc(
+    project: Project, tmp_path: Path, sample_png: bytes, outputs_audio: bool
+) -> None:
+    """ShotRunner passes profile.capabilities.outputs_audio through to VideoQC.evaluate."""
+    ref = _synthetic_vocal(duration=2.5)
+    sf.write(
+        project.path(project.config.inputs.vocals or "inputs/vocals.wav"),
+        ref.astype(np.float32),
+        SR,
+    )
+    sf.write(project.path(project.config.inputs.mix), ref.astype(np.float32), SR)
+    clip_bytes = _mux_video_with_audio(
+        tmp_path / f"gen_{outputs_audio}.mp4",
+        _shift_waveform(ref, 3) if outputs_audio else None,
+        duration=2.5,
+    ).read_bytes()
+    shot = _lipsync_shot(duration=2.0, head_handle=0.25, tail_handle=0.25)
+    runner, seen_outputs_audio, _ = _run_lipsync_attempt(
+        project, sample_png, clip_bytes, shot, outputs_audio=outputs_audio
+    )
     assert shot.type is ShotType.LIPSYNC
     assert seen_outputs_audio == [outputs_audio]
-    assert shot.video.attempts
+    assert not project.path("assets/audio_slices/s001.qc.wav").exists()
     attempt = shot.video.attempts[0]
-    if outputs_audio:
-        assert attempt.sync_delay_seconds == pytest.approx(3.0 / FPS, abs=0.005)
-    else:
-        assert attempt.sync_delay_seconds == 0.0
-    # Manifest roundtrip preserves numeric metrics cleanly under StrictModel.
-    reloaded = Manifest.model_validate(json.loads(manifest.model_dump_json()))
+    expected = (3.0 / FPS) if outputs_audio else 0.0
+    assert attempt.sync_delay_seconds == pytest.approx(expected, abs=0.005)
+    reloaded = Manifest.model_validate(json.loads(runner._manifest.model_dump_json()))
     assert reloaded.shots[0].video.attempts[0].sync_delay_seconds == pytest.approx(
         attempt.sync_delay_seconds
+    )
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(
+    ("vae_offset", "shift_frames"),
+    [(0.046, 0), (0.046, 4), (-0.05, 0), (-0.05, 4)],
+)
+def test_runner_qc_audio_slice_ignores_vae_offset_for_zero_and_shifted_clips(
+    project: Project, tmp_path: Path, sample_png: bytes, vae_offset: float, shift_frames: int
+) -> None:
+    """QC scores against an unshifted master slice so audio_vae_offset_seconds never biases lag."""
+    master_vocal = _synthetic_vocal(duration=4.0, sr=SR)
+    sf.write(
+        project.path(project.config.inputs.vocals or "inputs/vocals.wav"),
+        master_vocal.astype(np.float32),
+        SR,
+    )
+    sf.write(project.path(project.config.inputs.mix), master_vocal.astype(np.float32), SR)
+
+    slice_start, slice_end = 0.25, 2.75
+    s0, s1 = int(round(slice_start * SR)), int(round(slice_end * SR))
+    clip_bytes = _mux_video_with_audio(
+        tmp_path / f"vae_{vae_offset:+.3f}_s{shift_frames}.mp4",
+        _shift_waveform(master_vocal[s0:s1], shift_frames),
+        duration=slice_end - slice_start,
+    ).read_bytes()
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.50,
+        end=2.50,
+        type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s001.wav", start=slice_start, end=slice_end, head_handle=0.25
+        ),
+        num_frames=60,
+    )
+    runner, _, seen_qc_slices = _run_lipsync_attempt(
+        project,
+        sample_png,
+        clip_bytes,
+        shot,
+        outputs_audio=True,
+        vae_offset_seconds=vae_offset,
+    )
+    qc_slice = project.path("assets/audio_slices/s001.qc.wav")
+    gen_stamp = json.loads(project.path("assets/audio_slices/s001.wav.json").read_text())
+    qc_stamp = json.loads(qc_slice.with_name(f"{qc_slice.name}.json").read_text())
+    assert seen_qc_slices == [qc_slice]
+    assert gen_stamp["vae_offset"] == pytest.approx(vae_offset)
+    assert qc_stamp["vae_offset"] == 0.0 and qc_stamp["mirror_pad"] is False
+    assert runner._ensure_qc_audio_slice(shot) == qc_slice
+
+    expected_delay = shift_frames / float(FPS)
+    attempt = shot.video.attempts[0]
+    assert attempt.sync_delay_seconds == pytest.approx(expected_delay, abs=0.005)
+    timing = assemble.clip_timing(shot, attempt, None, sync_delay_compensation=True)
+    assert timing.sync_delay == pytest.approx(expected_delay, abs=0.005)
+
+
+@pytest.mark.parametrize("bpm", [120.0, 140.0])
+def test_measure_audio_xcorr_rejects_rhythmic_vocoder_without_inflating_confidence(
+    bpm: float,
+) -> None:
+    """Strictly rhythmic phase-incoherent vocoder vocals are rejected with low confidence."""
+    beat_s = 60.0 / bpm
+    onsets = tuple((round(0.25 + k * beat_s, 4), 0.16, 0.90) for k in range(int(3.6 / beat_s)))
+    ref = _synthetic_vocal(duration=4.0, seed=41, onsets=onsets)
+    vocoder = _randomize_stft_phase(ref, seed=42)
+    res = lipsync.measure_audio_xcorr(vocoder, ref, SR, max_lag_seconds=0.25)
+    assert res.accepted is False
+    assert res.confidence < lipsync.DEFAULT_AUDIO_XCORR_MIN_CONFIDENCE
+    if res.confidence > 0.0:
+        assert abs(res.lag_seconds) <= 0.03
+
+
+def test_envelope_xcorr_rejects_out_of_window_shifts_and_preserves_boundary() -> None:
+    """Out-of-window vocoder shifts (+7/+8/-8f) are rejected while exact ±6f boundary passes."""
+    ref = _synthetic_vocal(duration=4.0, seed=51)
+    for bad_shift in (7, 8, -8):
+        voc_bad = _randomize_stft_phase(_shift_waveform(ref, bad_shift), seed=52 + abs(bad_shift))
+        res_bad = lipsync.measure_audio_xcorr(voc_bad, ref, SR, max_lag_seconds=0.25)
+        assert res_bad.accepted is False, f"out-of-window shift {bad_shift:+d}f must be rejected"
+        assert res_bad.confidence < lipsync.DEFAULT_AUDIO_XCORR_MIN_CONFIDENCE
+
+    for edge_shift in (6, -6):
+        voc_edge = _randomize_stft_phase(
+            _shift_waveform(ref, edge_shift), seed=60 + abs(edge_shift)
+        )
+        res_edge = lipsync.measure_audio_xcorr(voc_edge, ref, SR, max_lag_seconds=0.25)
+        assert res_edge.accepted is True, f"boundary shift {edge_shift:+d}f should be preserved"
+        assert res_edge.method == "envelope"
+        assert res_edge.lag_seconds == pytest.approx(edge_shift / float(FPS), abs=0.015)
+
+
+def test_is_trusted_sync_delay_metrics_validates_legacy_confidence_values() -> None:
+    """Legacy confidence keys must be positive finite non-bool floats to be trusted."""
+    for key in ("sync_confidence", "audio_xcorr_confidence"):
+        for bad_val in (0.0, -0.25, float("nan"), float("inf"), True, False):
+            assert (
+                lipsync.is_trusted_sync_delay_metrics({key: bad_val, "lag_seconds": 0.1}) is False
+            )  # type: ignore[dict-item]
+        assert lipsync.is_trusted_sync_delay_metrics({key: 0.35, "lag_seconds": 0.1}) is True
+    assert (
+        lipsync.is_trusted_sync_delay_metrics(
+            {"audio_xcorr_confidence": 0.0, "sync_confidence": 0.35}
+        )
+        is True
     )

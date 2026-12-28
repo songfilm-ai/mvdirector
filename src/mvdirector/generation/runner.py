@@ -8032,7 +8032,7 @@ class ShotRunner:
                     path,
                     shot,
                     self._manifest,
-                    self._ensure_audio_slice(shot, profile=profile),
+                    self._ensure_qc_audio_slice(shot, profile=profile),
                     identity,
                     reference_image=reference_image,
                     extra_references=extra_references or None,
@@ -8080,7 +8080,7 @@ class ShotRunner:
             log.warning("%s: skipping pre-escalation lip-sync tie-breaker (%s)", shot.id, reason)
             return prior_report
         try:
-            audio_slice = self._ensure_audio_slice(shot, profile=profile)
+            audio_slice = self._ensure_qc_audio_slice(shot, profile=profile)
         except (MediaToolError, ConfigError, OSError) as exc:
             log.debug("%s: tie-breaker skipped (audio slice unavailable: %s)", shot.id, exc)
             return prior_report
@@ -9319,13 +9319,10 @@ class ShotRunner:
                 merged.append([a, b])
         return [(round(a, 4), round(b, 4)) for a, b in merged if b - a >= 0.01]
 
-    def _ensure_audio_slice(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> Path:
-        """The shot's audio slice, cut again whenever its timing or its source audio changed.
-
-        A sidecar next to the slice records what it was cut from. A slice left over from an
-        earlier plan (other start and end), or from another mix, is not reused: it would feed
-        the lip-sync workflow and the lip-sync check audio from the wrong part of the song.
-        """
+    def _resolve_audio_slice_params(
+        self, shot: Shot, *, profile: ResolvedProfile | None = None
+    ) -> tuple[Path, Path | None, ConfigError | None, list[tuple[float, float]], float, float]:
+        """Resolve slice path, source audio, mute spans, VAE offset, and target duration."""
         path = self._project.path(shot.audio_slice.path)
         inputs, source = (
             self._project.config.inputs,
@@ -9352,13 +9349,12 @@ class ShotRunner:
             )
         chosen_rel = inputs.vocals if use_vocals else inputs.mix
         chosen_label = "vocals" if use_vocals else "mix"
+        source_path: Path | None = None
+        source_err: ConfigError | None = None
         try:
             source_path = self._project.input_path(chosen_rel, chosen_label)
-        except ConfigError:
-            if path.is_file():
-                return path  # the source audio is gone; keep the slice that was already cut
-            raise
-        source_stat = source_path.stat()
+        except ConfigError as exc:
+            source_err = exc
         mute_spans = [] if profile_audio_source == "mix" else self._effective_mute_spans(shot)
         if active_profile is not None:
             is_lipsync = (
@@ -9383,6 +9379,25 @@ class ShotRunner:
             )
             vae_offset = video_cfg.audio_vae_offset_seconds
         target_dur = round(gen_frames / max(gen_fps, 1), 6)
+        return path, source_path, source_err, mute_spans, float(vae_offset), target_dur
+
+    def _ensure_audio_slice(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> Path:
+        """The shot's audio slice, cut again whenever its timing or its source audio changed.
+
+        A sidecar next to the slice records what it was cut from. A slice left over from an
+        earlier plan (other start and end), or from another mix, is not reused: it would feed
+        the lip-sync workflow and the lip-sync check audio from the wrong part of the song.
+        """
+        path, source_path, source_err, mute_spans, vae_offset, target_dur = (
+            self._resolve_audio_slice_params(shot, profile=profile)
+        )
+        if source_path is None:
+            if path.is_file():
+                return path  # the source audio is gone; keep the slice that was already cut
+            assert source_err is not None
+            raise source_err
+        video_cfg = self._project.config.video
+        source_stat = source_path.stat()
         stamp: dict[str, Any] = {
             "source": source_path.name,
             "source_size": source_stat.st_size,
@@ -9426,6 +9441,61 @@ class ShotRunner:
                     media.mute_audio_spans(path, rel_mutes)
                 atomic_write(marker, json.dumps(stamp))
         return path
+
+    def _ensure_qc_audio_slice(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> Path:
+        """Unshifted master-timeline audio slice for video QC and sync-delay estimation.
+
+        Generation slices may be pre-shifted by ``audio_vae_offset_seconds`` so the workflow's
+        output lands on the master timeline. QC must evaluate clips against unshifted master
+        timing (``vae_offset_seconds=0.0``, ``mirror_pad=False``) so 0-lag clips measure 0.0s
+        rather than ``+vae_offset``. When ``abs(vae_offset) <= 1e-6``, reuses ``shot.audio_slice``
+        directly without extra I/O; otherwise caches a stamped ``<stem>.qc.wav`` sidecar.
+        """
+        path, source_path, source_err, mute_spans, vae_offset, _ = self._resolve_audio_slice_params(
+            shot, profile=profile
+        )
+        if abs(vae_offset) <= 1e-6:
+            return self._ensure_audio_slice(shot, profile=profile)
+        qc_path = path.with_name(f"{path.stem}.qc{path.suffix or '.wav'}")
+        if source_path is None:
+            if qc_path.is_file():
+                return qc_path
+            if path.is_file():
+                return path
+            assert source_err is not None
+            raise source_err
+        source_stat = source_path.stat()
+        stamp: dict[str, Any] = {
+            "source": source_path.name,
+            "source_size": source_stat.st_size,
+            "source_mtime_ns": source_stat.st_mtime_ns,
+            "start": round(shot.audio_slice.start, 4),
+            "end": round(shot.audio_slice.end, 4),
+            "vae_offset": 0.0,
+            "mirror_pad": False,
+        }
+        if mute_spans:
+            stamp["mute_spans"] = [list(span) for span in mute_spans]
+        marker = qc_path.with_name(f"{qc_path.name}.json")
+        with self._media_cache_lock:
+            if not qc_path.is_file() or _read_stamp(marker) != stamp:
+                media.prepare_audio_slice(
+                    source_path,
+                    qc_path,
+                    shot.audio_slice.start,
+                    shot.audio_slice.end,
+                    target_duration=None,
+                    vae_offset_seconds=0.0,
+                    mirror_pad=False,
+                )
+                if mute_spans:
+                    rel_mutes = [
+                        (a - shot.audio_slice.start, b - shot.audio_slice.start)
+                        for a, b in mute_spans
+                    ]
+                    media.mute_audio_spans(qc_path, rel_mutes)
+                atomic_write(marker, json.dumps(stamp))
+        return qc_path
 
     def _ensure_conditioning_audio(
         self, shot: Shot, *, profile: ResolvedProfile | None = None

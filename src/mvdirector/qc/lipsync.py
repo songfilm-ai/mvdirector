@@ -64,8 +64,21 @@ def is_trusted_sync_delay_metrics(metrics: Mapping[str, float]) -> bool:
     # Legacy manifests written before sync_delay_source existed: neural sync scorers record
     # sync_confidence and audio xcorr records audio_xcorr_confidence, whereas raw mouth-vs-RMS
     # tracking records only lag_seconds without either confidence metric.
-    if "audio_xcorr_confidence" in metrics or "sync_confidence" in metrics:
-        return True
+    has_legacy_conf = False
+    for key in ("audio_xcorr_confidence", "sync_confidence"):
+        if key not in metrics:
+            continue
+        has_legacy_conf = True
+        raw_conf = metrics[key]
+        if (
+            not isinstance(raw_conf, bool)
+            and isinstance(raw_conf, (int, float))
+            and math.isfinite(float(raw_conf))
+            and float(raw_conf) > 0.0
+        ):
+            return True
+    if has_legacy_conf:
+        return False
     return "lag_seconds" not in metrics
 
 
@@ -386,10 +399,11 @@ def _envelope_xcorr(
     max_lag = min(int(round(max_lag_seconds * env_fs)), length // 2 - 2)
     if max_lag < 1:
         return None
+    scan_max = min(length // 2 - 2, max(max_lag, int(round(2.0 * env_fs))))
 
-    def _lag_curve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        vals = np.zeros(2 * max_lag + 1, dtype=np.float64)
-        for offset, lag in enumerate(range(-max_lag, max_lag + 1)):
+    def _lag_curve(a: np.ndarray, b: np.ndarray, limit: int) -> np.ndarray:
+        vals = np.zeros(2 * limit + 1, dtype=np.float64)
+        for offset, lag in enumerate(range(-limit, limit + 1)):
             u, v = (
                 (a[lag:length], b[: length - lag])
                 if lag >= 0
@@ -400,19 +414,41 @@ def _envelope_xcorr(
             vals[offset] = max(0.0, float(np.dot(u0, v0) / denom)) if denom > 1e-12 else 0.0
         return vals
 
-    curve = _lag_curve(ex, ey)
+    ext_curve = _lag_curve(ex, ey, scan_max)
+    curve = ext_curve[scan_max - max_lag : scan_max + max_lag + 1]
     peak_idx = int(np.argmax(curve))
     best_corr = float(curve[peak_idx])
     best_lag_f = float(peak_idx - max_lag) + _parabolic_offset(curve, peak_idx)
+    outside_left = ext_curve[: scan_max - max_lag]
+    outside_right = ext_curve[scan_max + max_lag + 1 :]
+    outside_best = max(
+        float(np.max(outside_left)) if outside_left.size else 0.0,
+        float(np.max(outside_right)) if outside_right.size else 0.0,
+    )
+    has_higher_outside = outside_best > best_corr + 1e-9
+
     shifts = _decoy_shifts_for(len(ey) / env_fs, max_lag_seconds)
     decoys = [np.roll(ey, int(round(s * env_fs))) for s in shifts] if shifts else [ey[::-1]]
-    decoy_best = max(float(np.max(_lag_curve(ex, d))) for d in decoys)
+    decoy_best = max(float(np.max(_lag_curve(ex, d, max_lag))) for d in decoys)
+    # Include linear far-sidelobe peaks (>= 0.30s from peak) so strictly rhythmic periodic
+    # vocals (e.g. 120-180 BPM) are caught even when clip boundaries reduce circular-roll overlap.
+    best_lag_bins = peak_idx - max_lag
+    far_mask = np.abs(np.arange(-scan_max, scan_max + 1) - best_lag_bins) >= int(
+        round(0.30 * env_fs)
+    )
+    if far_mask.any():
+        decoy_best = max(decoy_best, float(np.max(ext_curve[far_mask])))
     margin = best_corr - decoy_best
-    conf = min(1.0, max(0.0, margin / max(1e-6, 1.0 - decoy_best))) if margin > 0.0 else 0.0
+    raw_conf = min(1.0, max(0.0, margin / max(1e-6, 1.0 - decoy_best))) if margin > 0.0 else 0.0
+    gate_scale = min(1.0, max(0.0, margin) / _AUDIO_XCORR_MIN_ENV_MARGIN) * min(
+        1.0, max(0.0, best_corr) / _AUDIO_XCORR_MIN_ENV_CORR
+    )
+    conf = 0.0 if has_higher_outside else (raw_conf * gate_scale)
     lag_s = max(-max_lag_seconds, min(max_lag_seconds, best_lag_f / env_fs))
     lag_s = 0.0 if abs(lag_s) < 1e-9 else lag_s
     accepted = (
-        best_corr >= _AUDIO_XCORR_MIN_ENV_CORR
+        not has_higher_outside
+        and best_corr >= _AUDIO_XCORR_MIN_ENV_CORR
         and margin >= _AUDIO_XCORR_MIN_ENV_MARGIN
         and conf >= min_confidence
     )
@@ -541,11 +577,14 @@ def measure_audio_xcorr(
         return env_result
     env_conf = env_result.confidence if env_result is not None else 0.0
     z_factor = min(1.0, max(0.0, z_score / _AUDIO_XCORR_MIN_Z_SCORE))
-    diag_conf = max(
-        gcc_conf * z_factor if eff_ratio >= _AUDIO_XCORR_MIN_DECOY_RATIO else 0.0, env_conf
-    )
+    gcc_diag = gcc_conf * z_factor if eff_ratio >= _AUDIO_XCORR_MIN_DECOY_RATIO else 0.0
+    if env_result is not None and env_conf > gcc_diag:
+        diag_lag, diag_conf = env_result.lag_seconds, env_conf
+    else:
+        diag_lag, diag_conf = gcc_lag_s, gcc_diag
+    diag_conf = min(diag_conf, max(0.0, eff_min_conf - 1e-4)) if eff_min_conf > 0.0 else 0.0
     return AudioXcorrMeasurement(
-        lag_seconds=gcc_lag_s,
+        lag_seconds=diag_lag,
         confidence=min(1.0, max(0.0, diag_conf)),
         accepted=False,
         peak_ratio=eff_ratio,
