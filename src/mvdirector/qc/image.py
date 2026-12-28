@@ -1447,7 +1447,7 @@ class ImageQC:
             max_abs_yaw = max(yaw_values)
             base_yaw_cap = self._cfg.lipsync_still_max_yaw_deg
             effective_yaw_cap = (
-                min(45.0, round(base_yaw_cap * 1.35, 1))
+                max(base_yaw_cap, min(45.0, round(base_yaw_cap * 1.35, 1)))
                 if compiled.is_three_quarter
                 else base_yaw_cap
             )
@@ -1465,12 +1465,20 @@ class ImageQC:
                     "Turn the performer's face squarely toward the camera at a near-frontal angle."
                 )
 
+        if not sub_scores:
+            return CheckResult(
+                name="lipsync_still_readiness",
+                status=CheckStatus.SKIPPED,
+                detail="no head-yaw measurement available on mid-phrase still",
+                metrics=metrics,
+            )
+
         return CheckResult(
             name="lipsync_still_readiness",
             status=CheckStatus.FAILED if (mouth_failed or yaw_failed) else CheckStatus.PASSED,
             hard=self._cfg.lipsync_still_readiness_hard,
             weight=0.0,
-            score=round(min(sub_scores), 4) if sub_scores else 1.0,
+            score=round(min(sub_scores), 4),
             detail="; ".join(issues),
             fix_hint=" ".join(hints) if hints else None,
             metrics=metrics,

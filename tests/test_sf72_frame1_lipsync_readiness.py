@@ -27,6 +27,8 @@ from mvdirector.generation.runner import RunBudget, ShotRunner
 from mvdirector.models import (
     Analysis,
     AssetKind,
+    AssetState,
+    Attempt,
     AudioSlice,
     Character,
     CheckResult,
@@ -36,6 +38,8 @@ from mvdirector.models import (
     LyricLine,
     Manifest,
     MouthStateMode,
+    QCReport,
+    RetryStrategy,
     Shot,
     ShotSpec,
     ShotType,
@@ -603,6 +607,22 @@ def test_image_qc_lipsync_still_readiness_advisory_hard_midphrase_yaw_and_bounda
     assert ready_adv.metrics["mouth_open_failed"] == 1.0
     assert ready_adv.metrics["pre_onset_silence_seconds"] == pytest.approx(0.35)
     assert rep_adv.passed is True and llm_adv.calls == 1
+    assert _is_prompt_failure_check(ready_adv) is False
+    # Advisory readiness + unrelated sharpness failure must stay on NEW_SEED (not REWRITE_PROMPT)
+    policy = RetryPolicy(cfg_adv.retry, cfg_adv.seed, llm=None)
+    sharp_fail = CheckResult(name="sharpness", status=CheckStatus.FAILED, hard=False, score=0.0)
+    adv_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                qc=QCReport(passed=False, score=0.4, checks=[sharp_fail, ready_adv]),
+            )
+        ]
+    )
+    assert policy._strategy_for(adv_state) is RetryStrategy.NEW_SEED
 
     # 2. Hard mode (hard=True): open pre-onset mouth hard-fails & skips VLM (zero LLM spend)
     cfg_hard = ProjectConfig()
@@ -616,11 +636,16 @@ def test_image_qc_lipsync_still_readiness_advisory_hard_midphrase_yaw_and_bounda
     assert not rep_hard.passed and rep_hard.has_hard_failure and llm_hard.calls == 0
     assert _is_prompt_failure_check(ready_hard) is True
 
-    # 3. Mid-phrase cut with expressive open mouth (0.11) + frontal yaw (8 deg) -> PASSES
+    # 3. Mid-phrase cut with expressive open mouth (0.11) + frontal yaw (8 deg) -> PASSES;
+    #    missing yaw on mid-phrase cut -> SKIPPED (never false PASSED)
     rep_mid = _make_qc(cfg_hard, [StillFaceReadiness(0.11, 8.0, 0.35)]).evaluate(
         still, mid, manifest, None
     )
     assert rep_mid.passed and _readiness_check(rep_mid).status is CheckStatus.PASSED
+    rep_mid_no_yaw = _make_qc(cfg_hard, [StillFaceReadiness(0.11, None, 0.35)]).evaluate(
+        still, mid, manifest, None
+    )
+    assert _readiness_check(rep_mid_no_yaw).status is CheckStatus.SKIPPED
 
     # 4. Steep head yaw (-36 deg > 28 deg) on mid-phrase LIPSYNC still -> FAILS hard
     rep_yaw = _make_qc(cfg_hard, [StillFaceReadiness(0.02, -36.0, 0.35)]).evaluate(
@@ -629,7 +654,8 @@ def test_image_qc_lipsync_still_readiness_advisory_hard_midphrase_yaw_and_bounda
     ready_yaw = _readiness_check(rep_yaw)
     assert ready_yaw.status is CheckStatus.FAILED and ready_yaw.metrics["head_yaw_failed"] == 1.0
 
-    # 5. Intentional THREE_QUARTER: 33 deg passes relaxed 37.8 deg cap; 45 deg fails
+    # 5. Intentional THREE_QUARTER: 33 deg passes relaxed 37.8 deg cap; 45 deg fails;
+    #    relaxed config > 45 deg is never clamped tighter on THREE_QUARTER than FRONTAL
     assert (
         _make_qc(cfg_hard, [StillFaceReadiness(0.02, 33.0, 0.35)])
         .evaluate(still, tq, manifest, None)
@@ -640,6 +666,13 @@ def test_image_qc_lipsync_still_readiness_advisory_hard_midphrase_yaw_and_bounda
         .evaluate(still, tq, manifest, None)
         .passed
     )
+    cfg_wide_yaw = ProjectConfig()
+    cfg_wide_yaw.qc.image.lipsync_still_readiness_hard = True
+    cfg_wide_yaw.qc.image.lipsync_still_max_yaw_deg = 60.0
+    rep_tq_60 = _make_qc(cfg_wide_yaw, [StillFaceReadiness(0.02, 52.0, 0.35)]).evaluate(
+        still, tq, manifest, None
+    )
+    assert rep_tq_60.passed and _readiness_check(rep_tq_60).metrics["head_yaw_cap_deg"] == 60.0
 
     # 6. Pass-1 regression: lipsync_still_max_yaw_deg=90.0 with yaw=0.0 scores 1.0 (not 0.0)
     cfg_90 = ProjectConfig()

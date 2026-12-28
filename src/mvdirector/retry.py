@@ -1004,6 +1004,8 @@ def _is_prompt_failure_check(check: CheckResult) -> bool:
     """True when a failed check is best fixed by rewriting the prompt before new seeds."""
     if is_vision_unverified_check(check):
         return False
+    if not check.hard and check.weight <= 0.0:
+        return False
     if check.name in _PROMPT_FAILURE_CHECKS:
         return True
     if _has_structural_still_failure((check,)):
