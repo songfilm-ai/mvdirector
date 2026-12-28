@@ -1008,6 +1008,7 @@ _PROMPT_FAILURE_CHECKS = frozenset(
         "face_present",
         "face_presence",
         "lipsync",
+        "lipsync_still_readiness",
         "motion_smoothness",
         "color_exposure_drift",
         "mouth_leak",
@@ -1018,6 +1019,8 @@ _PROMPT_FAILURE_CHECKS = frozenset(
 def _is_prompt_failure_check(check: CheckResult) -> bool:
     """True when a failed check is best fixed by rewriting the prompt before new seeds."""
     if is_vision_unverified_check(check) or is_advisory_check(check):
+        return False
+    if not check.hard and check.weight <= 0.0:
         return False
     if check.name in _PROMPT_FAILURE_CHECKS:
         return True

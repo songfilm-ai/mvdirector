@@ -10,6 +10,7 @@ budgeted, contradiction-free still, motion, end-frame, and negative prompts.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 
 DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "framing",
+    "mouth_state",
     "scene",
     "rear_crowd",
     "mirror",
@@ -55,6 +57,8 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "rules",
     "cue",
 )
+
+PRE_ONSET_SILENCE_MIN_SECONDS = 0.15
 
 _FRAMING_PHRASES: dict[Framing, str] = {
     Framing.CLOSE_UP: "Close-up",
@@ -1434,6 +1438,7 @@ def _sanitize_uninhabited_palette(palette: str, active_prop_tokens: set[str]) ->
 
 _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "framing": "governed",
+    "mouth_state": "governed",
     "rear_crowd": "governed",
     "mirror": "governed",
     "composited_surface": "governed",
@@ -1521,6 +1526,7 @@ def render_still_prompt_with_report(
     prompt_cue: str | None = None,
     aspect: str = "16:9",
     end_frame_note: str = "",
+    pre_onset_silence_min_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
 ) -> tuple[str, list[ClampRecord]]:
     """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
     base_words = dialect.still_word_budget if dialect is not None else 135
@@ -1774,9 +1780,17 @@ def render_still_prompt_with_report(
         if _should_align_receding_rear_crowd(resolved)
         else ""
     )
+    still_mouth_clause = (
+        ""
+        if cleaned_end_note
+        else _render_pre_onset_still_mouth_clause(
+            resolved, min_silence_seconds=pre_onset_silence_min_seconds
+        )
+    )
 
     sections: dict[str, str] = {
         "framing": framing_clause,
+        "mouth_state": still_mouth_clause,
         "scene": scene_text,
         "rear_crowd": rear_crowd_clause,
         "mirror": (
@@ -1847,6 +1861,7 @@ def render_still_prompt(
     sketch_guidance: str = "",
     prompt_cue: str | None = None,
     aspect: str = "16:9",
+    pre_onset_silence_min_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
 ) -> str:
     """Compile a ``ResolvedShotIntent`` into a budgeted, contradiction-free still prompt."""
     rendered, _ = render_still_prompt_with_report(
@@ -1859,6 +1874,7 @@ def render_still_prompt(
         sketch_guidance=sketch_guidance,
         prompt_cue=prompt_cue,
         aspect=aspect,
+        pre_onset_silence_min_seconds=pre_onset_silence_min_seconds,
     )
     return rendered
 
@@ -1946,6 +1962,66 @@ def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
     return f"{base_sync} Engaged eyes, brows."
 
 
+def _needs_pre_onset_resting_mouth(
+    resolved: ResolvedShotIntent,
+    *,
+    min_silence_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
+) -> bool:
+    """True when a LIPSYNC still starts in pre-vocal silence and needs a resting mouth on Frame 1.
+
+    Mid-phrase cuts (``pre_onset_silence_seconds < min_silence_seconds`` or unknown) return
+    ``False`` so expressive Frame-1 staging remains allowed when vocals are already active.
+    """
+    if resolved.shot_type is not ShotType.LIPSYNC:
+        return False
+    if resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES:
+        return False
+    if resolved.mouth_state is MouthStateMode.CLOSED:
+        return True
+    vd = resolved.vocal_dynamics
+    if vd is None or vd.pre_onset_silence_seconds is None:
+        return False
+    eff_min = (
+        float(min_silence_seconds)
+        if (
+            not isinstance(min_silence_seconds, bool)
+            and math.isfinite(min_silence_seconds)
+            and min_silence_seconds >= 0.0
+        )
+        else PRE_ONSET_SILENCE_MIN_SECONDS
+    )
+    return math.isfinite(vd.pre_onset_silence_seconds) and vd.pre_onset_silence_seconds >= eff_min
+
+
+def _render_pre_onset_still_mouth_clause(
+    resolved: ResolvedShotIntent,
+    *,
+    min_silence_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
+) -> str:
+    """Affirmative resting-mouth Frame-1 cue for pre-onset silent LIPSYNC stills."""
+    if not _needs_pre_onset_resting_mouth(resolved, min_silence_seconds=min_silence_seconds):
+        return ""
+    if len(resolved.characters) >= 2:
+        return "All performers' lips gently closed in relaxed resting expressions."
+    return "Lips gently closed in a relaxed resting expression."
+
+
+def _render_sustained_vowel_clause(resolved: ResolvedShotIntent) -> str:
+    """Open-vowel motion cue for on-camera LIPSYNC shots overlapping sustained held vocal notes."""
+    if (
+        resolved.shot_type is not ShotType.LIPSYNC
+        or resolved.mouth_state is not MouthStateMode.SINGING
+        or resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES
+    ):
+        return ""
+    vd = resolved.vocal_dynamics
+    if vd is None or not vd.sustained_vowel:
+        return ""
+    return (
+        "Keep mouth smoothly open through the sustained note without closing early or pursing lips."
+    )
+
+
 def _render_vocal_acting_modifiers(resolved: ResolvedShotIntent) -> str:
     """Optional phrase-level vocal cues emitted in ``tier='action'`` after ``motion_action``."""
     if resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES:
@@ -2008,6 +2084,9 @@ def render_motion_prompt_with_report(
                     text="Hands relaxed, out of frame.", tier="action", label="composed_hands"
                 )
             )
+        sustained_cue = _render_sustained_vowel_clause(resolved)
+        if sustained_cue:
+            clauses.append(BudgetClause(text=sustained_cue, tier="action", label="sustained_vowel"))
         acting_mods = _render_vocal_acting_modifiers(resolved)
         if acting_mods:
             clauses.append(BudgetClause(text=acting_mods, tier="action", label="vocal_acting"))

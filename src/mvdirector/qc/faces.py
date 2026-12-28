@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 import httpx
 import numpy as np
@@ -141,6 +142,23 @@ class FaceAnalyzer(Protocol):
 class MouthTracker(Protocol):
     def track(self, frames: list[np.ndarray]) -> np.ndarray:
         """Mouth opening per frame (lip gap / face height); NaN where no face is found."""
+
+
+@dataclass(frozen=True)
+class StillFaceReadiness:
+    """Deterministic Frame-1 mouth openness and horizontal head yaw for one detected face."""
+
+    mouth_openness: float
+    yaw_deg: float | None = None
+    face_height_fraction: float = 0.0
+
+
+@runtime_checkable
+class StillFaceLandmarker(Protocol):
+    """Protocol for single-image face landmark readiness inspection (mouth gap and head yaw)."""
+
+    def analyze_still(self, image: np.ndarray, *, max_faces: int = 1) -> list[StillFaceReadiness]:
+        """Return detected face readiness measurements for an HxWx3 RGB still, largest first."""
 
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
@@ -364,6 +382,107 @@ class InsightFaceAnalyzer:
         return sorted(found, key=lambda face: face.height_fraction, reverse=True)
 
 
+def _yaw_deg_from_matrix(matrix: Any) -> float | None:
+    """Extract horizontal head yaw (degrees, 0 = frontal) from a 4x4 facial transform matrix."""
+    try:
+        mat = np.asarray(matrix, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if mat.ndim != 2 or mat.shape[0] < 3 or mat.shape[1] < 3:
+        return None
+    m02, m22 = float(mat[0, 2]), float(mat[2, 2])
+    if not (math.isfinite(m02) and math.isfinite(m22)) or (abs(m02) <= 1e-9 and abs(m22) <= 1e-9):
+        return None
+    return float(math.degrees(math.atan2(m02, m22)))
+
+
+def _extract_still_readiness(result: Any, *, max_faces: int) -> list[StillFaceReadiness]:
+    """Convert a MediaPipe FaceLandmarker result into largest-first StillFaceReadiness entries."""
+    face_landmarks = getattr(result, "face_landmarks", None) or []
+    matrices = getattr(result, "facial_transformation_matrixes", None) or []
+    found: list[StillFaceReadiness] = []
+    for idx, points in enumerate(face_landmarks):
+        meas = MediaPipeMouthTracker._mouth_measurement(points)
+        if meas is None:
+            continue
+        _, openness = meas
+        if not math.isfinite(openness) or openness < 0.0:
+            continue
+        chin_y = float(points[MediaPipeMouthTracker._CHIN].y)
+        forehead_y = float(points[MediaPipeMouthTracker._FOREHEAD].y)
+        face_h = float(np.clip(abs(chin_y - forehead_y), 0.0, 1.0))
+        yaw_deg = _yaw_deg_from_matrix(matrices[idx]) if idx < len(matrices) else None
+        found.append(StillFaceReadiness(float(openness), yaw_deg, face_h))
+    found.sort(key=lambda item: item.face_height_fraction, reverse=True)
+    return found[: max(1, int(max_faces))]
+
+
+def _create_still_landmarker(vision: Any, base_options_cls: Any, path: Path, num_faces: int) -> Any:
+    return vision.FaceLandmarker.create_from_options(
+        vision.FaceLandmarkerOptions(
+            base_options=base_options_cls(model_asset_path=str(path)),
+            running_mode=vision.RunningMode.IMAGE,
+            num_faces=num_faces,
+            output_facial_transformation_matrixes=True,
+        )
+    )
+
+
+class MediaPipeStillFaceLandmarker:
+    """Single-image MediaPipe FaceLandmarker measuring Frame-1 mouth gap and head yaw."""
+
+    def __init__(
+        self,
+        *,
+        max_faces: int = 4,
+        model_path: Path | None = None,
+        require_available: bool = False,
+    ) -> None:
+        self._max_faces = max(1, min(4, int(max_faces)))
+        self._mp: Any = None
+        self._landmarker: Any = None
+        self._closed = False
+        self._lock = threading.Lock()
+        self.unavailable_reason: str | None = None
+        try:
+            mp, base_options_cls, vision = _import_mediapipe_tasks("FaceLandmarker")
+            self._mp = mp
+            self._landmarker, _ = _load_mediapipe_model(
+                lambda p: _create_still_landmarker(vision, base_options_cls, p, self._max_faces),
+                *_FACE_LANDMARKER_MODEL,
+                model_path,
+            )
+        except (DependencyMissing, OSError, RuntimeError, ValueError) as exc:
+            if require_available:
+                if isinstance(exc, DependencyMissing):
+                    raise
+                raise DependencyMissing(f"MediaPipe FaceLandmarker failed to load: {exc}") from exc
+            self.unavailable_reason = str(exc)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            landmarker, self._landmarker = self._landmarker, None
+        if landmarker is not None:
+            with contextlib.suppress(Exception):
+                landmarker.close()
+
+    def __enter__(self) -> MediaPipeStillFaceLandmarker:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def analyze_still(self, image: np.ndarray, *, max_faces: int = 1) -> list[StillFaceReadiness]:
+        if not _validate_rgb_image(image):
+            return []
+        with self._lock:
+            if self._closed or self._landmarker is None or self._mp is None:
+                return []
+            result = self._landmarker.detect(_to_mp_image(self._mp, image))
+        return _extract_still_readiness(result, max_faces=max_faces)
+
+
 class MediaPipeMouthTracker:
     """MouthTracker using MediaPipe Face Landmarker."""
 
@@ -375,6 +494,9 @@ class MediaPipeMouthTracker:
         self._mp = mp
         self._base_options_cls = base_options_cls
         self._vision = vision
+        self._still_lock = threading.Lock()
+        self._still_landmarker: Any = None
+        self._closed = False
 
         def probe(path: Path) -> Path:
             # Open the landmarker once so a corrupt cached model fails here, not mid-run.
@@ -382,6 +504,34 @@ class MediaPipeMouthTracker:
                 return path
 
         _, self._model_path = _load_mediapipe_model(probe, *_FACE_LANDMARKER_MODEL, model_path)
+
+    def close(self) -> None:
+        with self._still_lock:
+            self._closed = True
+            landmarker, self._still_landmarker = self._still_landmarker, None
+        if landmarker is not None:
+            with contextlib.suppress(Exception):
+                landmarker.close()
+
+    def __enter__(self) -> MediaPipeMouthTracker:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def analyze_still(self, image: np.ndarray, *, max_faces: int = 1) -> list[StillFaceReadiness]:
+        """Inspect one still frame for Frame-1 mouth openness and horizontal head yaw."""
+        if not _validate_rgb_image(image):
+            return []
+        with self._still_lock:
+            if self._closed:
+                return []
+            if self._still_landmarker is None:
+                self._still_landmarker = _create_still_landmarker(
+                    self._vision, self._base_options_cls, self._model_path, 4
+                )
+            result = self._still_landmarker.detect(_to_mp_image(self._mp, image))
+        return _extract_still_readiness(result, max_faces=max_faces)
 
     def _options(self, path: Path, num_faces: int) -> Any:
         return self._vision.FaceLandmarkerOptions(
@@ -401,10 +551,14 @@ class MediaPipeMouthTracker:
         center_x = points[cls._CENTER].x
         if None in (chin_y, forehead_y, upper_y, lower_y, center_x):
             return None
-        face_height = abs(chin_y - forehead_y)
-        if face_height <= 0:
+        if not all(
+            math.isfinite(float(v)) for v in (chin_y, forehead_y, upper_y, lower_y, center_x)
+        ):
             return None
-        lip_gap = abs(lower_y - upper_y)
+        face_height = abs(float(chin_y) - float(forehead_y))
+        if face_height <= 0.0:
+            return None
+        lip_gap = abs(float(lower_y) - float(upper_y))
         return float(center_x), float(lip_gap / face_height)
 
     def track(self, frames: list[np.ndarray]) -> np.ndarray:

@@ -14,9 +14,11 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
+import soundfile as sf
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,23 @@ def is_silent(envelope: np.ndarray, floor: float = 1e-4) -> bool:
     return envelope.size == 0 or float(envelope.max()) < floor
 
 
+def _active_vocal_threshold(
+    envelope: np.ndarray, floor: float, relative_ratio: float
+) -> tuple[np.ndarray, float] | None:
+    """Return ``(finite_mask, threshold)`` or ``None`` if ``envelope`` has no audible vocals."""
+    if envelope.size == 0:
+        return None
+    finite = np.isfinite(envelope)
+    if not finite.any():
+        return None
+    values = envelope[finite]
+    peak = float(values.max())
+    if peak < float(floor):
+        return None
+    p95 = float(np.percentile(values, 95))
+    return finite, max(float(floor), (p95 if p95 > 0.0 else peak) * float(relative_ratio))
+
+
 def active_vocal_ratio(
     envelope: np.ndarray,
     *,
@@ -203,18 +222,53 @@ def active_vocal_ratio(
     the 95th-percentile frame energy (``ref_peak``) so low uniform instrumental stem bleed does not
     register as 100% active singing, while a single belted peak does not mask soft sung phrases.
     """
-    if envelope.size == 0:
+    resolved = _active_vocal_threshold(envelope, floor, relative_ratio)
+    if resolved is None:
         return 0.0
-    # Non-finite frames (a corrupt decode) count as inactive; they must not poison the peak and
-    # turn a well-sung slice into "sparse vocal", which would skip lip-sync QC entirely.
-    finite = np.isfinite(envelope)
-    if not finite.any():
-        return 0.0
-    values = envelope[finite]
-    peak = float(values.max())
-    if peak < float(floor):
-        return 0.0
-    p95 = float(np.percentile(values, 95))
-    ref_peak = p95 if p95 > 0.0 else peak
-    threshold = max(float(floor), ref_peak * float(relative_ratio))
-    return float(np.count_nonzero(values >= threshold) / envelope.size)
+    finite, threshold = resolved
+    return float(np.count_nonzero(envelope[finite] >= threshold) / envelope.size)
+
+
+_MAX_LEADING_SILENCE_INSPECT_SECONDS = 60.0
+
+
+def leading_silence_seconds(
+    audio_slice: Path,
+    *,
+    frame_hz: float = 100.0,
+    floor: float = 0.01,
+    relative_ratio: float = 0.12,
+) -> float | None:
+    """Measure leading silence (seconds) before first active vocal frame in ``audio_slice``."""
+    if "\x00" in str(audio_slice) or not audio_slice.is_file():
+        return None
+    if any(isinstance(v, bool) or not math.isfinite(v) for v in (frame_hz, floor, relative_ratio)):
+        return None
+    if frame_hz <= 0.0 or floor <= 0.0 or relative_ratio < 0.0:
+        return None
+    try:
+        info = sf.info(str(audio_slice))
+        sr = int(info.samplerate)
+        max_frames = (
+            min(int(info.frames), int(round(_MAX_LEADING_SILENCE_INSPECT_SECONDS * sr)))
+            if sr > 0 and info.frames > 0
+            else 0
+        )
+        if max_frames <= 0:
+            return None
+        samples, read_sr = sf.read(
+            str(audio_slice), frames=max_frames, dtype="float64", always_2d=True
+        )
+    except (sf.LibsndfileError, OSError, RuntimeError, ValueError):
+        return None
+    if samples.size == 0 or read_sr <= 0:
+        return None
+    mono = np.nan_to_num(samples.mean(axis=1), nan=0.0, posinf=0.0, neginf=0.0)
+    duration = mono.size / float(read_sr)
+    env = envelope_at_fps(mono, int(read_sr), frame_hz, max(1, int(math.ceil(duration * frame_hz))))
+    resolved = _active_vocal_threshold(env, floor, relative_ratio)
+    if resolved is None:
+        return round(duration, 3)
+    finite, threshold = resolved
+    active_idx = np.flatnonzero(finite & (env >= threshold))
+    return round(duration, 3) if active_idx.size == 0 else round(float(active_idx[0]) / frame_hz, 3)

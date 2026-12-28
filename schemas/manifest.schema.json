@@ -3419,6 +3419,26 @@
           "minimum": 0.0,
           "title": "Intensity",
           "type": "number"
+        },
+        "pre_onset_silence_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Leading silent duration (seconds) at the start of audio_slice before the first unmuted vocal onset (None when unmeasured; 0.0 when vocals are active at Frame 1).",
+          "title": "Pre Onset Silence Seconds"
+        },
+        "sustained_vowel": {
+          "default": false,
+          "description": "True when this shot overlaps a sustained held vocal note in Analysis.vocal_sustains.",
+          "title": "Sustained Vowel",
+          "type": "boolean"
         }
       },
       "title": "VocalDynamics",

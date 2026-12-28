@@ -13,6 +13,7 @@ downstream auditors.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from pydantic import Field
 
 from mvdirector.models import (
+    Analysis,
     AssetKind,
     CameraAnglePreset,
     CameraMove,
@@ -321,8 +323,107 @@ class ResolveContext:
     lipsync_widest_framing: Framing = Framing.MEDIUM_CLOSE
     extra_learned_rules: Sequence[str] = field(default_factory=tuple)
     suppressed_prop_ids: Sequence[str] = field(default_factory=tuple)
+    pre_onset_silence_seconds: float | None = None
+    sustained_vowel: bool | None = None
     content_safety_checker: Callable[[str], None] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+_SUSTAINED_VOWEL_MIN_OVERLAP_SECONDS = 0.5
+
+
+def _subtract_mute_spans(
+    spans: Sequence[tuple[float, float]],
+    mutes: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Subtract muted intervals from ``spans``, returning remaining active sub-spans."""
+    current = [(s, e) for s, e in spans if e > s]
+    for ms, me in mutes:
+        if me <= ms or not current:
+            continue
+        nxt: list[tuple[float, float]] = []
+        for s, e in current:
+            if me <= s or ms >= e:
+                nxt.append((s, e))
+            else:
+                if s < ms:
+                    nxt.append((s, ms))
+                if me < e:
+                    nxt.append((me, e))
+        current = nxt
+    return current
+
+
+def _finite_spans(items: Sequence[Any]) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for item in items:
+        s, e = getattr(item, "start", None), getattr(item, "end", None)
+        if s is not None and e is not None and math.isfinite(s) and math.isfinite(e) and e > s:
+            out.append((float(s), float(e)))
+    return out
+
+
+def compute_pre_onset_silence_seconds(
+    shot: Shot,
+    analysis: Analysis | None,
+) -> float | None:
+    """Leading silence (seconds) from ``shot.audio_slice.start`` to first unmuted vocal onset."""
+    if analysis is None:
+        return None
+    s_start, s_end = float(shot.audio_slice.start), float(shot.audio_slice.end)
+    if not (math.isfinite(s_start) and math.isfinite(s_end) and s_end > s_start):
+        return None
+    sources: tuple[Sequence[Any], ...] = (
+        analysis.vocal_windows or (),
+        analysis.vocal_turns or (),
+        (analysis.cut_features.word_spans if analysis.cut_features is not None else ()),
+        analysis.lyric_lines or (),
+    )
+    raw_spans: list[tuple[float, float]] = []
+    for src in sources:
+        if raw_spans := _finite_spans(src):
+            break
+    if not raw_spans:
+        return None
+    in_slice = [
+        (max(s_start, a), min(s_end, b)) for a, b in raw_spans if min(s_end, b) > max(s_start, a)
+    ]
+    mutes = _finite_spans(shot.audio_slice.mute_spans or ())
+    unmuted = [(s, e) for s, e in _subtract_mute_spans(in_slice, mutes) if (e - s) >= 0.01]
+    if not unmuted:
+        return round(max(0.0, s_end - s_start), 3)
+    return round(max(0.0, min(s for s, _ in unmuted) - s_start), 3)
+
+
+def shot_overlaps_vocal_sustain(
+    shot: Shot,
+    analysis: Analysis | None,
+    *,
+    min_overlap_seconds: float = _SUSTAINED_VOWEL_MIN_OVERLAP_SECONDS,
+) -> bool:
+    """True when a held note in ``analysis.vocal_sustains`` overlaps ``shot`` meaningfully."""
+    if (
+        analysis is None
+        or not analysis.vocal_sustains
+        or isinstance(min_overlap_seconds, bool)
+        or not math.isfinite(min_overlap_seconds)
+        or min_overlap_seconds <= 0.0
+    ):
+        return False
+    s_start, s_end = float(shot.start), float(shot.end)
+    if not (math.isfinite(s_start) and math.isfinite(s_end) and s_end > s_start):
+        return False
+    spans = sorted(_finite_spans(analysis.vocal_sustains))
+    if not spans:
+        return False
+    merged: list[tuple[float, float]] = [spans[0]]
+    for a, b in spans[1:]:
+        prev_a, prev_b = merged[-1]
+        if a <= prev_b:
+            merged[-1] = (prev_a, max(prev_b, b))
+        else:
+            merged.append((a, b))
+    return any((min(s_end, b) - max(s_start, a)) >= min_overlap_seconds for a, b in merged)
 
 
 class PromptOverlayHook(Protocol):
@@ -2258,6 +2359,37 @@ def resolve_shot_intent(
         atmosphere_cue,
     )
 
+    resolved_vocal_dynamics = shot.vocal_dynamics
+    ctx_pre_onset = (
+        round(max(0.0, float(ctx.pre_onset_silence_seconds)), 3)
+        if (
+            ctx.pre_onset_silence_seconds is not None
+            and not isinstance(ctx.pre_onset_silence_seconds, bool)
+            and math.isfinite(ctx.pre_onset_silence_seconds)
+            and ctx.pre_onset_silence_seconds >= 0.0
+        )
+        else None
+    )
+    ctx_sustained = ctx.sustained_vowel if isinstance(ctx.sustained_vowel, bool) else None
+    if ctx_pre_onset is not None or ctx_sustained is not None:
+        if resolved_vocal_dynamics is None:
+            resolved_vocal_dynamics = VocalDynamics(
+                intensity=round(max(0.0, min(1.0, float(shot.intensity))), 3),
+                pre_onset_silence_seconds=ctx_pre_onset,
+                sustained_vowel=bool(ctx_sustained),
+            )
+        else:
+            vd_updates: dict[str, Any] = {}
+            if (
+                resolved_vocal_dynamics.pre_onset_silence_seconds is None
+                and ctx_pre_onset is not None
+            ):
+                vd_updates["pre_onset_silence_seconds"] = ctx_pre_onset
+            if not resolved_vocal_dynamics.sustained_vowel and ctx_sustained is True:
+                vd_updates["sustained_vowel"] = True
+            if vd_updates:
+                resolved_vocal_dynamics = resolved_vocal_dynamics.model_copy(update=vd_updates)
+
     return ResolvedShotIntent(
         shot_id=shot.id,
         shot_type=shot.type,
@@ -2308,7 +2440,7 @@ def resolve_shot_intent(
         allow_cuts=shot.allow_cuts,
         lyric_safe_motion=lyric_safe,
         somber_vocal_mood=somber_vocal_mood,
-        vocal_dynamics=shot.vocal_dynamics,
+        vocal_dynamics=resolved_vocal_dynamics,
         shot_intensity=round(max(0.0, min(1.0, float(shot.intensity))), 3),
         is_tight_insert=is_tight_insert,
         is_distant_subject=is_distant_subject,

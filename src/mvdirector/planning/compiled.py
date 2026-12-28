@@ -44,6 +44,7 @@ from mvdirector.models import (
     utc_now,
 )
 from mvdirector.planning.renderer import (
+    PRE_ONSET_SILENCE_MIN_SECONDS,
     render_motion_prompt_with_report,
     render_negative_prompt,
     render_semantic_qc_prompt,
@@ -233,6 +234,7 @@ class CompiledAttempt(StrictModel):
     camera_move: CameraMove = CameraMove.STATIC
     face_visibility: FaceVisibilityMode = FaceVisibilityMode.FRONTAL
     mouth_state: MouthStateMode = MouthStateMode.NONE
+    pre_onset_silence_seconds: float | None = None
     somber_vocal_mood: bool = False
     is_rear: bool = False
     is_silhouette: bool = False
@@ -913,6 +915,7 @@ def render_compiled_attempt(
     drop_plate: bool = False,
     plate_angle: PlateAngle | None = None,
     unbind_props: Sequence[str] = (),
+    pre_onset_silence_min_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
 ) -> CompiledAttempt:
     """Pure Step 3 render: compile ``resolved`` + ``bound_ref_roles`` into a ``CompiledAttempt``."""
     from mvdirector.planning.prompts import _humanize_bound_prop_names
@@ -930,6 +933,7 @@ def render_compiled_attempt(
             sketch_guidance=sketch_guidance,
             prompt_cue=prompt_cue,
             aspect=aspect,
+            pre_onset_silence_min_seconds=pre_onset_silence_min_seconds,
         )
     else:
         gen_prompt, budget_clamps = render_motion_prompt_with_report(
@@ -967,6 +971,11 @@ def render_compiled_attempt(
 
     all_clamps = [*resolved.clamps, *budget_clamps]
     clamp_codes, budget_drops = _format_clamp_codes(all_clamps)
+    pre_onset_silence = (
+        resolved.vocal_dynamics.pre_onset_silence_seconds
+        if resolved.vocal_dynamics is not None
+        else None
+    )
     digest_input: dict[str, object] = {
         "shot_id": shot.id,
         "kind": kind.value,
@@ -985,6 +994,8 @@ def render_compiled_attempt(
         "negative_prompt": neg_prompt,
         "clamps": clamp_codes,
     }
+    if pre_onset_silence is not None:
+        digest_input["pre_onset_silence_seconds"] = pre_onset_silence
 
     return CompiledAttempt(
         shot_id=shot.id,
@@ -995,6 +1006,7 @@ def render_compiled_attempt(
         camera_move=resolved.camera_move,
         face_visibility=resolved.face_visibility,
         mouth_state=resolved.mouth_state,
+        pre_onset_silence_seconds=pre_onset_silence,
         somber_vocal_mood=resolved.somber_vocal_mood,
         has_camera_travel=has_travel,
         supports_camera_motion=supports_cam,

@@ -106,10 +106,12 @@ from mvdirector.planning.renderer import render_reference_legend
 from mvdirector.planning.resolver import (
     ResolveContext,
     ResolvedShotIntent,
+    compute_pre_onset_silence_seconds,
     effective_retry_override,
     effective_shot_motion_action,
     effective_shot_still_scene,
     resolve_shot_intent,
+    shot_overlaps_vocal_sustain,
 )
 from mvdirector.planning.section_lock import _section_key
 from mvdirector.planning.segmenter import frames_for
@@ -5078,6 +5080,7 @@ class ShotRunner:
             if kind is AssetKind.STILL
             else ()
         )
+        pre_onset_sec, sustained_vowel = self._shot_vocal_timing_context(shot)
         pre_ctx = ResolveContext(
             capabilities=capabilities,
             dialect=effective_dialect,
@@ -5085,6 +5088,8 @@ class ShotRunner:
             lipsync_widest_framing=lipsync_widest,
             extra_learned_rules=self._project.config.planning.learned_rules,
             suppressed_prop_ids=suppressed_prop_ids,
+            pre_onset_silence_seconds=pre_onset_sec,
+            sustained_vowel=sustained_vowel,
             content_safety_checker=self._content_safety_checker,
         )
         resolved_pre = resolve_shot_intent(
@@ -5182,6 +5187,9 @@ class ShotRunner:
                     reference_notation=notation,
                     prompt_cue=self._project.config.comfy.still_prompt_cue,
                     extra_negative_terms=self._still_extra_negative_terms(shot, resolved_pre),
+                    pre_onset_silence_min_seconds=(
+                        self._project.config.qc.image.lipsync_still_pre_onset_silence_min_seconds
+                    ),
                 )
                 cleaned_instruction = (repair_instruction or "").strip()
                 if cleaned_instruction:
@@ -5428,6 +5436,8 @@ class ShotRunner:
                     lipsync_widest_framing=lipsync_widest,
                     extra_learned_rules=self._project.config.planning.learned_rules,
                     suppressed_prop_ids=suppressed_prop_ids,
+                    pre_onset_silence_seconds=pre_onset_sec,
+                    sustained_vowel=sustained_vowel,
                     content_safety_checker=self._content_safety_checker,
                 )
                 resolved_still = resolve_shot_intent(
@@ -5467,6 +5477,9 @@ class ShotRunner:
                     sketch_guidance=sketch_guidance_text,
                     prompt_cue=self._project.config.comfy.still_prompt_cue,
                     extra_negative_terms=self._still_extra_negative_terms(shot, resolved_still),
+                    pre_onset_silence_min_seconds=(
+                        self._project.config.qc.image.lipsync_still_pre_onset_silence_min_seconds
+                    ),
                 )
                 prompt = compiled.generator_prompt
         else:
@@ -5566,6 +5579,8 @@ class ShotRunner:
                 pin_character_details=self._project.config.planning.pin_character_details,
                 lipsync_widest_framing=lipsync_widest,
                 extra_learned_rules=self._project.config.planning.learned_rules,
+                pre_onset_silence_seconds=pre_onset_sec,
+                sustained_vowel=sustained_vowel,
                 content_safety_checker=self._content_safety_checker,
             )
             resolved_motion = resolve_shot_intent(
@@ -8260,6 +8275,24 @@ class ShotRunner:
         else:
             expected_size = self._video_expected_size(profile)
         if kind is AssetKind.STILL:
+            still_extra_kw: dict[str, Any] = {}
+            if shot.type is ShotType.LIPSYNC:
+                has_compiled_onset = (
+                    compiled is not None and compiled.pre_onset_silence_seconds is not None
+                )
+                if not has_compiled_onset:
+                    pre_onset_sec, _ = self._shot_vocal_timing_context(shot)
+                    min_sil = (
+                        self._project.config.qc.image.lipsync_still_pre_onset_silence_min_seconds
+                    )
+                    if pre_onset_sec is not None and math.isfinite(pre_onset_sec):
+                        still_extra_kw["pre_onset_silence"] = pre_onset_sec >= min_sil
+                slice_rel = (shot.audio_slice.path or "").strip() if shot.audio_slice else ""
+                if slice_rel:
+                    with suppress(ConfigError):
+                        cand = self._project.path(slice_rel)
+                        if cand.is_file():
+                            still_extra_kw["audio_slice"] = cand
             with collect_call_telemetry() as llm_records:
                 try:
                     return self._gates.image.evaluate(
@@ -8271,6 +8304,7 @@ class ShotRunner:
                         extra_references=extra_references or None,
                         expected_size=expected_size,
                         compiled=compiled,
+                        **still_extra_kw,
                     )
                 finally:
                     self._record_qc_llm_spend(shot, kind, llm_records)
@@ -8451,6 +8485,23 @@ class ShotRunner:
             return None
         end_idx = min(len(frames), last_index + 1)
         return frames[max(0, end_idx - 4) : end_idx] or None
+
+    def _shot_vocal_timing_context(self, shot: Shot) -> tuple[float | None, bool | None]:
+        """Resolve ``(pre_onset_silence_seconds, sustained_vowel)`` for LIPSYNC shots."""
+        if shot.type is not ShotType.LIPSYNC:
+            return None, None
+        vd = shot.vocal_dynamics
+        pre_onset = vd.pre_onset_silence_seconds if vd is not None else None
+        if vd is not None and vd.pre_onset_silence_seconds is not None:
+            return pre_onset, vd.sustained_vowel
+        sustained: bool | None = True if (vd is not None and vd.sustained_vowel) else None
+        analysis = self._load_analysis_cached()
+        if analysis is not None:
+            if pre_onset is None:
+                pre_onset = compute_pre_onset_silence_seconds(shot, analysis)
+            if sustained is None:
+                sustained = shot_overlaps_vocal_sustain(shot, analysis)
+        return pre_onset, sustained
 
     def _analysis_tempo_and_genre(self) -> tuple[float | None, str | None]:
         """Return cached ``(tempo_bpm, genre)`` from ``analysis.json`` / ``music.genre``."""

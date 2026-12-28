@@ -109,10 +109,12 @@ from mvdirector.planning.resolver import (
     _CAM_ADJ,
     _EXTERIOR_SET_RE,
     _infer_is_exterior,
+    compute_pre_onset_silence_seconds,
     find_camera_move_matches,
     parse_camera_angle_preset,
     parse_camera_move,
     parse_face_visibility,
+    shot_overlaps_vocal_sustain,
 )
 from mvdirector.planning.section_lock import (
     allowed_sets_for_section,
@@ -1808,6 +1810,13 @@ def direct_manifest_shots(
             else:
                 shot.lock_mouth = True
     _populate_slice_mutes(manifest, analysis, voice_map, solo_vocals=solo_vocals)
+    for shot in manifest.shots:
+        if shot.audio_slice.mute_spans and shot.vocal_dynamics is not None:
+            refreshed_pre_onset = compute_pre_onset_silence_seconds(shot, analysis)
+            if refreshed_pre_onset is not None:
+                shot.vocal_dynamics = shot.vocal_dynamics.model_copy(
+                    update={"pre_onset_silence_seconds": refreshed_pre_onset}
+                )
     _report_mix(
         manifest.shots,
         has_bible=llm is not None,
@@ -12254,6 +12263,8 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
         (min(shot.end, t.end) - max(shot.start, t.start)) >= 0.10
         for t in (analysis.vocal_turns or ())
     )
+    has_sustained_vowel = shot_overlaps_vocal_sustain(shot, analysis)
+    pre_onset_silence = compute_pre_onset_silence_seconds(shot, analysis)
     has_vocal_context = bool(
         has_breath_intake
         or has_vulnerability_peak
@@ -12261,6 +12272,8 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
         or whisper_ov > 0.0
         or (shot.lyrics and shot.lyrics.strip())
         or has_vocal_window
+        or has_sustained_vowel
+        or (shot.type is ShotType.LIPSYNC and pre_onset_silence is not None)
     )
     vocal_dynamics: VocalDynamics | None = None
     if has_vocal_context:
@@ -12282,6 +12295,8 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
             breath_intake=has_breath_intake,
             vulnerability_peak=has_vulnerability_peak,
             intensity=clamped_intensity,
+            pre_onset_silence_seconds=pre_onset_silence,
+            sustained_vowel=has_sustained_vowel,
         )
 
     return _ShotCueBundle(
