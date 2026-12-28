@@ -765,6 +765,15 @@ class VideoConfig(_Section):
             "Parallel ffmpeg workers for independent clip conforms and transitions during assembly."
         ),
     )
+    ffmpeg_threads: int | None = Field(
+        default=None,
+        ge=1,
+        le=64,
+        description=(
+            "Optional thread cap passed to ffmpeg (-threads) during assembly "
+            "(null lets ffmpeg choose automatically)."
+        ),
+    )
     assembly_intercut: bool = Field(
         default=False,
         description=(
@@ -998,6 +1007,7 @@ class VideoConfig(_Section):
         "halation_strength",
         "static_micro_push",
         "assembly_workers",
+        "ffmpeg_threads",
         "assembly_intercut_min_intensity",
         "assembly_intercut_anticipation_frames",
         "multi_take_max_seconds",
