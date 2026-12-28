@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-28
+
+Minor release: source-photo ground-truth identity audit for reference sheets and an FFmpeg thread cap for assembly.
+
+### Added
+
+- **Source-photo identity audit** (`api.audit_reference_sheet(..., source_photos=...)`, `generation.reference.audit_reference_sheet`, `VisionJudge.judge_reference_sheet`): up to `MAX_AUDIT_SOURCE_PHOTOS` (4) uploaded photos are sent ahead of the candidate sheet as labelled ground truth, and `character_match` is scored on every angle against them, so a consistent lookalike sheet fails. Photos are validated before any LLM call (symlinks on the file or a parent directory, non-regular files, empty or >50 MiB files, decompression bombs and corrupt images raise `ConfigError`); with photos supplied, an omitted `character_match` fails. `None`/`[]` keeps the previous behaviour (#277).
+- **`video.ffmpeg_threads`** (1–64, default `null`) and `MVD_FFMPEG_THREADS`: caps `-threads`, `-filter_threads` and `-filter_complex_threads` on every assembly FFmpeg call (clip conforms, transitions, concat, true-peak measurement, AAC encode, mux). Unset leaves FFmpeg argv unchanged (#278).
+
+### Changed
+
+- `audit_reference_sheet` now also refuses a candidate sheet inside a symlinked directory (top-level macOS `/tmp` and `/var` aliases excepted) (#277).
+
 ## [2.7.0] - 2026-12-27
 
 Minor release: sustained-note lip-sync cutaways with a 35% hybrid default, an opt-in assembly glue pass, a hand-crop anatomy gate, comparative scale anchors, cross-shot contact-sheet QC, blank composited surfaces with starting QC profiles, and a declarative `timeline.json` with post-assembly hooks.
