@@ -2376,18 +2376,9 @@ def render_end_frame_prompt(
 ) -> str:
     """Compile a coherent end-frame still prompt for first-last-frame video workflows."""
     if resolved.motion_action:
-        is_loco = (
-            locomotion
-            if locomotion is not None
-            else bool(
-                re.search(
-                    r"\b(?:walk|run|sprint|strid|stroll|march|driv|rid|cycl|pedal|"
-                    r"climb|descend|ascend|leap|jump|cross(?:es|ing)?\s+the)\w*\b",
-                    resolved.motion_action,
-                    re.I,
-                )
-            )
-        )
+        from mvdirector.planning.prompts import is_locomotion_text
+
+        is_loco = is_locomotion_text(resolved.motion_action) if locomotion is None else locomotion
         parity_note = (
             "Keep the exact same set, lighting, horizon line, and camera framing as Frame 1 "
             "while the subject advances cleanly along the locomotion path."

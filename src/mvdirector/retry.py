@@ -165,12 +165,9 @@ def _shot_subject_class(shot: Shot, manifest: Manifest | None = None) -> str:
 
 
 def structural_simplify_directive(
-    shot: Shot,
-    manifest: Manifest | None = None,
-    *,
-    can_restart_still: bool = True,
-    propose_cut_redesign: bool = False,
-) -> str:
+    shot: Shot, manifest: Manifest | None = None, *,
+    can_restart_still: bool = True, propose_cut_redesign: bool = False,
+) -> str:  # fmt: skip
     """The structural-simplification directive, worded for who the shot stages."""
     subject = {
         "solo": _STRUCTURAL_SUBJECT_SOLO,
@@ -449,59 +446,66 @@ _LIPSYNC_TRACKING_RE = re.compile(
     r"face\s+not\s+tracked|no\s+face\s+detected)\b",
     re.IGNORECASE,
 )
-_CAMERA_FRAMING_DRIFT_RE = re.compile(
-    r"\b(?:unintended|unrequested|unwanted|spurious)\s+(?:camera\s+)?"
-    r"(?:drift|zoom(?:[\s-]in|[\s-]out)?|pan(?:ning)?|tilt(?:ing)?|dolly|push[\s-]?in|pull[\s-]?back|orbit|scale\s+drift|framing\s+(?:drift|shift)|movement|motion)\b"
-    r"|\b(?:camera|framing)\s+(?:drift(?:s|ed|ing)?|wander(?:s|ed|ing)?|creep(?:s|ing)?|shift(?:s|ed|ing)?|zoom(?:s|ed|ing)?\s+(?:in|out)|pan(?:s|ned|ning)?|tilt(?:s|ed|ing)?|dolly(?:ing)?|dollies|moves?|moved)\b"
-    r"(?!\s+(?:was\s+requested|requested|missing|absent|remained\s+static))"
-    r"|\b(?:dolly|zoom)\s+overshoot\b|\bscale\s+drift\b"
-    r"|\blocked[\s-]?off\s+camera\b[^.;\n]{0,50}\b(?:drift|mov|pan|tilt|zoom|shift|fail|broke)",
-    re.I,
-)
-_CAMERA_STATIC_MISSED_RE = re.compile(
-    r"\bcamera\s+(?:remained|stayed|stays?|is)\s+(?:static|still|locked)\b", re.I
-)
-_COMPLEX_MULTI_ACTOR_TIMING_RE = re.compile(
-    r"\b(?:(?:pour|spill|splash|dump|throw|toss)(?:s|es|ing)?\s+[^.;,\n]{0,36}\b(?:on|onto|over|at)\s+(?:him|her|them|his|their|each\s+other|the\s+other|someone)"
-    r"|hand(?:s|ing)?\s+(?:(?:over|off)\b|(?:it|them|(?:a|an|the)\s+[a-z]+)\s+(?:over|off)\b)|hand[\s-]+to[\s-]+hand\b"
-    r"|pass(?:es|ing)?\s+[^.;,\n]{0,28}\b(?:to|between)\s+(?:him|her|them|each\s+other|another)"
-    r"|multi[\s-]+hand\s+(?:handoff|exchange|pass)"
-    r"|(?:shov(?:e|es|ing)|push(?:es|ing)?|slap(?:s|ping)?|punch(?:es|ing)?|catch(?:es|ing)?|wrestl(?:e|es|ing))\s+(?:him|her|them|each\s+other|one\s+another))\b",
-    re.I,
-)
-_HAND_NOUN_PREFIXES = frozenset({
-    "a", "the", "my", "his", "her", "their", "its", "one", "both", "left", "right", "own", "bare",
-    "open", "free", "clenched", "two", "holds", "hold", "holding", "places", "place", "placing",
-    "lifts", "lift", "lifting", "raises", "raise", "raising", "takes", "take", "taking", "keeps",
-    "keep", "keeping", "puts", "put", "putting", "rests", "rest", "resting", "lays", "lay",
-    "laying", "waves", "wave", "waving",
-})  # fmt: skip
-_COMPLEX_FINE_MOTOR_PROP_RE = re.compile(
-    r"\b(?:(?:push|toppl|knock\s+over|balanc|unstack|stack)(?:s|es|ing)?\s+(?:over\s+)?(?:a\s+|the\s+)?(?:stack(?:ed)?|pile|tower|dominoes|crates?|boxes?|books?|cups?|glasses?|chairs?|blocks?)"
-    r"|(?:pour|spill)(?:s|ing)?\s+(?:the\s+|a\s+)?(?:wine|water|coffee|tea|liquid|paint|ink|drink|champagne|juice|milk|oil)\b"
-    r"|(?:tying|ties|unties|untying|thread(?:s|ing)?|(?:un)?button(?:s|ing)?|unlock(?:s|ing)?|pick(?:s|ing)?\s+(?:a|the)\s+lock|juggl(?:e|es|ing)|(?:dis)?assembl(?:e|es|ing)|fold(?:s|ing)?\s+origami|intricate\s+(?:finger|hand|prop)))\b",
-    re.I,
-)
-_COMPLEX_NEGATION_WORDS = frozenset({"no", "not", "never", "without", "avoid", "avoiding"})
+_cp, _w = prompts._cp, prompts._w
+_RM = {
+    "un": "unintended|unrequested|unwanted|spurious",
+    "st": "stack+ed|pile|tower|dominoes|crate+s|box+es|book+s|cup+s|glass+es|chair+s|block+s",
+    "cv": "shov~e,es,ing|push+es,ing|slap+s,ping|punch+es,ing|catch+es,ing|wrestl~e,es,ing",
+}
+_STATIC_MISSED_PATS = _cp("camera remained|stayed|stay+s|is static|still|locked")
+_DRIFT_SIMPLE_PATS = _cp("""$un ?camera drift|zoom|pan+ning|tilt+ing|dolly|pushin|pullback|orbit|
+movement|motion; $un ?camera push -in; $un ?camera pull -back; $un ?camera scale drift;
+$un ?camera framing drift|shift; dolly|zoom overshoot; scale drift""", _RM)  # fmt: skip
+_DRIFT_CAM_PATS = _cp("""camera|framing drift+s,ed,ing|wander+s,ed,ing|creep+s,ing|shift+s,ed,ing|
+pan+s,ned,ning|tilt+s,ed,ing|dolly+ing|dollies|mov~e,es,ed; camera|framing zoom+s,ed,ing in|out""")
+_DRIFT_NEG_PATS = _cp("requested|missing|absent; was requested; remained static")
+_LOCKED_CAM_PATS = _cp("lockedoff camera; locked -off camera")
+_LOCKED_DRIFT_PREFIXES = ("drift", "mov", "pan", "tilt", "zoom", "shift", "fail", "broke")
+_POUR_THROW_VERBS = _w("pour+s,ing spill+s,ing splash+es,ing dump+s,ing throw+s,ing toss+es,ing")
+_POUR_TGT_PATS = _cp("him|her|them|his|their|someone; each other; the other")
+_PASS_TGT_PATS = _cp("him|her|them|another; each other")
+_CONTACT_PATS = _cp("""$cv him|her|them; $cv each other; $cv one another;
+multi -hand handoff|exchange|pass""", _RM)  # fmt: skip
+_HAND_PATS = _cp("""hand -to -hand; hand+s,ing over|off; hand+s,ing it|them over|off;
+hand+s,ing a|an|the @a over|off""")
+_FINE_MOTOR_PATS = _cp("""tying|ties|unties|untying|thread+s,ing|button+s,ing|unbutton+s,ing|
+unlock+s,ing|juggl~e,es,ing|assembl~e,es,ing|disassembl~e,es,ing; push+es,ing|toppl~e,es,ing|
+balanc~e,es,ing|unstack+s,ing|stack+s,ing ?over ?a|the $st; knock+s,ing over ?over ?a|the $st;
+pour+s,ing|spill+s,ing ?a|the wine|water|coffee|tea|liquid|paint|ink|drink|champagne|juice|milk|
+oil; pick+s,ing a|the lock; fold+s,ing origami; intricate finger|hand|prop""", _RM)  # fmt: skip
+_HAND_NOUN_PREFIXES = _w("""a the my his her their its one both left right own bare open free
+clenched two hold+s,ing plac~e,es,ing lift+s,ing rais~e,es,ing tak~e,es,ing keep+s,ing put+s,ting
+rest+s,ing lay+s,ing wav~e,es,ing""")
+_COMPLEX_NEGATION_WORDS = _w("no not never without avoid avoiding")
 
 
 def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
     """True when video QC failed due to unintended camera or framing drift."""
     if qc is None or qc.passed:
         return False
+    ma = prompts._match_any
     for c in qc.failed_checks:
         if not c.hard or is_vision_unverified_check(c):
             continue
         if c.name in ("camera_stability", "framing_drift"):
             return True
         text = f"{c.detail or ''} {c.fix_hint or ''}".strip()
-        if (
-            c.name in ("vision_spec", "vision_artifacts", "temporal")
-            and text
-            and not _CAMERA_STATIC_MISSED_RE.search(text)
-            and _CAMERA_FRAMING_DRIFT_RE.search(text)
-        ):
-            return True
+        if c.name not in ("vision_spec", "vision_artifacts", "temporal") or not text:
+            continue
+        toks = prompts._tokenize(text)
+        if any(ma(toks, i, _STATIC_MISSED_PATS) for i in range(len(toks))):
+            continue
+        for i in range(len(toks)):
+            ek = ma(toks, i, _DRIFT_CAM_PATS)
+            if ma(toks, i, _DRIFT_SIMPLE_PATS) or (ek and not ma(toks, ek, _DRIFT_NEG_PATS, True)):
+                return True
+            if ck := ma(toks, i, _LOCKED_CAM_PATS):
+                ce = toks[ck - 1][2]
+                for tw, ts, _, _ in toks[ck:]:
+                    if ts - ce > 50 or set(text[ce:ts]) & set(".;\n"):
+                        break
+                    if tw.startswith(_LOCKED_DRIFT_PREFIXES):
+                        return True
     return False
 
 
@@ -519,10 +523,11 @@ def evaluate_flf2v_static_pin(
     """Check all mandatory guardrails for FLF2V same-frame static camera pinning."""
     if shot.type is ShotType.LIPSYNC or shot.requires_audio_input:
         return False, "never pin active lip-sync or audio-driven shots"
-    has_guide = bool((shot.end_frame_path or "").strip() or (shot.driving_video or "").strip())
-    if has_guide or shot.camera_path_zoom is not None:
+    has_g = bool((shot.end_frame_path or "").strip() or (shot.driving_video or "").strip())
+    if has_g or shot.camera_path_zoom is not None:
         return False, "shot already specifies an end frame, driving video, or zoom guide"
-    if not prompts.is_locked_off_non_locomotion_shot(shot):
+    locked = prompts.is_locked_off_non_locomotion_shot
+    if not locked(shot):
         return False, "never pin locomotion or dynamic-camera shots"
     if manifest is None:
         return True, "ok"
@@ -541,32 +546,12 @@ def evaluate_flf2v_static_pin(
                 if shot.flf2v_static_pin:
                     break
                 continue
-            elig = (
-                s.flf2v_static_pin and not _active(s) and s.video.status is not AssetStatus.PASSED
-            )
-            if (
-                elig
-                and not (s.end_frame_path or "").strip()
-                and prompts.is_locked_off_non_locomotion_shot(s)
-            ):
+            pend = s.flf2v_static_pin and not _active(s) and s.video.status != AssetStatus.PASSED
+            if pend and not (s.end_frame_path or "").strip() and locked(s):
                 used += 1
     if used >= cap:
         return False, f"per-song static pin cap reached ({used}/{cap}, {max_share:.0%})"
     return True, "ok"
-
-
-def _has_unnegated_match(
-    pattern: re.Pattern[str], text: str, *, reject_hand_noun: bool = False
-) -> bool:
-    for m in pattern.finditer(text):
-        pre = re.split(r"[.!?;:\n]", text[max(0, m.start() - 32) : m.start()])[-1].lower()
-        ws = re.findall(r"[a-z]+", pre)
-        if any(w in _COMPLEX_NEGATION_WORDS for w in ws[-3:]):
-            continue
-        is_hand = reject_hand_noun and m.group(0).lower().startswith(("hand ", "hands "))
-        if not (is_hand and ws and ws[-1] in _HAND_NOUN_PREFIXES):
-            return True
-    return False
 
 
 def is_complex_timing_or_prop_motion(
@@ -576,11 +561,45 @@ def is_complex_timing_or_prop_motion(
     text = motion_text if motion_text is not None else prompts._effective_motion_text(shot)
     if not text:
         return False, None
-    if _has_unnegated_match(_COMPLEX_MULTI_ACTOR_TIMING_RE, text, reject_hand_noun=True):
-        return True, "multi_actor_timing"
-    if _has_unnegated_match(_COMPLEX_FINE_MOTOR_PROP_RE, text):
-        return True, "complex_prop_manipulation"
-    return False, None
+    toks, ma = prompts._tokenize(text), prompts._match_any
+
+    def _pre(pos: int) -> list[str]:
+        return prompts._alpha_words(prompts._last_segment(text[max(0, pos - 32) : pos], ".!?;:\n"))
+
+    def _win(i: int, span: int, preps: tuple[str, ...], tgt: tuple[prompts._Phrase, ...]) -> bool:
+        end = toks[i][2]
+        if end >= len(text) or not text[end].isspace():
+            return False
+        ws = end
+        while ws < len(text) and text[ws] in " \t\r":
+            ws += 1
+        for j in range(i + 1, len(toks)):
+            if toks[j][1] - ws > span or set(text[ws : toks[j][1]]) & set(".;,\n"):
+                break
+            if toks[j][0] in preps and ma(toks, j + 1, tgt, True):
+                return True
+        return False
+
+    for i, (w, start, end, _) in enumerate(toks):
+        hit, rej = False, False
+        if w in _POUR_THROW_VERBS:
+            hit = _win(i, 36, ("on", "onto", "over", "at"), _POUR_TGT_PATS)
+        elif w in ("pass", "passes", "passing"):
+            hit = _win(i, 28, ("to", "between"), _PASS_TGT_PATS)
+        elif ma(toks, i, _CONTACT_PATS):
+            hit = True
+        elif ma(toks, i, _HAND_PATS):
+            hit, rej = True, w in ("hand", "hands") and end < len(text) and text[end].isspace()
+        ws = _pre(start) if hit else []
+        if hit and not (set(ws[-3:]) & _COMPLEX_NEGATION_WORDS) and not (
+            rej and ws and ws[-1] in _HAND_NOUN_PREFIXES
+        ):  # fmt: skip
+            return True, "multi_actor_timing"
+    fine = any(
+        ma(toks, i, _FINE_MOTOR_PATS) and not (set(_pre(s)[-3:]) & _COMPLEX_NEGATION_WORDS)
+        for i, (_, s, _, _) in enumerate(toks)
+    )
+    return (True, "complex_prop_manipulation") if fine else (False, None)
 
 
 def model_limit_info(category: str) -> ModelLimitInfo | None:
@@ -1464,21 +1483,16 @@ class RetryPolicy:
             identical_run = _identical_failed_prompt_run(cycle_prior)
             complex_motion, complex_kind = is_complex_timing_or_prop_motion(shot)
             failed_tries = sum(
-                1
-                for a in cycle_prior
-                if not a.error
-                and a.qc
-                and not a.qc.passed
+                1 for a in cycle_prior
+                if not a.error and a.qc and not a.qc.passed
                 and not _only_vision_unverified_failures(a)
-            )
+            )  # fmt: skip
             identical_hit = identical_limit is not None and identical_run >= identical_limit
             if identical_hit or (complex_motion and failed_tries >= 2):
                 log.info(
                     "%s video: escalating after %d failed attempt(s) (%s) to structural simplify",
-                    shot.id,
-                    max(identical_run, failed_tries),
-                    complex_kind or "identical_prompt",
-                )
+                    shot.id, max(identical_run, failed_tries), complex_kind or "identical_prompt",
+                )  # fmt: skip
                 return AttemptPlan(
                     number=number,
                     strategy=RetryStrategy.REWRITE_PROMPT,
@@ -1610,11 +1624,9 @@ class RetryPolicy:
                 )
             if structural and plan.strategy is RetryStrategy.REWRITE_PROMPT:
                 plan = replace(
-                    plan,
-                    structural_simplify=True,
-                    propose_cut_redesign=redesign,
-                    redesign_suggestion=redesign_note,
-                )
+                    plan, structural_simplify=True,
+                    propose_cut_redesign=redesign, redesign_suggestion=redesign_note,
+                )  # fmt: skip
             state.director_note = None
         elif plan.strategy is RetryStrategy.ESCALATE_PROFILE and autonomous and not user_owned:
             # When profile escalation preempts REWRITE_PROMPT on a lipsync/face-only failure

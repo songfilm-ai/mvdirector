@@ -1270,40 +1270,29 @@ class ImageQC:
         return [present, framing, identity], None
 
 
-_PARITY_GRID_W, _PARITY_GRID_H = 128, 72
-
-
 def _to_uint8_rgb_array(img: np.ndarray) -> np.ndarray | None:
     arr = np.asarray(img)
-    if arr.ndim == 3 and arr.shape[2] == 1:
-        arr = arr[:, :, 0]
+    arr = arr[:, :, 0] if arr.ndim == 3 and arr.shape[2] == 1 else arr
     bad_ch = arr.ndim == 3 and arr.shape[2] not in (3, 4)
     if arr.ndim not in (2, 3) or min(arr.shape[:2]) < 8 or bad_ch or not np.all(np.isfinite(arr)):
         return None
     if np.issubdtype(arr.dtype, np.floating):
-        hi, lo = (float(np.max(arr)), float(np.min(arr))) if arr.size else (0.0, 0.0)
-        arr = np.rint(arr * 255.0 if lo >= 0.0 and hi <= 1.0 else arr)
+        arr = np.rint(arr * 255.0 if arr.size and arr.min() >= 0.0 and arr.max() <= 1.0 else arr)
     return np.asarray(Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert("RGB"))
 
 
 def check_end_frame_framing_parity(
-    start_image: np.ndarray,
-    end_image: np.ndarray,
-    *,
-    locomotion: bool = False,
-    face_analyzer: FaceAnalyzer | None = None,
-    aspect_tolerance: float = 0.05,
-    max_scale_ratio: float = 1.65,
-    locomotion_max_scale_ratio: float = 2.60,
-    hard: bool = True,
-) -> CheckResult:
+    start_image: np.ndarray, end_image: np.ndarray, *, locomotion: bool = False,
+    face_analyzer: FaceAnalyzer | None = None, aspect_tolerance: float = 0.05,
+    max_scale_ratio: float = 1.65, locomotion_max_scale_ratio: float = 2.60, hard: bool = True,
+) -> CheckResult:  # fmt: skip
     """Deterministic framing, layout, palette, and scale-parity guard for FLF2V end-frames."""
 
     def _mk(st: CheckStatus, sc: float, msg: str, m: dict[str, float] | None = None) -> CheckResult:
-        hint = "Keep Frame 1 camera distance, framing, and set layout." if msg else None
         return CheckResult(
-            name="end_frame_framing_parity", status=st, hard=hard,
-            score=sc, detail=msg, fix_hint=hint, metrics=m or {},
+            name="end_frame_framing_parity", status=st, hard=hard, score=sc, detail=msg,
+            fix_hint="Keep Frame 1 camera distance, framing, and set layout." if msg else None,
+            metrics=m or {},
         )  # fmt: skip
 
     s_rgb, e_rgb = _to_uint8_rgb_array(start_image), _to_uint8_rgb_array(end_image)
@@ -1311,26 +1300,21 @@ def check_end_frame_framing_parity(
         return _mk(CheckStatus.FAILED, 0.0, "start or synthesized end-frame image is degenerate")
     s_ar, e_ar = s_rgb.shape[1] / max(s_rgb.shape[0], 1), e_rgb.shape[1] / max(e_rgb.shape[0], 1)
     ar_diff = abs(e_ar - s_ar) / max(s_ar, 1e-6)
-    sz = (_PARITY_GRID_W, _PARITY_GRID_H)
-    a, b = (np.asarray(Image.fromarray(im).resize(sz), dtype=np.float32) for im in (s_rgb, e_rgb))
-
-    pal_terms = []
-    for ch in range(3):
-        ha = np.histogram(a[..., ch], 16, (0.0, 256.0))[0].astype(np.float64)
-        hb = np.histogram(b[..., ch], 16, (0.0, 256.0))[0].astype(np.float64)
-        pal_terms.append(float(np.minimum(ha / max(ha.sum(), 1.0), hb / max(hb.sum(), 1.0)).sum()))
-    palette_sim = float(np.mean(pal_terms))
+    a, b = (np.asarray(Image.fromarray(im).resize((128, 72)), np.float32) for im in (s_rgb, e_rgb))
+    pal_sim = 0.0
+    for c in range(3):
+        x, y = (np.histogram(im[..., c], 16, (0.0, 256.0))[0].astype(np.float64) for im in (a, b))
+        pal_sim += float(np.minimum(x / max(x.sum(), 1.0), y / max(y.sum(), 1.0)).sum()) / 3.0
     diff_tiles = np.abs(a - b).reshape(6, 12, 8, 16, 3).mean(axis=(1, 3, 4))
-    bg_tile_sim = float(np.percentile(1.0 - diff_tiles / 255.0, 65.0 if locomotion else 50.0))
-    bh, bw = max(1, round(_PARITY_GRID_H * 0.18)), max(1, round(_PARITY_GRID_W * 0.18))
-    bmask = np.zeros((_PARITY_GRID_H, _PARITY_GRID_W), dtype=bool)
-    bmask[:bh, :] = bmask[-bh:, :] = bmask[:, :bw] = bmask[:, -bw:] = True
+    bg_sim = float(np.percentile(1.0 - diff_tiles / 255.0, 65.0 if locomotion else 50.0))
+    bmask = np.zeros((72, 128), dtype=bool)
+    bmask[:13, :] = bmask[-13:, :] = bmask[:, :23] = bmask[:, -23:] = True
     a_b, b_b = a[bmask], b[bmask]
     border_sim = 1.0 - float(np.mean(np.abs(a_b - b_b))) / 255.0
     a_std, b_std = float(np.std(a_b)), float(np.std(b_b))
     border_corr: float | None = None
     if a_std >= 15.0 and b_std >= 15.0:
-        af, bf = a_b.reshape(-1) - float(np.mean(a_b)), b_b.reshape(-1) - float(np.mean(b_b))
+        af, bf = a_b.ravel() - float(np.mean(a_b)), b_b.ravel() - float(np.mean(b_b))
         denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
         border_corr = float(np.dot(af, bf) / denom) if denom > 1e-6 else None
     scale_ratio: float | None = None
@@ -1352,25 +1336,25 @@ def check_end_frame_framing_parity(
                 fgs.append(float(rows[-1] - rows[0] + 1) / float(arr.shape[0]))
         if len(fgs) == 2 and min(fgs) > 0.0:
             scale_ratio, scale_src = max(fgs) / min(fgs), "foreground_bbox"
-    eff_scale = locomotion_max_scale_ratio if locomotion else max_scale_ratio
-    eff_bg, eff_corr, eff_pal = (0.65, 0.35, 0.50) if locomotion else (0.72, 0.45, 0.55)
-    fails: list[str] = []
-    if ar_diff > aspect_tolerance:
-        fails.append(f"aspect ratio mismatch ({s_ar:.3f} vs {e_ar:.3f})")
-    if scale_ratio is not None and scale_ratio > eff_scale:
-        fails.append(f"{scale_src} scale {scale_ratio:.2f}x > {eff_scale:.2f}x")
-    if palette_sim < eff_pal:
-        fails.append(f"palette similarity {palette_sim:.2f} below {eff_pal:.2f}")
-    if bg_tile_sim < eff_bg:
-        fails.append(f"background layout {bg_tile_sim:.2f} below {eff_bg:.2f}")
-    if border_corr is not None and border_corr < eff_corr and border_sim < 0.90:
-        fails.append(f"border framing correlation {border_corr:.2f} below {eff_corr:.2f}")
+    eff_s = locomotion_max_scale_ratio if locomotion else max_scale_ratio
+    eff_bg, eff_c, eff_p = (0.65, 0.35, 0.50) if locomotion else (0.72, 0.45, 0.55)
+    fails = [
+        m for ok, m in (
+            (ar_diff > aspect_tolerance, f"aspect ratio mismatch ({s_ar:.3f} vs {e_ar:.3f})"),
+            (scale_ratio is not None and scale_ratio > eff_s,
+             f"{scale_src} scale {scale_ratio or 0:.2f}x > {eff_s:.2f}x"),
+            (pal_sim < eff_p, f"palette similarity {pal_sim:.2f} below {eff_p:.2f}"),
+            (bg_sim < eff_bg, f"background layout {bg_sim:.2f} below {eff_bg:.2f}"),
+            (border_corr is not None and border_corr < eff_c and border_sim < 0.90,
+             f"border framing correlation {border_corr or 0:.2f} below {eff_c:.2f}"),
+        ) if ok
+    ]  # fmt: skip
     metrics: dict[str, float] = {
-        "aspect_diff": round(ar_diff, 4), "palette_similarity": round(palette_sim, 4),
-        "bg_tile_similarity": round(bg_tile_sim, 4), "border_similarity": round(border_sim, 4),
-        "locomotion": 1.0 if locomotion else 0.0,
+        "aspect_diff": round(ar_diff, 4), "palette_similarity": round(pal_sim, 4),
+        "bg_tile_similarity": round(bg_sim, 4), "border_similarity": round(border_sim, 4),
+        "locomotion": float(locomotion),
     }  # fmt: skip
-    terms = [palette_sim, bg_tile_sim, border_sim]
+    terms = [pal_sim, bg_sim, border_sim]
     if border_corr is not None:
         metrics["border_correlation"] = round(border_corr, 4)
         terms.append(max(0.0, min(1.0, (border_corr + 1.0) / 2.0)))

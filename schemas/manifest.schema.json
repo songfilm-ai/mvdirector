@@ -1498,6 +1498,12 @@
           ],
           "default": null,
           "description": "Adjusted camera move proposed on video retry."
+        },
+        "flf2v_static_pin": {
+          "default": false,
+          "description": "Pin end_image to start still on video retry for drifted locked-off shots.",
+          "title": "Flf2V Static Pin",
+          "type": "boolean"
         }
       },
       "title": "RetryOverride",
@@ -2310,6 +2316,12 @@
           "default": null,
           "description": "Optional target end-frame image path for first/last-frame (FLF2V) workflows.",
           "title": "End Frame Path"
+        },
+        "flf2v_static_pin": {
+          "default": false,
+          "description": "Opt-in FLF2V pin (end_image = start_image) for locked-off ambient shots.",
+          "title": "Flf2V Static Pin",
+          "type": "boolean"
         },
         "camera_path_zoom": {
           "anyOf": [

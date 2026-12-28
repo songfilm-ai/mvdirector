@@ -2323,12 +2323,8 @@ def sanitize_retry_override_for_kind(
     """
     if kind is AssetKind.STILL:
         bad = [
-            f
-            for f, on in (
-                ("camera_move", override.camera_move is not None),
-                ("flf2v_static_pin", override.flf2v_static_pin),
-            )
-            if on
+            *(["camera_move"] if override.camera_move is not None else []),
+            *(["flf2v_static_pin"] if override.flf2v_static_pin else []),
         ]
         if not bad:
             return override

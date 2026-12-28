@@ -960,12 +960,9 @@ class VideoConfig(_Section):
         description="Opt-in: self-pin end_image=start_image on drift retries for static shots.",
     )
     flf2v_static_pin_max_share: float = Field(
-        default=0.20,
-        ge=0.0,
-        le=1.0,
-        allow_inf_nan=False,
+        default=0.20, ge=0.0, le=1.0, allow_inf_nan=False,
         description="Maximum share of shots allowed to use FLF2V same-frame static camera pinning.",
-    )
+    )  # fmt: skip
 
     @model_validator(mode="before")
     @classmethod

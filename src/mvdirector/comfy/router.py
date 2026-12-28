@@ -615,19 +615,15 @@ class ProfileRouter:
         return not ("end_image" in required and not has_end_guide)
 
     @staticmethod
-    def _shot_has_static_pin(shot: Shot) -> bool:
-        override = shot.video.retry_override
-        if not ((override is not None and override.flf2v_static_pin) or shot.flf2v_static_pin):
+    def _pin_ok(shot: Shot, static_pin_active: bool | None) -> bool:
+        if static_pin_active is not None:
+            return bool(static_pin_active)
+        ov = shot.video.retry_override
+        if not ((ov is not None and ov.flf2v_static_pin) or shot.flf2v_static_pin):
             return False
         from mvdirector.planning.prompts import is_locked_off_non_locomotion_shot
 
         return is_locked_off_non_locomotion_shot(shot)
-
-    @classmethod
-    def _pin_ok(cls, shot: Shot, static_pin_active: bool | None) -> bool:
-        return (
-            cls._shot_has_static_pin(shot) if static_pin_active is None else bool(static_pin_active)
-        )
 
     @classmethod
     def _shot_requires_flf(cls, shot: Shot, *, static_pin_active: bool | None = None) -> bool:
@@ -636,12 +632,10 @@ class ProfileRouter:
 
     @classmethod
     def _shot_has_end_guide(cls, shot: Shot, *, static_pin_active: bool | None = None) -> bool:
-        zoom_ok = shot.camera_path_zoom is not None and not shot.type.shows_singer
-        return (
-            bool((shot.end_frame_path or "").strip())
-            or zoom_ok
-            or cls._pin_ok(shot, static_pin_active)
+        end_or_zoom = bool((shot.end_frame_path or "").strip()) or (
+            shot.camera_path_zoom is not None and not shot.type.shows_singer
         )
+        return end_or_zoom or cls._pin_ok(shot, static_pin_active)
 
     def _resolve_legacy(
         self,

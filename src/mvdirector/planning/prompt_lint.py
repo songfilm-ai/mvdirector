@@ -1622,10 +1622,9 @@ def lint_shot_prompts(
     if still_prompt or motion_prompt:
         from mvdirector.planning import prompts as _prompts
 
-        sp = shot.spec
+        sp, bible = shot.spec, manifest.visual_bible
         scene_h = sp.still_scene if (sp and sp.still_scene.strip()) else still_prompt
         motion_h = sp.motion_action if (sp and sp.motion_action.strip()) else motion_prompt
-        bible = manifest.visual_bible
         props = bible.resolve_props(shot.props) if shot.props else bible.props
         sing = [p.name for p in props if not getattr(p, "is_plural", False)]
         for f in _prompts.audit_motion_prompt_hygiene(scene_h, motion_h, singular_prop_names=sing):
