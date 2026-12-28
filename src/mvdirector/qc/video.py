@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import re
@@ -728,6 +729,22 @@ def _maybe_soften_marginal_video_spec(
         checks[spec_idx] = softened
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """True when ``fn`` accepts keyword argument ``name`` directly or via ``**kwargs``."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            p.name == name
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for p in params
+    )
+
+
 class VideoQC:
     def __init__(
         self,
@@ -794,6 +811,7 @@ class VideoQC:
         margin: float | None = None,
         effective_pass: float | None = None,
         compiled: CompiledAttempt | None = None,
+        outputs_audio: bool = False,
     ) -> RemoteVideoQCResult:
         """Run deterministic (non-vision) video QC checks and sample keyframes locally."""
         eff_compiled = compiled or compile_shot_for_qc(manifest, shot, kind=AssetKind.VIDEO)
@@ -893,6 +911,9 @@ class VideoQC:
                 pass_score=eff_pass,
                 tempo_bpm=tempo_bpm,
                 compiled=eff_compiled,
+                clip_path=path,
+                clip_has_audio=bool(getattr(info, "has_audio", False)),
+                outputs_audio=outputs_audio,
             )
         elif self._cfg.mouth_leak_enabled and shot.lock_mouth and shot.type.shows_singer:
             leak_check = self._mouth_leak_check(frames, shot, compiled=eff_compiled)
@@ -988,6 +1009,7 @@ class VideoQC:
         genre: str | None = None,
         supports_camera_motion: bool = True,
         compiled: CompiledAttempt | None = None,
+        outputs_audio: bool = False,
     ) -> QCReport:
         eff_compiled = compiled or compile_shot_for_qc(
             manifest,
@@ -1000,6 +1022,11 @@ class VideoQC:
         effective_pass = min(1.0, self._qc.pass_score + margin)
         local_result: RemoteVideoQCResult | None = None
         if self._remote_local_qc is not None:
+            extra_remote = (
+                {"outputs_audio": outputs_audio}
+                if _accepts_kwarg(self._remote_local_qc.evaluate_video_local, "outputs_audio")
+                else {}
+            )
             local_result = self._remote_local_qc.evaluate_video_local(
                 path=path,
                 shot=shot,
@@ -1025,6 +1052,7 @@ class VideoQC:
                 video_config=self._video,
                 qc_check_plugins=self._qc_check_plugins,
                 compiled=eff_compiled,
+                **extra_remote,
             )
         if local_result is None:
             reference = self._ensure_local_backends(reference)
@@ -1043,6 +1071,7 @@ class VideoQC:
                 margin=margin,
                 effective_pass=effective_pass,
                 compiled=eff_compiled,
+                outputs_audio=outputs_audio,
             )
         checks = list(local_result.checks)
         if local_result.early_technical_fail:
@@ -1568,6 +1597,103 @@ class VideoQC:
             )
         ]
 
+    def _measure_clip_audio_xcorr(
+        self,
+        clip_path: Path | None,
+        clip_has_audio: bool,
+        ref_mono: np.ndarray,
+        sample_rate: int,
+        max_lag_seconds: float,
+    ) -> lipsync.AudioXcorrMeasurement | None:
+        """Cross-correlate a clip's embedded audio stream against the reference vocal slice."""
+        if (
+            clip_path is None
+            or not clip_has_audio
+            or sample_rate <= 0
+            or not math.isfinite(max_lag_seconds)
+            or max_lag_seconds <= 0.0
+        ):
+            return None
+        work_sr = sample_rate if 8000 <= sample_rate <= 48000 else 16000
+        ref_work = np.asarray(ref_mono, dtype=np.float64)
+        if work_sr != sample_rate:
+            try:
+                import librosa  # lazy: core dependency, only needed for exotic sample rates
+
+                ref_work = librosa.resample(
+                    ref_work, orig_sr=sample_rate, target_sr=work_sr
+                ).astype(np.float64)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Audio xcorr resample failed for %s: %s", clip_path, exc)
+                return None
+        ref_duration = len(ref_mono) / float(sample_rate)
+        max_dur = min(120.0, max(1.0, ref_duration + max_lag_seconds + 2.0))
+        try:
+            clip_mono, decoded_sr = media.extract_audio_mono(
+                clip_path, sample_rate=work_sr, max_duration=max_dur
+            )
+        except (MediaToolError, OSError, sf.LibsndfileError, ValueError) as exc:
+            log.debug("Skipping embedded-audio xcorr for %s: %s", clip_path, exc)
+            return None
+        if decoded_sr != work_sr:
+            return None
+        min_conf = max(
+            lipsync.DEFAULT_AUDIO_XCORR_MIN_CONFIDENCE,
+            float(self._cfg.lipsync_min_confidence),
+        )
+        return lipsync.measure_audio_xcorr(
+            clip_mono,
+            ref_work,
+            work_sr,
+            max_lag_seconds=max_lag_seconds,
+            min_confidence=min_conf,
+        )
+
+    def _apply_sync_delay_metrics(
+        self,
+        sync_metrics: dict[str, float],
+        *,
+        outputs_audio: bool,
+        clip_path: Path | None,
+        clip_has_audio: bool,
+        mono: np.ndarray,
+        sample_rate: int,
+        neural_result: lipsync.SyncMeasurement | None = None,
+        neural_lag_seconds: float = 0.0,
+        beats_decoys: bool = True,
+    ) -> None:
+        """Populate ``sync_delay_seconds``, ``sync_delay_source``, and audio-xcorr diagnostics."""
+        xcorr = (
+            self._measure_clip_audio_xcorr(
+                clip_path, clip_has_audio, mono, sample_rate, self._cfg.lipsync_max_lag_seconds
+            )
+            if outputs_audio
+            else None
+        )
+        if xcorr is not None:
+            sync_metrics["audio_xcorr_lag_seconds"] = round(xcorr.lag_seconds, 4)
+            sync_metrics["audio_xcorr_confidence"] = round(xcorr.confidence, 4)
+        if xcorr is not None and xcorr.accepted:
+            sync_metrics["sync_delay_seconds"] = round(xcorr.lag_seconds, 4)
+            sync_metrics["sync_delay_source"] = lipsync.SYNC_DELAY_SOURCE_AUDIO_XCORR
+            return
+        if neural_result is not None and self._lipsync_scorer is not None:
+            conf = neural_result.confidence
+            neural_ok = (
+                conf is not None
+                and math.isfinite(conf)
+                and conf > 0.0
+                and conf >= self._cfg.lipsync_min_confidence
+                and neural_result.correlation >= self._cfg.lipsync_bad
+                and beats_decoys
+            )
+            if neural_ok:
+                sync_metrics["sync_delay_seconds"] = neural_lag_seconds
+                sync_metrics["sync_delay_source"] = lipsync.SYNC_DELAY_SOURCE_NEURAL
+                return
+        sync_metrics["sync_delay_seconds"] = 0.0
+        sync_metrics["sync_delay_source"] = lipsync.SYNC_DELAY_SOURCE_NONE
+
     def _lipsync_checks(
         self,
         frames: list[np.ndarray],
@@ -1579,6 +1705,9 @@ class VideoQC:
         pass_score: float | None = None,
         tempo_bpm: float | None = None,
         compiled: CompiledAttempt | None = None,
+        clip_path: Path | None = None,
+        clip_has_audio: bool = False,
+        outputs_audio: bool = False,
     ) -> list[CheckResult]:
         names = ("face_presence", "lipsync")
         eff_framing = compiled.framing if compiled is not None else shot.framing
@@ -1587,7 +1716,7 @@ class VideoQC:
                 skipped(n, f"mouth too small to measure in a {eff_framing.value} shot")
                 for n in names
             ]
-        if self._lipsync_scorer is None and self._mouth is None:
+        if self._lipsync_scorer is None and self._mouth is None and not outputs_audio:
             return [skipped(n, "lip-sync scorer unavailable") for n in names]
 
         try:
@@ -1605,6 +1734,26 @@ class VideoQC:
             self._cfg.lipsync_min_active_vocal_ratio > 0.0
             and vocal_ratio < self._cfg.lipsync_min_active_vocal_ratio
         )
+        if self._lipsync_scorer is None and self._mouth is None:
+            sync_metrics_only: dict[str, float] = {}
+            self._apply_sync_delay_metrics(
+                sync_metrics_only,
+                outputs_audio=outputs_audio and not sparse_vocal,
+                clip_path=clip_path,
+                clip_has_audio=clip_has_audio,
+                mono=mono,
+                sample_rate=sample_rate,
+            )
+            return [
+                skipped("face_presence", "lip-sync scorer unavailable"),
+                CheckResult(
+                    name="lipsync",
+                    status=CheckStatus.SKIPPED,
+                    hard=False,
+                    detail="lip-sync scorer unavailable",
+                    metrics=sync_metrics_only,
+                ),
+            ]
 
         singing_count = len(manifest.singing_characters(shot))
         needed_singers = min(singing_count, 2) if singing_count >= 2 else 1
@@ -1755,14 +1904,19 @@ class VideoQC:
             in_sync = in_sync and beats_decoys
         if result.confidence is not None:
             sync_metrics["sync_confidence"] = round(result.confidence, 4)
-        # Compute recommended playback offset compensation (sync_delay_seconds) and viewer-visible
-        # face-fraction desync_risk (inspired by VisualFrisson/ComfyUI-OneShotMV &
-        # JavaDerek/music-video-pipeline).
-        conf_ok = result.confidence is None or result.confidence >= self._cfg.lipsync_min_confidence
-        if conf_ok and result.correlation >= self._cfg.lipsync_bad:
-            sync_metrics["sync_delay_seconds"] = lag_seconds
-        else:
-            sync_metrics["sync_delay_seconds"] = 0.0
+        # Compute recommended playback offset compensation (audio xcorr > neural sync scorer;
+        # raw visual mouth-opening vs. vocal-RMS lag never drives sync_delay_seconds).
+        self._apply_sync_delay_metrics(
+            sync_metrics,
+            outputs_audio=outputs_audio,
+            clip_path=clip_path,
+            clip_has_audio=clip_has_audio,
+            mono=mono,
+            sample_rate=sample_rate,
+            neural_result=result,
+            neural_lag_seconds=lag_seconds,
+            beats_decoys=beats_decoys,
+        )
         face_mouth_boxes: list[tuple[float, float, float, float]] = []
         if self._faces is not None and frames:
             step = max(1, len(frames) // 5)
