@@ -260,7 +260,14 @@ def _phoneme_positions(raw_word: str) -> tuple[str, list[tuple[int, PhonemeSymbo
                 or (i == 0 and token.startswith(_SILENT_P_PREFIXES))
             ):
                 continue
-            if ch == "b" and i == n - 1 and i > 0 and token[i - 1] == "m":
+            if ch == "b" and (
+                (i == n - 1 and i > 0 and token[i - 1] == "m")
+                or (
+                    i + 1 < n
+                    and token[i + 1] == "t"
+                    and (i + 2 == n or any(s in token for s in ("debt", "doubt", "subtl")))
+                )
+            ):
                 continue
             hits.append((i, _BILABIAL_MAP[ch], "bilabial_closure"))
         elif ch == "w" and not (
@@ -276,22 +283,17 @@ def _parse_word_item(item: Any) -> tuple[str, float, float] | None:
     get = item.get if isinstance(item, Mapping) else lambda k: getattr(item, k, None)
     word = get("word") if get("word") is not None else get("text")
     s_raw, e_raw = get("start"), get("end")
-    if (
-        not isinstance(word, str)
-        or s_raw is None
-        or e_raw is None
-        or isinstance(s_raw, bool)
-        or isinstance(e_raw, bool)
-    ):
+    if not isinstance(word, str) or s_raw is None or e_raw is None:
+        return None
+    if isinstance(s_raw, bool) or isinstance(e_raw, bool):
         return None
     try:
         start, end = float(s_raw), float(e_raw)
     except (TypeError, ValueError):
         return None
     text = " ".join(word.split()).strip()
-    if not (text and math.isfinite(start) and math.isfinite(end) and start >= 0.0):
-        return None
-    return text, start, max(start, end)
+    ok = bool(text) and math.isfinite(start) and math.isfinite(end) and start >= 0.0
+    return (text, start, max(start, end)) if ok else None
 
 
 def extract_bilabial_phoneme_anchors(
@@ -316,33 +318,28 @@ def extract_bilabial_phoneme_anchors(
         return []
     sp_ok = not isinstance(min_spacing_seconds, bool) and math.isfinite(min_spacing_seconds)
     spacing = max(0.0, float(min_spacing_seconds)) if sp_ok else 0.06
-
-    candidates: list[PhonemeAnchor] = []
+    cands: list[PhonemeAnchor] = []
     for item in words:
         parsed = _parse_word_item(item)
-        if parsed is None:
+        if not parsed:
             continue
-        display_word, w_start, w_end = parsed
-        if w_end < start_s or (end_s is not None and w_start > end_s):
+        word, ws, we = parsed
+        if we < start_s or (end_s is not None and ws > end_s):
             continue
-        token, hits = _phoneme_positions(display_word)
+        tok, hits = _phoneme_positions(word)
         if not hits:
             continue
-        w_dur, t_len = max(0.0, w_end - w_start), max(1, len(token))
+        dur, n = max(0.0, we - ws), max(1, len(tok))
         for idx, sym, kind in hits:
-            t_abs = w_start + (0.05 if idx == 0 else min(0.92, idx / t_len)) * w_dur
-            if t_abs < start_s - 1e-6 or (end_s is not None and t_abs > end_s + 1e-6):
+            t = ws + (0.05 if idx == 0 else min(0.92, idx / n)) * dur
+            if t < start_s - 1e-6 or (end_s is not None and t > end_s + 1e-6):
                 continue
-            c = max(start_s, min(end_s, t_abs) if end_s is not None else t_abs)
-            candidates.append(
-                PhonemeAnchor(
-                    round(c, 3), round(max(0.0, c - start_s), 3), sym, kind, display_word[:48]
-                )
-            )
-
-    candidates.sort(key=lambda a: (a.time, a.phoneme))
+            c = max(start_s, min(end_s, t) if end_s is not None else t)
+            rel = round(max(0.0, c - start_s), 3)
+            cands.append(PhonemeAnchor(round(c, 3), rel, sym, kind, word[:48]))
+    cands.sort(key=lambda a: (a.time, a.phoneme))
     out: list[PhonemeAnchor] = []
-    for a in candidates:
+    for a in cands:
         if not out or abs(a.time - out[-1].time) >= spacing:
             out.append(a)
             if len(out) >= limit:
@@ -352,8 +349,6 @@ def extract_bilabial_phoneme_anchors(
 
 @dataclass(frozen=True)
 class TailQualityAssessment:
-    """Windowed active-vocal core vs. post-vocal tail quality measurement for lip-sync shots."""
-
     vocal_end_seconds: float
     tail_duration_seconds: float
     vocal_core_correlation: float
@@ -374,71 +369,49 @@ def assess_lipsync_tail_quality(
     min_tail_seconds: float = 0.45,
 ) -> TailQualityAssessment | None:
     """Detect trailing post-vocal break-of-character on takes whose sung vocal core is strong."""
-    length = min(len(mouth), len(envelope))
-    if length < 6 or isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0.0:
+    n = min(len(mouth), len(envelope))
+    if n < 6 or isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0.0:
         return None
-    mouth_arr = np.asarray(mouth[:length], dtype=np.float64)
-    env_arr = np.asarray(envelope[:length], dtype=np.float64)
-    finite_env = np.isfinite(env_arr)
-    if not finite_env.any():
+    m_arr = np.asarray(mouth[:n], dtype=np.float64)
+    e_arr = np.asarray(envelope[:n], dtype=np.float64)
+    fin = np.isfinite(e_arr)
+    if not fin.any():
         return None
-    env_vals = env_arr[finite_env]
-    peak = float(env_vals.max())
+    ev = e_arr[fin]
+    peak = float(ev.max())
     if peak < 0.01:
         return None
-    p95 = float(np.percentile(env_vals, 95))
-    thresh = max(0.01, (p95 if p95 > 0.0 else peak) * 0.12)
-    active = np.flatnonzero(finite_env & (env_arr >= thresh))
+    p95 = float(np.percentile(ev, 95))
+    active = np.flatnonzero(fin & (e_arr >= max(0.01, (p95 if p95 > 0.0 else peak) * 0.12)))
     if active.size == 0:
         return None
-
-    last_active = int(active[-1])
-    vocal_end_s, clip_dur_s = (last_active + 1) / fps, length / fps
-    tail_dur_s = max(0.0, clip_dur_s - vocal_end_s)
-    if vocal_end_s < min_vocal_core_seconds or tail_dur_s < min_tail_seconds:
+    core_end = min(n, int(active[-1]) + 1)
+    v_end, dur = core_end / fps, n / fps
+    tail_s = max(0.0, dur - v_end)
+    if v_end < min_vocal_core_seconds or tail_s < min_tail_seconds:
         return None
-
-    core_end = min(length, last_active + 1)
-    core_corr = measure_sync(
-        mouth_arr[:core_end], env_arr[:core_end], max_lag_frames, smooth_width=smooth_width
-    ).correlation
-    pad_s = 0.12
-    tail_start = min(length - 1, core_end + max(1, int(round(pad_s * fps))))
-    valid_tail = mouth_arr[tail_start:][np.isfinite(mouth_arr[tail_start:])]
-    if valid_tail.size < 3:
-        return TailQualityAssessment(
-            round(vocal_end_s, 3), round(tail_dur_s, 3), round(core_corr, 4), 0.0
-        )
-
-    valid_core = mouth_arr[:core_end][np.isfinite(mouth_arr[:core_end])]
-    closed_base = float(np.percentile(valid_core, 15)) if valid_core.size >= 4 else 0.015
-    tail_excess = max(0.0, float(np.mean(valid_tail)) - closed_base)
-    half = max(1, valid_tail.size // 2)
-    tail_ramp = max(0.0, float(np.mean(valid_tail[half:]) - np.mean(valid_tail[:half])))
-    tail_std = float(np.std(valid_tail))
-    drift = max(tail_excess, tail_ramp, tail_std)
-    tail_broken = (
-        float(np.percentile(valid_tail, 85)) >= 0.065
-        or max(tail_excess, tail_ramp) >= 0.032
-        or tail_std >= 0.022
-    )
-    rec_at: float | None = None
-    reason = ""
-    if core_corr >= min_core_correlation and tail_broken:
-        cut_s = min(clip_dur_s - 0.15, vocal_end_s + pad_s)
-        if cut_s >= min_vocal_core_seconds and (clip_dur_s - cut_s) >= 0.25:
-            rec_at = round(cut_s, 3)
-            reason = (
-                f"strong vocal core (r={core_corr:.2f}) with post-lyric tail drift ({drift:.3f})"
-            )
-    return TailQualityAssessment(
-        round(vocal_end_s, 3),
-        round(tail_dur_s, 3),
-        round(core_corr, 4),
-        round(drift, 4),
-        rec_at,
-        reason,
-    )
+    cc = measure_sync(m_arr[:core_end], e_arr[:core_end], max_lag_frames, smooth_width=smooth_width)
+    c_val, pad = cc.correlation, 0.12
+    t0 = min(n - 1, core_end + max(1, int(round(pad * fps))))
+    vt = m_arr[t0:][np.isfinite(m_arr[t0:])]
+    if vt.size < 3:
+        return TailQualityAssessment(round(v_end, 3), round(tail_s, 3), round(c_val, 4), 0.0)
+    vc = m_arr[:core_end][np.isfinite(m_arr[:core_end])]
+    base = float(np.percentile(vc, 15)) if vc.size >= 4 else 0.015
+    ex = max(0.0, float(np.mean(vt)) - base)
+    half = max(1, vt.size // 2)
+    ramp = max(0.0, float(np.mean(vt[half:]) - np.mean(vt[:half])))
+    std = float(np.std(vt))
+    drift = max(ex, ramp, std)
+    broken = float(np.percentile(vt, 85)) >= 0.065 or max(ex, ramp) >= 0.032 or std >= 0.022
+    rec, reason = None, ""
+    if c_val >= min_core_correlation and broken:
+        cut = min(dur - 0.15, v_end + pad)
+        if cut >= min_vocal_core_seconds and (dur - cut) >= 0.25:
+            rec = round(cut, 3)
+            reason = f"strong vocal core (r={c_val:.2f}) with post-lyric tail drift ({drift:.3f})"
+    v_r, t_r, c_r, d_r = round(v_end, 3), round(tail_s, 3), round(c_val, 4), round(drift, 4)
+    return TailQualityAssessment(v_r, t_r, c_r, d_r, rec, reason)
 
 
 def extract_mouth_box_from_qc(qc: Any) -> list[float] | None:
@@ -448,27 +421,24 @@ def extract_mouth_box_from_qc(qc: Any) -> list[float] | None:
         return None
     for chk in checks:
         name = chk.get("name") if isinstance(chk, Mapping) else getattr(chk, "name", None)
-        metrics = chk.get("metrics") if isinstance(chk, Mapping) else getattr(chk, "metrics", None)
-        if name != "lipsync" or not isinstance(metrics, Mapping):
+        m = chk.get("metrics") if isinstance(chk, Mapping) else getattr(chk, "metrics", None)
+        if name != "lipsync" or not isinstance(m, Mapping):
             continue
-        raw = [metrics.get(k) for k in ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h")]
         vals: list[float] = []
-        for v in raw:
+        for k in ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h"):
+            v = m.get(k)
             if v is None or isinstance(v, bool):
                 break
             try:
                 vals.append(float(v))
             except (TypeError, ValueError):
                 break
-        if len(vals) != 4:
-            continue
-        x, y, w, h = vals
-        if all(math.isfinite(v) for v in (x, y, w, h)) and w > 0.0 and h > 0.0:
-            cx, cy = max(0.0, min(1.0, x)), max(0.0, min(1.0, y))
+        if len(vals) == 4 and all(math.isfinite(v) for v in vals) and vals[2] > 0 and vals[3] > 0:
+            cx, cy = max(0.0, min(1.0, vals[0])), max(0.0, min(1.0, vals[1]))
             return [
                 round(cx, 4),
                 round(cy, 4),
-                round(max(0.01, min(1.0 - cx, w)), 4),
-                round(max(0.01, min(1.0 - cy, h)), 4),
-            ]
+                round(max(0.01, min(1.0 - cx, vals[2])), 4),
+                round(max(0.01, min(1.0 - cy, vals[3])), 4),
+            ]  # noqa: E501
     return None

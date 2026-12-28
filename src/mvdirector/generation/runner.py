@@ -70,6 +70,7 @@ from mvdirector.models import (
     Attempt,
     Character,
     CheckResult,
+    CheckStatus,
     ContinuityMode,
     ConversionLockReason,
     Framing,
@@ -7806,12 +7807,17 @@ class ShotRunner:
         )
 
     def _best_prior_video_for_mouth_composite(self, shot: Shot, current_num: int) -> Path | None:
-        """Select the strongest prior non-rescue video take on disk as the upper-face base."""
+        """Select the strongest current-pass non-rescue video take on disk as upper-face base."""
         best: tuple[float, int, Path] | None = None
-        for prev in shot.video.attempts:
-            if prev.number == current_num or not prev.path:
+        for prev in shot.video._current_pass():
+            if prev.number == current_num or not prev.path or prev.error is not None:
                 continue
-            if str(prev.profile_id or "").strip().lower() == "lipsync_rescue":
+            if prev.regressed or str(prev.profile_id or "").strip().lower() == "lipsync_rescue":
+                continue
+            if prev.qc and any(
+                c.status is CheckStatus.FAILED and c.name not in ("lipsync", "mouth_leak")
+                for c in prev.qc.checks
+            ):
                 continue
             try:
                 resolved = self._project.path(prev.path)

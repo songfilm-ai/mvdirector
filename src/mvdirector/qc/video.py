@@ -1699,48 +1699,51 @@ class VideoQC:
                 )
                 sync_metrics["desync_risk"] = round(abs(lag_seconds) * vis_w, 4)
 
-        # Emit normalized singer mouth bounding box [x, y, w, h] for Thumb Test review tooling.
-        tracker_box = getattr(self._mouth, "last_mouth_box", None)
-        mouth_box = (
-            tracker_box
-            if isinstance(tracker_box, tuple) and len(tracker_box) == 4
-            else (
-                tuple(
-                    round(float(np.median([b[i] for b in face_mouth_boxes])), 4) for i in range(4)
-                )
-                if face_mouth_boxes
-                else None
-            )
-        )
-        if mouth_box is not None:
-            for key, val in zip(
-                ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h"), mouth_box
-            ):
-                sync_metrics[key] = val
-
-        # Windowed post-vocal tail quality scoring for early B-roll tail cutaway recommendations.
+        # Resolve mouth track before reading last_mouth_box so it reflects this shot only.
         tail_series: np.ndarray | None = None
-        if mouth_tracks and mouth_tracks[0]:
+        mouth_ran = bool(mouth_tracks and mouth_tracks[0])
+        if mouth_ran:
             tail_series = max(
                 mouth_tracks[0], key=lambda s: float(np.mean(~np.isnan(s))) if len(s) else -1.0
             )
         elif self._mouth is not None and frames:
             try:
                 tail_series = self._mouth.track(frames)
-            except Exception:  # noqa: BLE001 - best-effort tail diagnostic only
+                mouth_ran = True
+            except Exception:  # noqa: BLE001
                 tail_series = None
-        tail_assessment = (
-            lipsync.assess_lipsync_tail_quality(
-                tail_series,
-                envelope,
-                fps,
-                max_lag_frames=max(1, round(eff_max_lag * fps)),
-                smooth_width=smooth_width,
-                min_core_correlation=self._cfg.lipsync_min,
+
+        tbox = getattr(self._mouth, "last_mouth_box", None) if mouth_ran else None
+        if isinstance(tbox, tuple) and len(tbox) == 4:
+            mouth_box: tuple[float, ...] | None = tbox
+        elif face_mouth_boxes:
+            mouth_box = tuple(
+                round(float(np.median([b[i] for b in face_mouth_boxes])), 4) for i in range(4)
             )
-            if tail_series is not None and len(tail_series) >= 6
-            else None
-        )
+        else:
+            mouth_box = None
+        if mouth_box is not None:
+            for k, v in zip(
+                ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h"), mouth_box
+            ):  # noqa: E501
+                sync_metrics[k] = v
+
+        # Slice to played shot window [head_handle : head_handle + duration] (shot-relative).
+        tail_assessment = None
+        if tail_series is not None and len(tail_series) >= 6 and fps > 0:
+            head_idx = max(0, int(round(shot.audio_slice.head_handle * fps)))
+            win_end = min(
+                len(tail_series), len(envelope), head_idx + max(1, int(round(shot.duration * fps)))
+            )  # noqa: E501
+            if win_end - head_idx >= 6:
+                tail_assessment = lipsync.assess_lipsync_tail_quality(
+                    tail_series[head_idx:win_end],
+                    envelope[head_idx:win_end],
+                    fps,
+                    max_lag_frames=max(1, round(eff_max_lag * fps)),
+                    smooth_width=smooth_width,
+                    min_core_correlation=self._cfg.lipsync_min,
+                )
         if tail_assessment is not None:
             sync_metrics["vocal_core_correlation"] = tail_assessment.vocal_core_correlation
             sync_metrics["post_vocal_tail_seconds"] = tail_assessment.tail_duration_seconds

@@ -2268,8 +2268,7 @@ def apply_tail_cutaway_plans(
     out: list[ClipPlan] = []
     min_total = _MIN_TAIL_CUTAWAY_KEEP_FRAMES + _MIN_TAIL_CUTAWAY_COVER_FRAMES
     for pos, plan in enumerate(plans):
-        parent_id = plan.source_shot_id or plan.shot_id
-        meta = cutaway_shots.get(parent_id)
+        meta = cutaway_shots.get(plan.shot_id) if plan.source_shot_id is None else None
         next_cont = pos + 1 < len(plans) and plans[pos + 1].continuity is ContinuityMode.CONTINUE
         if not meta or not plan.is_video or not plan.source or plan.frames < min_total or next_cont:
             out.append(plan)
@@ -2292,13 +2291,27 @@ def apply_tail_cutaway_plans(
             continue
         off = round((cover.frames - tail_f) / float(rate), 4) if cover.frames >= 2 * tail_f else 0.0
         head_id = _uid(f"{plan.shot_id}_head")
-        out.append(replace(plan, shot_id=head_id, frames=cut_f, source_shot_id=parent_id))
+        out.append(
+            replace(
+                plan,
+                shot_id=head_id,
+                frames=cut_f,
+                tail_handle=0.0,
+                has_end_frame=False,
+                source_shot_id=plan.shot_id,
+            )
+        )
+        rem_tail = cover.tail_handle + (cover.frames - tail_f) / float(rate) - off
+        tail_h = (
+            round(max(0.0, min(cover.tail_handle, rem_tail)), 4) if cover.frames > tail_f else 0.0
+        )  # noqa: E501
         out.append(
             replace(
                 cover,
                 shot_id=_uid(f"{plan.shot_id}_tail_cutaway"),
                 frames=tail_f,
-                head_handle=round(max(0.0, cover.head_handle + off), 4),
+                head_handle=_truncate_seek_seconds(max(0.0, cover.head_handle + off)),
+                tail_handle=tail_h,
                 drop_first_frame=cover.drop_first_frame and off == 0.0,
                 continuity=ContinuityMode.CUT,
                 transition_in="cut",

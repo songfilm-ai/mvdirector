@@ -422,29 +422,28 @@ class MediaPipeMouthTracker:
         return float(center_x), float(lip_gap / face_height)
 
     @classmethod
-    def _mouth_box_from_landmarks(
-        cls, points: list[Any]
-    ) -> tuple[float, float, float, float] | None:
-        """Compute padded normalized ``(x, y, w, h)`` mouth bounding box in ``[0, 1]``."""
-        if len(points) <= max(cls._MOUTH_OUTER_INDICES):
+    def _mouth_box_from_landmarks(cls, pts: list[Any]) -> tuple[float, float, float, float] | None:
+        if len(pts) <= max(cls._MOUTH_OUTER_INDICES):
             return None
-        coords = [(points[i].x, points[i].y) for i in cls._MOUTH_OUTER_INDICES]
+        coords = [(pts[i].x, pts[i].y) for i in cls._MOUTH_OUTER_INDICES]
         if any(x is None or y is None for x, y in coords):
             return None
         xs, ys = [float(x) for x, _ in coords], [float(y) for _, y in coords]
         if not (all(np.isfinite(xs)) and all(np.isfinite(ys))):
             return None
-        min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
-        if max_x <= min_x or max_y <= min_y:
+        mnx, mxx, mny, mxy = min(xs), max(xs), min(ys), max(ys)
+        if mxx <= mnx or mxy <= mny:
             return None
-        px, py = max(0.015, (max_x - min_x) * 0.25), max(0.015, (max_y - min_y) * 0.45)
-        x1, y1 = max(0.0, min_x - px), max(0.0, min_y - py)
-        x2, y2 = min(1.0, max_x + px), min(1.0, max_y + py)
-        return (
-            (round(x1, 4), round(y1, 4), round(x2 - x1, 4), round(y2 - y1, 4))
-            if (x2 > x1 and y2 > y1)
-            else None
-        )
+        px, py = max(0.015, (mxx - mnx) * 0.25), max(0.015, (mxy - mny) * 0.45)
+        x1, y1, x2, y2 = (
+            max(0.0, mnx - px),
+            max(0.0, mny - py),
+            min(1.0, mxx + px),
+            min(1.0, mxy + py),
+        )  # noqa: E501
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return (round(x1, 4), round(y1, 4), round(x2 - x1, 4), round(y2 - y1, 4))
 
     def track(self, frames: list[np.ndarray]) -> np.ndarray:
         return self.track_all(frames, max_faces=1)[0]
@@ -519,23 +518,23 @@ class MediaPipeMouthTracker:
 
 
 def derive_mouth_box_from_face_bbox(
-    bbox: tuple[int, int, int, int] | None,
-    frame_width: int,
-    frame_height: int,
+    bbox: tuple[int, int, int, int] | None, fw: int, fh: int
 ) -> tuple[float, float, float, float] | None:
     """Estimate normalized ``(x, y, w, h)`` mouth box from pixel face ``(x1, y1, x2, y2)``."""
-    if bbox is None or frame_width <= 0 or frame_height <= 0:
+    if bbox is None or fw <= 0 or fh <= 0:
         return None
     x1, y1, x2, y2 = bbox
-    face_w = x2 - x1
-    face_h = y2 - y1
+    face_w, face_h = x2 - x1, y2 - y1
     if face_w <= 0 or face_h <= 0:
         return None
-    # Standard facial proportions: mouth occupies central ~56% width and 64%-90% vertical band.
-    mx1 = max(0.0, min(1.0, (x1 + face_w * 0.22) / frame_width))
-    my1 = max(0.0, min(1.0, (y1 + face_h * 0.64) / frame_height))
-    mx2 = max(mx1, min(1.0, (x1 + face_w * 0.78) / frame_width))
-    my2 = max(my1, min(1.0, (y1 + face_h * 0.90) / frame_height))
+    mx1, my1 = (
+        max(0.0, min(1.0, (x1 + face_w * 0.22) / fw)),
+        max(0.0, min(1.0, (y1 + face_h * 0.64) / fh)),
+    )  # noqa: E501
+    mx2, my2 = (
+        max(mx1, min(1.0, (x1 + face_w * 0.78) / fw)),
+        max(my1, min(1.0, (y1 + face_h * 0.90) / fh)),
+    )  # noqa: E501
     if mx2 <= mx1 or my2 <= my1:
         return None
     return (round(mx1, 4), round(my1, 4), round(mx2 - mx1, 4), round(my2 - my1, 4))

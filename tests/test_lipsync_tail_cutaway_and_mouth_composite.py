@@ -588,3 +588,284 @@ def test_runner_feathered_mouth_composite_respects_opt_in_flag(tmp_path: Path) -
         )
     assert attempt2.params["feathered_mouth_composite"] is True
     assert attempt2.params["feathered_mouth_composite_frames"] == 5
+
+
+def test_review_rework_silent_bt_words() -> None:
+    words = [
+        {"word": "debt", "start": 0.0, "end": 0.4},
+        {"word": "doubtful", "start": 0.5, "end": 1.0},
+        {"word": "subtle", "start": 1.1, "end": 1.6},
+        {"word": "obtain", "start": 1.7, "end": 2.2},
+        {"word": "subtract", "start": 2.3, "end": 2.8},
+    ]
+    anchors = lipsync.extract_bilabial_phoneme_anchors(words, shot_start=0.0, shot_end=3.0)
+    assert [(a.phoneme, a.word) for a in anchors] == [("B", "obtain"), ("B", "subtract")]
+
+
+def test_review_rework_post_blur_eye_ceiling_zeros_alpha() -> None:
+    from mvdirector.qc.mouth_composite import _rasterize_feathered_mask
+
+    poly = np.array([[40, 82], [120, 82], [116, 130], [44, 130]], dtype=np.float64)
+    raster = _rasterize_feathered_mask(poly, 160, 160, feather=0.25, eye_bottom_px=78)
+    assert raster is not None
+    alpha, _ = raster
+    assert float(alpha[:78, :].max()) == 0.0
+    assert float(alpha[90:120, 50:110].max()) > 0.9
+
+    # MediaPipeLowerFaceLandmarker populates thread-local eye ceilings used in sequence compositing.
+    pts = [SimpleNamespace(x=0.5, y=0.5) for _ in range(468)]
+    pts[10], pts[152] = SimpleNamespace(x=0.5, y=0.15), SimpleNamespace(x=0.5, y=0.85)
+    for idx in (145, 153, 374, 380):
+        pts[idx] = SimpleNamespace(x=0.5, y=0.40)
+    assert MediaPipeLowerFaceLandmarker._eye_bottom_px(pts, 200) == 80
+
+
+def test_review_rework_video_qc_no_cross_shot_box_leak_and_head_handle_window(
+    tmp_path: Path,
+) -> None:
+    from mvdirector.config import QCConfig, VideoQCConfig
+    from mvdirector.qc.video import VideoQC
+
+    fps = 24
+    # 0.25s head handle (6f) + 3.0s played shot (72f) + 0.25s trailing clip pad (6f) = 84f (3.5s)
+    total_f = 84
+    sr = 8000
+    t_s = np.arange(int(3.5 * sr), dtype=np.float64) / sr
+    samples = np.where((t_s >= 0.25) & (t_s <= 2.0), 0.5 * np.sin(2 * np.pi * 220 * t_s), 0.0)
+    wav_path = tmp_path / "shot.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16).tobytes())
+
+    mouth_series = np.zeros(total_f, dtype=np.float64)
+    # Strong vocal sync in played core [6..48], then post-vocal drift in played tail [52..78]
+    for i in range(6, 48):
+        mouth_series[i] = 0.09 if (i % 4 < 2) else 0.02
+    mouth_series[52:78] = np.linspace(0.05, 0.14, 26)
+    env = np.zeros(total_f, dtype=np.float64)
+    for i in range(6, 48):
+        env[i] = 0.45 if (i % 4 < 2) else 0.08
+
+    class StubMouth:
+        def __init__(self) -> None:
+            self.last_mouth_box: tuple[float, float, float, float] | None = (0.1, 0.1, 0.1, 0.1)
+            self.calls = 0
+            self.fail_next = False
+
+        def track(self, frames: list[np.ndarray]) -> np.ndarray:
+            if self.fail_next:
+                raise RuntimeError("boom")
+            self.calls += 1
+            self.last_mouth_box = (
+                (0.22, 0.55, 0.20, 0.15) if self.calls == 1 else (0.62, 0.58, 0.18, 0.14)
+            )
+            return mouth_series[: len(frames)]
+
+    class StubScorer:
+        def score(
+            self,
+            frames: list[np.ndarray],
+            fps: float,
+            samples: np.ndarray,
+            sr: int,
+            max_lag: float,
+            max_faces: int = 1,
+        ) -> lipsync.SyncMeasurement:
+            return lipsync.SyncMeasurement(correlation=0.75, lag_frames=0, face_presence=1.0)
+
+    mouth = StubMouth()
+    qc = VideoQC(
+        QCConfig(video=VideoQCConfig(lipsync_decoy_shifts=[])),
+        VideoConfig(),
+        face_analyzer=None,
+        mouth_tracker=mouth,
+        vision=None,
+        lipsync_scorer=StubScorer(),
+    )
+    frames = [np.zeros((32, 32, 3), dtype=np.uint8) for _ in range(total_f)]
+    s1 = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=3.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        audio_slice=AudioSlice(path=str(wav_path), start=0.0, end=3.0, head_handle=0.25),
+        num_frames=72,
+    )
+    s2 = s1.model_copy(update={"id": "s002", "index": 1})
+    manifest = Manifest(
+        title="QC Window", duration=6.0, fps=fps, visual_bible=VisualBible(), shots=[s1, s2]
+    )
+    with patch("mvdirector.qc.lipsync.envelope_at_fps", return_value=env):
+        res1 = qc._lipsync_checks(frames, float(fps), s1, manifest, wav_path)
+        res2 = qc._lipsync_checks(frames, float(fps), s2, manifest, wav_path)
+    m1 = next(c for c in res1 if c.name == "lipsync").metrics
+    m2 = next(c for c in res2 if c.name == "lipsync").metrics
+    assert (m1["mouth_box_x"], m1["mouth_box_y"]) == (0.22, 0.55)
+    assert (m2["mouth_box_x"], m2["mouth_box_y"]) == (0.62, 0.58)
+    cut_s = m1.get("tail_cutaway_recommended_at_seconds")
+    assert cut_s is not None and 0.9 <= cut_s < s1.duration
+    # If mouth tracker throws on next shot, stale last_mouth_box from prior shot must NOT leak!
+    mouth.fail_next = True
+    with patch("mvdirector.qc.lipsync.envelope_at_fps", return_value=env):
+        res3 = qc._lipsync_checks(frames, float(fps), s2, manifest, wav_path)
+    m3 = next(c for c in res3 if c.name == "lipsync").metrics
+    assert "mouth_box_x" not in m3
+
+
+def test_review_rework_runner_filters_bad_priors_and_short_base_fallback(tmp_path: Path) -> None:
+    from mvdirector.models import CheckResult, CheckStatus, QCReport
+
+    root = tmp_path / "proj"
+    v_old = _make_solid_mp4(root / "assets/videos/s001_v1.mp4", duration=0.3)
+    v_err = _make_solid_mp4(root / "assets/videos/s001_v2.mp4", duration=0.3)
+    v_vis = _make_solid_mp4(root / "assets/videos/s001_v3.mp4", duration=0.3)
+    v_good = _make_solid_mp4(root / "assets/videos/s001_v4.mp4", duration=0.3)
+    v_rescue = _make_solid_mp4(root / "assets/videos/s001_v5.mp4", duration=0.3)
+    shot = _make_shot("s001", 0, 0.0, 1.0)
+    shot.video.superseded_through = 1
+    shot.video.attempts = [
+        Attempt(
+            number=1,
+            seed=1,
+            prompt="old",
+            strategy=RetryStrategy.INITIAL,
+            path=str(v_old.relative_to(root)),
+            qc=QCReport(passed=True, score=0.99, checks=[]),
+        ),
+        Attempt(
+            number=2,
+            seed=2,
+            prompt="err",
+            strategy=RetryStrategy.INITIAL,
+            path=str(v_err.relative_to(root)),
+            error="timeout",
+        ),
+        Attempt(
+            number=3,
+            seed=3,
+            prompt="visbad",
+            strategy=RetryStrategy.NEW_SEED,
+            path=str(v_vis.relative_to(root)),
+            qc=QCReport(
+                passed=False,
+                score=0.95,
+                checks=[CheckResult(name="vision_identity", status=CheckStatus.FAILED, score=0.2)],
+            ),
+        ),
+        Attempt(
+            number=4,
+            seed=4,
+            prompt="syncbad",
+            strategy=RetryStrategy.NEW_SEED,
+            path=str(v_good.relative_to(root)),
+            qc=QCReport(
+                passed=False,
+                score=0.72,
+                checks=[
+                    CheckResult(name="vision_identity", status=CheckStatus.PASSED, score=0.9),
+                    CheckResult(name="lipsync", status=CheckStatus.FAILED, score=0.3),
+                ],
+            ),
+        ),
+        Attempt(
+            number=5,
+            seed=5,
+            prompt="rescue",
+            strategy=RetryStrategy.ESCALATE_PROFILE,
+            profile_id="lipsync_rescue",
+            path=str(v_rescue.relative_to(root)),
+        ),
+    ]
+    runner = ShotRunner.__new__(ShotRunner)
+    runner._project = Project(root, ProjectConfig())
+    assert runner._best_prior_video_for_mouth_composite(shot, 5) == v_good
+
+    # Severely shorter base clip (<85% rescue length) falls back cleanly instead of freezing frame.
+    short_base = _make_solid_mp4(tmp_path / "short_base.mp4", duration=0.2, fps=24)
+    long_rescue = _make_solid_mp4(tmp_path / "long_rescue.mp4", duration=0.6, fps=24)
+    out = tmp_path / "short_fb.mp4"
+    poly = np.array([[40, 60], [110, 60], [105, 100], [45, 100]], dtype=np.float64)
+
+    class AlwaysPoly:
+        def detect_polygons(self, frames: Sequence[np.ndarray]) -> list[np.ndarray | None]:
+            return [poly for _ in frames]
+
+    fb = composite_lipsync_rescue_video(short_base, long_rescue, out, landmarker=AlwaysPoly())
+    assert fb.used_fallback_only is True and out.is_file()
+
+
+def test_review_rework_tail_cutaway_handles_truncation_intercut_skip_and_upscale_parity(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "proj_up"
+    v1 = _make_solid_mp4(root / "assets/videos/s001_v1.mp4", duration=4.5, fps=24)
+    v2 = _make_solid_mp4(root / "assets/videos/s002_v1.mp4", duration=4.5, fps=24)
+    s1 = _make_shot(
+        "s001",
+        0,
+        0.0,
+        4.0,
+        shot_type=ShotType.LIPSYNC,
+        video_path=str(v1.relative_to(root)),
+        tail_cutaway_at_seconds=2.5,
+    )
+    s2 = _make_shot(
+        "s002", 1, 4.0, 8.0, shot_type=ShotType.BROLL, video_path=str(v2.relative_to(root))
+    )
+    manifest = Manifest(
+        title="Parity", duration=8.0, fps=24, visual_bible=VisualBible(), shots=[s1, s2]
+    )
+    # Already-intercut sub-clips (source_shot_id is not None) must NOT be split again.
+    sub_plan = assemble.ClipPlan(
+        shot_id="s001_ic1",
+        frames=96,
+        source=v1,
+        is_video=True,
+        head_handle=0.0,
+        source_shot_id="s001",
+    )
+    broll_plan = assemble.ClipPlan(
+        shot_id="s002", frames=96, source=v2, is_video=True, head_handle=1 / 24, tail_handle=0.3
+    )
+    kept = assemble.apply_tail_cutaway_plans([sub_plan, broll_plan], manifest)
+    assert kept[0].shot_id == "s001_ic1" and kept[0].frames == 96
+
+    # Normal plan sets head tail_handle=0, has_end_frame=False, truncated seek, clamped tail_handle
+    norm_plan = assemble.ClipPlan(
+        shot_id="s001",
+        frames=96,
+        source=v1,
+        is_video=True,
+        head_handle=0.0,
+        tail_handle=0.4,
+        has_end_frame=True,
+    )
+    applied = assemble.apply_tail_cutaway_plans([norm_plan, broll_plan], manifest)
+    assert len(applied) == 3
+    head_p, tail_p = applied[0], applied[1]
+    assert head_p.tail_handle == 0.0 and head_p.has_end_frame is False
+    expected_off = round((96 - 36) / 24.0, 4)
+    assert tail_p.head_handle == assemble._truncate_seek_seconds(1 / 24 + expected_off)
+    assert tail_p.tail_handle == pytest.approx(0.3)
+
+    # Short cover (frames <= tail_f) clamps tail_handle to 0.0.
+    short_broll = assemble.ClipPlan(
+        shot_id="s002", frames=24, source=v2, is_video=True, head_handle=0.0, tail_handle=0.5
+    )
+    applied_short = assemble.apply_tail_cutaway_plans([norm_plan, short_broll], manifest)
+    assert applied_short[1].tail_handle == 0.0
+
+    # plan_upscale_windows matches resolve_assembly_plan with tail cutaway enabled.
+    proj = Project(root, ProjectConfig())
+    resolved = assemble.resolve_assembly_plan(proj, manifest, force=True, draft=True)
+    infos = {"s001": media.probe(v1), "s002": media.probe(v2)}
+    windows = assemble.plan_upscale_windows(proj, manifest, infos, force=True)
+    assert any(p.shot_id.endswith("_tail_cutaway") for p in resolved.plans)
+    assert windows["s001"] is not None
+    assert windows["s001"].start_frame + windows["s001"].frames <= 72
+    assert windows["s002"] is not None
+    assert windows["s002"].start_frame + windows["s002"].frames >= 96

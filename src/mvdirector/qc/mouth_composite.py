@@ -59,7 +59,7 @@ def _convex_hull_2d(points: np.ndarray) -> np.ndarray:
         for p in seq:
             while len(h) >= 2 and (h[-1][0] - h[-2][0]) * (p[1] - h[-2][1]) <= (
                 h[-1][1] - h[-2][1]
-            ) * (p[0] - h[-2][0]):
+            ) * (p[0] - h[-2][0]):  # noqa: E501
                 h.pop()
             h.append(p)
         return h[:-1]
@@ -70,19 +70,27 @@ def _convex_hull_2d(points: np.ndarray) -> np.ndarray:
 class MediaPipeLowerFaceLandmarker(MediaPipeMouthTracker):
     """LowerFaceLandmarker reusing MediaPipeMouthTracker's Face Landmarker lifecycle."""
 
+    @property
+    def last_eye_ceilings(self) -> list[int | None]:
+        return getattr(self._local, "last_eye_ceilings", [])
+
+    @classmethod
+    def _eye_bottom_px(cls, pts: Sequence[Any], h: int) -> int | None:
+        if len(pts) <= max(*_EYE_BOTTOM_INDICES) or h < 8:
+            return None
+        eyes = [float(pts[i].y) for i in _EYE_BOTTOM_INDICES if pts[i].y is not None]
+        eyes = [y for y in eyes if math.isfinite(y)]
+        return max(0, min(h, int(math.ceil(max(eyes) * h)))) if eyes else None
+
     @classmethod
     def _polygon_from_landmarks(cls, pts: Sequence[Any], w: int, h: int) -> np.ndarray | None:
         if len(pts) <= max(*_LOWER_FACE_INDICES, *_EYE_BOTTOM_INDICES) or min(w, h) < 8:
             return None
-        eyes = [float(pts[i].y) for i in _EYE_BOTTOM_INDICES if pts[i].y is not None]
-        eyes = [y for y in eyes if math.isfinite(y)]
+        eye_px = cls._eye_bottom_px(pts, h)
         fh, ch = pts[_FOREHEAD_INDEX].y, pts[_CHIN_INDEX].y
         face_h = abs(float(ch) - float(fh)) if None not in (fh, ch) else 0.25
-        min_y = (
-            (max(eyes) + max(0.02, (face_h if math.isfinite(face_h) else 0.25) * 0.05)) * h
-            if eyes
-            else 0.0
-        )
+        pad = max(0.02, (face_h if math.isfinite(face_h) else 0.25) * 0.05) * h
+        min_y = (eye_px + pad) if eye_px is not None else 0.0
         coords: list[tuple[float, float]] = []
         for idx in _LOWER_FACE_INDICES:
             px, py = pts[idx].x, pts[idx].y
@@ -97,18 +105,20 @@ class MediaPipeLowerFaceLandmarker(MediaPipeMouthTracker):
 
     def detect_polygons(self, frames: Sequence[np.ndarray]) -> list[np.ndarray | None]:
         out: list[np.ndarray | None] = [None] * len(frames)
+        ceilings: list[int | None] = [None] * len(frames)
+        self._local.last_eye_ceilings = ceilings
         if not frames:
             return out
         with self._vision.FaceLandmarker.create_from_options(
             self._options(self._model_path, 1)
         ) as lm:
-            for idx, frame in enumerate(frames):
-                if _validate_rgb_image(frame):
-                    res = lm.detect_for_video(_to_mp_image(self._mp, frame), idx * 33)
+            for idx, fr in enumerate(frames):
+                if _validate_rgb_image(fr):
+                    res = lm.detect_for_video(_to_mp_image(self._mp, fr), idx * 33)
                     if res.face_landmarks:
-                        out[idx] = self._polygon_from_landmarks(
-                            res.face_landmarks[0], frame.shape[1], frame.shape[0]
-                        )
+                        lm0 = res.face_landmarks[0]
+                        ceilings[idx] = self._eye_bottom_px(lm0, fr.shape[0])
+                        out[idx] = self._polygon_from_landmarks(lm0, fr.shape[1], fr.shape[0])
         return out
 
 
@@ -124,28 +134,28 @@ def _to_rgb_uint8(frame: np.ndarray, w: int | None = None, h: int | None = None)
 
 
 def _rasterize_feathered_mask(
-    polygon: np.ndarray | None, w: int, h: int, feather_ratio: float
+    poly: np.ndarray | None, w: int, h: int, feather: float, *, eye_bottom_px: int | None = None
 ) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
-    if (
-        polygon is None
-        or polygon.ndim != 2
-        or polygon.shape[0] < 3
-        or polygon.shape[1] != 2
-        or not bool(np.all(np.isfinite(polygon)))
-    ):
+    if poly is None or poly.ndim != 2 or poly.shape[0] < 3 or poly.shape[1] != 2:
         return None
-    x1 = max(0, min(w - 1, int(math.floor(float(np.min(polygon[:, 0]))))))
-    y1 = max(0, min(h - 1, int(math.floor(float(np.min(polygon[:, 1]))))))
-    x2 = max(x1, min(w, int(math.ceil(float(np.max(polygon[:, 0]))))))
-    y2 = max(y1, min(h, int(math.ceil(float(np.max(polygon[:, 1]))))))
+    if not bool(np.all(np.isfinite(poly))):
+        return None
+    x1 = max(0, min(w - 1, int(math.floor(float(np.min(poly[:, 0]))))))
+    y1 = max(0, min(h - 1, int(math.floor(float(np.min(poly[:, 1]))))))
+    x2 = max(x1, min(w, int(math.ceil(float(np.max(poly[:, 0]))))))
+    y2 = max(y1, min(h, int(math.ceil(float(np.max(poly[:, 1]))))))
     if (x2 - x1) < 6 or (y2 - y1) < 6:
         return None
-    r_ok = not isinstance(feather_ratio, bool) and math.isfinite(feather_ratio)
-    ratio = max(0.01, min(0.35, float(feather_ratio))) if r_ok else 0.08
-    fpx = max(2.0, min(24.0, min(x2 - x1, y2 - y1) * ratio))
+    ok = not isinstance(feather, bool) and math.isfinite(feather)
+    fpx = max(
+        2.0,
+        min(24.0, min(x2 - x1, y2 - y1) * (max(0.01, min(0.35, float(feather))) if ok else 0.08)),
+    )  # noqa: E501
     mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).polygon([(float(p[0]), float(p[1])) for p in polygon], fill=255)
+    ImageDraw.Draw(mask).polygon([(float(p[0]), float(p[1])) for p in poly], fill=255)
     alpha = np.asarray(mask.filter(ImageFilter.GaussianBlur(radius=fpx)), dtype=np.float32) / 255.0
+    if eye_bottom_px is not None and eye_bottom_px > 0:
+        alpha[: min(h, int(eye_bottom_px)), :] = 0.0
     pad = int(math.ceil(fpx * 1.5))
     return alpha, (max(0, x1 - pad), max(0, y1 - pad), min(w, x2 + pad), min(h, y2 + pad))
 
@@ -171,17 +181,18 @@ def composite_lower_face_frame(
     *,
     feather_ratio: float = 0.08,
     affine: ColorAffine | None = None,
+    eye_bottom_px: int | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Composite feathered, color-matched lower face from ``rescue_frame`` onto ``base_frame``."""
     base_rgb = _to_rgb_uint8(base_frame)
     h, w = base_rgb.shape[:2]
     resized = _to_rgb_uint8(rescue_frame, w, h)
-    raster = _rasterize_feathered_mask(polygon, w, h, feather_ratio)
+    raster = _rasterize_feathered_mask(polygon, w, h, feather_ratio, eye_bottom_px=eye_bottom_px)
     return (
         (_blend_with_mask(base_rgb, resized, raster[0], raster[1], affine), True)
         if raster
         else (resized, False)
-    )
+    )  # noqa: E501
 
 
 def composite_lower_face_sequence(
@@ -199,9 +210,16 @@ def composite_lower_face_sequence(
     bases = [
         _to_rgb_uint8(base_frames[min(i, len(base_frames) - 1)]) for i in range(len(rescue_frames))
     ]
+    polys = landmarker.detect_polygons(bases)
+    raw_ceilings = getattr(landmarker, "last_eye_ceilings", None)
+    ceilings = (
+        raw_ceilings
+        if (isinstance(raw_ceilings, list) and len(raw_ceilings) == len(bases))
+        else [None] * len(bases)
+    )  # noqa: E501
     rasters: list[tuple[np.ndarray, tuple[int, int, int, int]] | None] = [
-        _rasterize_feathered_mask(p, b.shape[1], b.shape[0], feather_ratio)
-        for b, p in zip(bases, landmarker.detect_polygons(bases))
+        _rasterize_feathered_mask(p, b.shape[1], b.shape[0], feather_ratio, eye_bottom_px=c)
+        for b, p, c in zip(bases, polys, ceilings)
     ]
     n, i = len(rasters), 0
     while i < n:
@@ -251,26 +269,18 @@ def _encode_frames_to_mp4(
             fdir = Path(tmp_dir)
             for idx, frame in enumerate(frames):
                 Image.fromarray(frame).convert("RGB").save(fdir / f"f_{idx:06d}.png")
-            has_audio = False
+            a_in, a_out = [], ["-an"]
             if audio_source and audio_source.is_file() and not audio_source.is_symlink():
                 try:
-                    has_audio = bool(media.probe(audio_source).has_audio)
+                    if media.probe(audio_source).has_audio:
+                        a_in = ["-protocol_whitelist", "file", "-i", str(audio_source.resolve())]
+                        a_out = ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
                 except MediaToolError:
-                    has_audio = False
+                    pass
             fps_arg = f"{safe_fps:.6f}".rstrip("0").rstrip(".")
             v_enc = [a for a in media.encode_args_for("libx264") if a != "-an"]
-            scale_f = "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=accurate_rnd"
-            vf = f"{scale_f},{media.SDR_BT709_RGB_TO_YUV_FILTER},{media.SDR_BT709_SETPARAMS_FILTER}"
-            a_in = (
-                ["-protocol_whitelist", "file", "-i", str(audio_source.resolve())]
-                if (has_audio and audio_source)
-                else []
-            )
-            a_out = (
-                ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
-                if has_audio
-                else ["-an"]
-            )
+            s_f = "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=accurate_rnd"
+            vf = f"{s_f},{media.SDR_BT709_RGB_TO_YUV_FILTER},{media.SDR_BT709_SETPARAMS_FILTER}"
             media.run([
                 "ffmpeg", "-y", "-v", "error", "-protocol_whitelist", "file",
                 "-framerate", fps_arg, "-i", str((fdir / "f_%06d.png").resolve()),
@@ -322,18 +332,19 @@ def composite_lipsync_rescue_video(
 
     b_info, r_info = media.probe(base_video), media.probe(rescue_video)
     raw_w = b_info.width or r_info.width or 512
-    target_w = max(2, raw_w - (raw_w % 2))
-    target_fps = r_info.fps or b_info.fps or 24.0
+    target_w, target_fps = max(2, raw_w - (raw_w % 2)), r_info.fps or b_info.fps or 24.0
     base_fps = target_fps if (b_info.fps and abs(b_info.fps - target_fps) > 0.5) else None
     base_fr = media.extract_frames(base_video, target_w, fps=base_fps)
     rescue_fr = media.extract_frames(rescue_video, target_w)
+    if not rescue_fr or len(base_fr) < len(rescue_fr) * 0.85:
+        log.warning("Base clip too short (%d vs %d); keeping rescue.", len(base_fr), len(rescue_fr))
+        return _fallback(len(rescue_fr))
     out_fr, comp_n, fb_n = composite_lower_face_sequence(
         base_fr, rescue_fr, active_lm, feather_ratio=feather_ratio
     )
     if comp_n == 0:
         log.warning("Feathered mouth composite detected 0 faces; keeping rescue clip.")
         return _fallback(len(rescue_fr))
-    _encode_frames_to_mp4(
-        out_fr, output_video, fps=target_fps, audio_source=preserve_audio_from or rescue_video
-    )
+    aud = preserve_audio_from or rescue_video
+    _encode_frames_to_mp4(out_fr, output_video, fps=target_fps, audio_source=aud)
     return MouthCompositeResult(output_video, len(out_fr), comp_n, fb_n, False)
