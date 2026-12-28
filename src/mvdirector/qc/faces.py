@@ -369,12 +369,18 @@ class MediaPipeMouthTracker:
 
     # Face Landmarker landmark indices: inner upper/lower lip, forehead top, chin, nose tip.
     _UPPER_LIP, _LOWER_LIP, _FOREHEAD, _CHIN, _CENTER = 13, 14, 10, 152, 1
+    # Standard MediaPipe outer-lip contour indices for normalized mouth bounding box estimation.
+    _MOUTH_OUTER_INDICES: tuple[int, ...] = (
+        61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
+        291, 409, 270, 269, 267, 0, 37, 39, 40, 185,
+    )  # fmt: skip
 
     def __init__(self, model_path: Path | None = None) -> None:
         mp, base_options_cls, vision = _import_mediapipe_tasks("FaceLandmarker")
         self._mp = mp
         self._base_options_cls = base_options_cls
         self._vision = vision
+        self._local = threading.local()
 
         def probe(path: Path) -> Path:
             # Open the landmarker once so a corrupt cached model fails here, not mid-run.
@@ -382,6 +388,14 @@ class MediaPipeMouthTracker:
                 return path
 
         _, self._model_path = _load_mediapipe_model(probe, *_FACE_LANDMARKER_MODEL, model_path)
+
+    @property
+    def last_mouth_box(self) -> tuple[float, float, float, float] | None:
+        return getattr(self._local, "last_mouth_box", None)
+
+    @last_mouth_box.setter
+    def last_mouth_box(self, value: tuple[float, float, float, float] | None) -> None:
+        self._local.last_mouth_box = value
 
     def _options(self, path: Path, num_faces: int) -> Any:
         return self._vision.FaceLandmarkerOptions(
@@ -407,6 +421,31 @@ class MediaPipeMouthTracker:
         lip_gap = abs(lower_y - upper_y)
         return float(center_x), float(lip_gap / face_height)
 
+    @classmethod
+    def _mouth_box_from_landmarks(
+        cls, points: list[Any]
+    ) -> tuple[float, float, float, float] | None:
+        """Compute padded normalized ``(x, y, w, h)`` mouth bounding box in ``[0, 1]``."""
+        if len(points) <= max(cls._MOUTH_OUTER_INDICES):
+            return None
+        coords = [(points[i].x, points[i].y) for i in cls._MOUTH_OUTER_INDICES]
+        if any(x is None or y is None for x, y in coords):
+            return None
+        xs, ys = [float(x) for x, _ in coords], [float(y) for _, y in coords]
+        if not (all(np.isfinite(xs)) and all(np.isfinite(ys))):
+            return None
+        min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
+        if max_x <= min_x or max_y <= min_y:
+            return None
+        px, py = max(0.015, (max_x - min_x) * 0.25), max(0.015, (max_y - min_y) * 0.45)
+        x1, y1 = max(0.0, min_x - px), max(0.0, min_y - py)
+        x2, y2 = min(1.0, max_x + px), min(1.0, max_y + py)
+        return (
+            (round(x1, 4), round(y1, 4), round(x2 - x1, 4), round(y2 - y1, 4))
+            if (x2 > x1 and y2 > y1)
+            else None
+        )
+
     def track(self, frames: list[np.ndarray]) -> np.ndarray:
         return self.track_all(frames, max_faces=1)[0]
 
@@ -414,9 +453,11 @@ class MediaPipeMouthTracker:
         """Track up to ``max_faces`` mouths across frames, ordered stably across frames."""
         limit = max(1, max_faces)
         tracks = [np.full(len(frames), np.nan) for _ in range(limit)]
+        self.last_mouth_box = None
         if not frames:
             return tracks[:1]
         anchors: list[float | None] = [None] * limit
+        slot_boxes: list[list[tuple[float, float, float, float]]] = [[] for _ in range(limit)]
         options = self._options(self._model_path, limit)
         with self._vision.FaceLandmarker.create_from_options(options) as landmarker:
             for index, frame in enumerate(frames):
@@ -426,18 +467,20 @@ class MediaPipeMouthTracker:
                 result = landmarker.detect_for_video(_to_mp_image(self._mp, frame), index * 33)
                 if not result.face_landmarks:
                     continue
-                detections = [
-                    m
-                    for face in result.face_landmarks
-                    if (m := self._mouth_measurement(face)) is not None
-                ]
+                detections = []
+                for face in result.face_landmarks:
+                    m = self._mouth_measurement(face)
+                    if m is not None:
+                        detections.append((m[0], m[1], self._mouth_box_from_landmarks(face)))
                 detections.sort(key=lambda item: item[0])
                 if limit == 1:
                     if detections:
                         tracks[0][index] = detections[0][1]
+                        if detections[0][2] is not None:
+                            slot_boxes[0].append(detections[0][2])
                     continue
                 used: set[int] = set()
-                for x_pos, openness in detections:
+                for x_pos, openness, mbox in detections:
                     initialized = [
                         (i, anchors[i])
                         for i in range(limit)
@@ -459,5 +502,40 @@ class MediaPipeMouthTracker:
                     used.add(slot)
                     anchors[slot] = x_pos
                     tracks[slot][index] = openness
+                    if mbox is not None:
+                        slot_boxes[slot].append(mbox)
+        primary_boxes = next((boxes for boxes in slot_boxes if boxes), [])
+        if primary_boxes:
+            mx, my, mw, mh = (float(np.median([b[i] for b in primary_boxes])) for i in range(4))
+            cx, cy = max(0.0, min(1.0, mx)), max(0.0, min(1.0, my))
+            self.last_mouth_box = (
+                round(cx, 4),
+                round(cy, 4),
+                round(max(0.01, min(1.0 - cx, mw)), 4),
+                round(max(0.01, min(1.0 - cy, mh)), 4),
+            )
         active = [t for t, a in zip(tracks, anchors) if a is not None]
         return active or tracks[:1]
+
+
+def derive_mouth_box_from_face_bbox(
+    bbox: tuple[int, int, int, int] | None,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[float, float, float, float] | None:
+    """Estimate normalized ``(x, y, w, h)`` mouth box from pixel face ``(x1, y1, x2, y2)``."""
+    if bbox is None or frame_width <= 0 or frame_height <= 0:
+        return None
+    x1, y1, x2, y2 = bbox
+    face_w = x2 - x1
+    face_h = y2 - y1
+    if face_w <= 0 or face_h <= 0:
+        return None
+    # Standard facial proportions: mouth occupies central ~56% width and 64%-90% vertical band.
+    mx1 = max(0.0, min(1.0, (x1 + face_w * 0.22) / frame_width))
+    my1 = max(0.0, min(1.0, (y1 + face_h * 0.64) / frame_height))
+    mx2 = max(mx1, min(1.0, (x1 + face_w * 0.78) / frame_width))
+    my2 = max(my1, min(1.0, (y1 + face_h * 0.90) / frame_height))
+    if mx2 <= mx1 or my2 <= my1:
+        return None
+    return (round(mx1, 4), round(my1, 4), round(mx2 - mx1, 4), round(my2 - my1, 4))

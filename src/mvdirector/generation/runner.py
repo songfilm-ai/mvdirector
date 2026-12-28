@@ -51,6 +51,7 @@ from mvdirector.errors import (
     ComfyJobError,
     ConfigError,
     MediaToolError,
+    MVDError,
     WorkflowBindingError,
 )
 from mvdirector.generation import plates
@@ -5510,6 +5511,9 @@ class ShotRunner:
                         profile=profile,
                         compiled=prepared.compiled,
                     )
+                    self._maybe_apply_feathered_mouth_composite(
+                        shot, attempt, prepared.destination, profile=profile
+                    )
         except ConfigError:
             if plan.strategy is RetryStrategy.REPAIR_STILL:
                 with self._manifest_lock:
@@ -7800,6 +7804,62 @@ class ShotRunner:
             client=client,
             job_timeout=template.bindings.job_timeout,
         )
+
+    def _best_prior_video_for_mouth_composite(self, shot: Shot, current_num: int) -> Path | None:
+        """Select the strongest prior non-rescue video take on disk as the upper-face base."""
+        best: tuple[float, int, Path] | None = None
+        for prev in shot.video.attempts:
+            if prev.number == current_num or not prev.path:
+                continue
+            if str(prev.profile_id or "").strip().lower() == "lipsync_rescue":
+                continue
+            try:
+                resolved = self._project.path(prev.path)
+            except MVDError:
+                continue
+            if not resolved.is_file() or resolved.is_symlink():
+                continue
+            v_sc = [
+                c.score
+                for c in (prev.qc.checks if prev.qc else ())
+                if c.name.startswith("vision_") and c.score is not None and math.isfinite(c.score)
+            ]
+            rank = sum(v_sc) / len(v_sc) if v_sc else (prev.qc.score if prev.qc else 0.0)
+            if best is None or (rank, prev.number) > best[:2]:
+                best = (rank, prev.number, resolved)
+        return best[2] if best else None
+
+    def _maybe_apply_feathered_mouth_composite(
+        self, shot: Shot, attempt: Attempt, dest: Path, *, profile: ResolvedProfile | None = None
+    ) -> None:
+        """Apply opt-in feathered mouth/chin rescue compositing onto the best prior clip."""
+        if not getattr(
+            self._project.config.video, "lipsync_rescue_feathered_mouth_composite", False
+        ):
+            return
+        pid = (profile.profile_id if profile else (attempt.profile_id or "")).strip().lower()
+        if pid != "lipsync_rescue" or not dest.is_file():
+            return
+        base_path = self._best_prior_video_for_mouth_composite(shot, attempt.number)
+        if base_path is None:
+            return
+        from mvdirector.errors import DependencyMissing
+        from mvdirector.qc.mouth_composite import composite_lipsync_rescue_video
+
+        try:
+            res = composite_lipsync_rescue_video(base_path, dest, dest, preserve_audio_from=dest)
+            if not res.used_fallback_only and res.frames_composited > 0:
+                attempt.params["feathered_mouth_composite"] = True
+                attempt.params["feathered_mouth_composite_frames"] = res.frames_composited
+                log.info(
+                    "%s: feathered mouth composite (%d/%d frames) over %s",
+                    shot.id,
+                    res.frames_composited,
+                    res.frames_total,
+                    base_path.name,
+                )
+        except (DependencyMissing, MediaToolError, OSError, ValueError) as exc:
+            log.warning("%s: mouth composite failed (%s); keeping rescue clip.", shot.id, exc)
 
     def _with_audio(self, video_path: Path) -> Path:
         """``video_path``, or a cached copy of it with a silent audio track to upload instead."""
