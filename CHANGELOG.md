@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-28
+
+Minor release: section-vocalist resolution with a post-plan vocalist validator, safer exhausted lip-sync fallback, budget-aware lip-sync run-breaking, affirmative hand-posture prompts, and an advisory default for the hand-crop gate.
+
+### Added
+
+- **`planning.planner.resolve_section_vocalists()`, `resolve_shot_singers()` and `validate_manifest_vocalists()`**: deterministic section-header vocalist resolution and an idempotent post-plan validator. It syncs `Shot.singers`, guards solo-verse spillover and expands unison/full-cast sections and finales to the active cast. Ensemble header cues are composed from words, not an enumerated phrase list (#284).
+
+### Changed
+
+- **`qc.image.hand_crop_hard` now defaults to `false`**: enabling `qc.image.hand_crop_check` runs `hand_anatomy_crop` as an advisory check until it is calibrated. Set `hand_crop_hard: true` to keep it a hard, repairable gate (#280).
+- Exhausted `lipsync` shots convert per `retry.lipsync_fallback_mode` only after a QC-evaluated failed clip in the current reset cycle. Lead-vocal shots no longer force `broll`, and advisory checks no longer feed retry prompt rewrites (#282).
+- `_thin_lipsync` run-breaking only runs while over budget and below `max_lipsync_share` 0.90. It stops once back within budget, never mouth-locks chorus/hook/drop landings or frontal close-ups, and keeps automatic mouth-locked inserts wide or three-quarter (#283).
+- Vocal close-up, turnaround-sheet, genre-directing, glitch-guard and rapid-vocal prompts replace chin/collar/face-hand prohibitions with affirmative lower-frame posture cues. The mouth-obstruction rewrite keeps a microphone low at chest height (#281).
+
 ## [2.8.0] - 2026-12-28
 
 Minor release: source-photo ground-truth identity audit for reference sheets and an FFmpeg thread cap for assembly.
