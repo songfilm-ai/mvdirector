@@ -819,7 +819,7 @@ class VideoQC:
                 tempo_bpm=tempo_bpm,
                 compiled=eff_compiled,
                 clip_path=path,
-                clip_has_audio=info.has_audio,
+                clip_has_audio=bool(getattr(info, "has_audio", False)),
                 outputs_audio=outputs_audio,
             )
         elif self._cfg.mouth_leak_enabled and shot.lock_mouth and shot.type.shows_singer:
