@@ -107,6 +107,17 @@ _STRUCTURAL_RESTART_NOTE = (
     "If the shot truly needs a changed state in its first frame, use restart_still with a "
     "restart_note instead of motion prose."
 )
+_CUT_REDESIGN_DIRECTIVE = (
+    "Change the shot, not the seed: complex multi-actor timing or fine-motor prop manipulation "
+    "rarely resolves through extra seeds. Simplify motion_action to one calm single-beat action, "
+    "or propose a before/after cut redesign (show the before-moment here and cut to the "
+    "completed aftermath in a separate shot, or use restart_still to stage the aftermath in "
+    "Frame 1)."
+)
+_CUT_REDESIGN_SUGGESTION = (
+    "Change the shot, not the seed: simplify the motion to one calm continuous beat or split "
+    "into a before/after cut redesign."
+)
 
 # Deterministic rewrite when no retry model is available or its rewrite is rejected.
 _STRUCTURAL_FALLBACK_PROSE = {
@@ -154,7 +165,11 @@ def _shot_subject_class(shot: Shot, manifest: Manifest | None = None) -> str:
 
 
 def structural_simplify_directive(
-    shot: Shot, manifest: Manifest | None = None, *, can_restart_still: bool = True
+    shot: Shot,
+    manifest: Manifest | None = None,
+    *,
+    can_restart_still: bool = True,
+    propose_cut_redesign: bool = False,
 ) -> str:
     """The structural-simplification directive, worded for who the shot stages."""
     subject = {
@@ -163,6 +178,8 @@ def structural_simplify_directive(
         "empty": _STRUCTURAL_SUBJECT_EMPTY,
     }[_shot_subject_class(shot, manifest)]
     parts = [STRUCTURAL_SIMPLIFY_DIRECTIVE, subject]
+    if propose_cut_redesign:
+        parts.append(_CUT_REDESIGN_DIRECTIVE)
     if can_restart_still:
         parts.append(_STRUCTURAL_RESTART_NOTE)
     return " ".join(parts)
@@ -214,6 +231,8 @@ class AttemptPlan:
     restart_still: bool = False
     restart_note: str | None = None
     structural_simplify: bool = False
+    propose_cut_redesign: bool = False
+    redesign_suggestion: str | None = None
 
 
 _CONTENT_REFUSAL_ERROR_RE = re.compile(
@@ -346,6 +365,12 @@ _MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
         "attempts during this lead-vocal phrase.",
         ("try_alternate_angle", "simplify_constraint", "try_different_model"),
     ),
+    "complex_timing_or_prop_manipulation": (
+        "Change the shot, not the seed: complex multi-actor timing or fine-motor prop "
+        "manipulation failed repeatedly. Simplify the motion to one calm continuous beat or "
+        "split into a before/after cut redesign.",
+        ("simplify_constraint", "try_alternate_angle", "try_different_model"),
+    ),
 }
 
 _DRIFT_INTRUDER = (
@@ -426,6 +451,124 @@ _LIPSYNC_TRACKING_RE = re.compile(
     r"face\s+not\s+tracked|no\s+face\s+detected)\b",
     re.IGNORECASE,
 )
+_CAMERA_FRAMING_DRIFT_RE = re.compile(
+    r"\b(?:unintended|unrequested|unwanted|spurious)\s+(?:camera\s+)?"
+    r"(?:drift|zoom(?:[\s-]in|[\s-]out)?|pan(?:ning)?|tilt(?:ing)?|dolly|push[\s-]?in|pull[\s-]?back|orbit|scale\s+drift|framing\s+(?:drift|shift)|movement|motion)\b"
+    r"|\b(?:camera|framing)\s+(?:drift(?:s|ed|ing)?|wander(?:s|ed|ing)?|creep(?:s|ing)?|shift(?:s|ed|ing)?|zoom(?:s|ed|ing)?\s+(?:in|out)|pan(?:s|ned|ning)?|tilt(?:s|ed|ing)?|dolly(?:ing)?|dollies|moves?|moved)\b"
+    r"(?!\s+(?:was\s+requested|requested|missing|absent|remained\s+static))"
+    r"|\b(?:dolly|zoom)\s+overshoot\b|\bscale\s+drift\b"
+    r"|\blocked[\s-]?off\s+camera\b[^.;\n]{0,50}\b(?:drift|mov|pan|tilt|zoom|shift|fail|broke)",
+    re.I,
+)
+_CAMERA_STATIC_MISSED_RE = re.compile(
+    r"\bcamera\s+(?:remained|stayed|stays?|is)\s+(?:static|still|locked)\b", re.I
+)
+_COMPLEX_MULTI_ACTOR_TIMING_RE = re.compile(
+    r"\b(?:(?:pour|spill|splash|dump|throw|toss)(?:s|es|ing)?\s+[^.;,\n]{0,36}\b(?:on|onto|over|at)\s+(?:him|her|them|his|their|each\s+other|the\s+other|someone)"
+    r"|hand(?:s|ing)?\s+(?:[^.;,\n]{1,24}\s+)?(?:over|off)\b|hand[\s-]+to[\s-]+hand\b"
+    r"|pass(?:es|ing)?\s+[^.;,\n]{0,28}\b(?:to|between)\s+(?:him|her|them|each\s+other|another)"
+    r"|multi[\s-]+hand\s+(?:handoff|exchange|pass)"
+    r"|(?:shov(?:e|es|ing)|push(?:es|ing)?|slap(?:s|ping)?|punch(?:es|ing)?|catch(?:es|ing)?|wrestl(?:e|es|ing))\s+(?:him|her|them|each\s+other|one\s+another))\b",
+    re.I,
+)
+_COMPLEX_FINE_MOTOR_PROP_RE = re.compile(
+    r"\b(?:(?:push|toppl|knock\s+over|balanc|unstack|stack)(?:s|es|ing)?\s+(?:over\s+)?(?:a\s+|the\s+)?(?:stack(?:ed)?|pile|tower|dominoes|crates?|boxes?|books?|cups?|glasses?|chairs?|blocks?)"
+    r"|(?:pour|spill)(?:s|ing)?\s+(?:the\s+|a\s+)?(?:wine|water|coffee|tea|liquid|paint|ink|drink|champagne|juice|milk|oil)\b"
+    r"|(?:tying|ties|unties|untying|thread(?:s|ing)?|(?:un)?button(?:s|ing)?|unlock(?:s|ing)?|pick(?:s|ing)?\s+(?:a|the)\s+lock|juggl(?:e|es|ing)|(?:dis)?assembl(?:e|es|ing)|fold(?:s|ing)?\s+origami|intricate\s+(?:finger|hand|prop)))\b",
+    re.I,
+)
+_COMPLEX_NEGATION_WORDS = frozenset({"no", "not", "never", "without", "avoid", "avoiding"})
+
+
+def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
+    """True when video QC failed due to unintended camera or framing drift."""
+    if qc is None or qc.passed:
+        return False
+    for c in qc.failed_checks:
+        if not c.hard or is_vision_unverified_check(c):
+            continue
+        if c.name in ("camera_stability", "framing_drift"):
+            return True
+        if c.name in ("vision_spec", "vision_artifacts", "temporal"):
+            text = f"{c.detail or ''} {c.fix_hint or ''}".strip()
+            if (
+                text
+                and not _CAMERA_STATIC_MISSED_RE.search(text)
+                and _CAMERA_FRAMING_DRIFT_RE.search(text)
+            ):
+                return True
+    return False
+
+
+def max_static_pinned_shots(total_shots: int, max_share: float = 0.20) -> int:
+    """Maximum shots allowed to use FLF2V same-frame static camera pinning."""
+    bad = total_shots <= 0 or isinstance(max_share, bool) or not math.isfinite(max_share)
+    if bad or max_share <= 0.0:
+        return 0
+    return min(total_shots, int(math.floor(total_shots * min(1.0, float(max_share)) + 1e-9)))
+
+
+def evaluate_flf2v_static_pin(
+    shot: Shot, manifest: Manifest | None, *, max_share: float = 0.20
+) -> tuple[bool, str]:
+    """Check all mandatory guardrails for FLF2V same-frame static camera pinning."""
+    if shot.type is ShotType.LIPSYNC or shot.requires_audio_input:
+        return False, "never pin active lip-sync or audio-driven shots"
+    if (
+        (shot.end_frame_path or "").strip()
+        or (shot.driving_video or "").strip()
+        or shot.camera_path_zoom is not None
+    ):
+        return False, "shot already specifies an end frame, driving video, or zoom guide"
+    if not prompts.is_locked_off_non_locomotion_shot(shot):
+        return False, "never pin locomotion or dynamic-camera shots"
+    if manifest is None:
+        return True, "ok"
+    cap = max_static_pinned_shots(len(manifest.shots), max_share)
+    if cap <= 0:
+        return False, f"per-song static pin cap is 0 ({max_share:.0%} of {len(manifest.shots)})"
+
+    def _active(s: Shot) -> bool:
+        ov, sel = s.video.retry_override, s.video.selected
+        return bool((ov and ov.flf2v_static_pin) or (sel and sel.params.get("flf2v_static_pin")))
+
+    used = sum(1 for s in manifest.shots if s.id != shot.id and _active(s))
+    if not _active(shot):
+        for s in manifest.shots:
+            if s.id == shot.id:
+                break
+            if (
+                s.flf2v_static_pin
+                and not _active(s)
+                and not (s.end_frame_path or "").strip()
+                and prompts.is_locked_off_non_locomotion_shot(s)
+            ):
+                used += 1
+    if used >= cap:
+        return False, f"per-song static pin cap reached ({used}/{cap}, {max_share:.0%})"
+    return True, "ok"
+
+
+def _has_unnegated_match(pattern: re.Pattern[str], text: str) -> bool:
+    for m in pattern.finditer(text):
+        pre = re.split(r"[.!?;:\n]", text[max(0, m.start() - 32) : m.start()])[-1].lower()
+        if not any(w in _COMPLEX_NEGATION_WORDS for w in re.findall(r"[a-z]+", pre)[-3:]):
+            return True
+    return False
+
+
+def is_complex_timing_or_prop_motion(
+    shot: Shot, *, motion_text: str | None = None
+) -> tuple[bool, str | None]:
+    """Detect multi-actor timing or complex fine-motor prop manipulation prone to reroll waste."""
+    text = motion_text if motion_text is not None else prompts._effective_motion_text(shot)
+    if not text:
+        return False, None
+    if _has_unnegated_match(_COMPLEX_MULTI_ACTOR_TIMING_RE, text):
+        return True, "multi_actor_timing"
+    if _has_unnegated_match(_COMPLEX_FINE_MOTOR_PROP_RE, text):
+        return True, "complex_prop_manipulation"
+    return False, None
 
 
 def model_limit_info(category: str) -> ModelLimitInfo | None:
@@ -1308,19 +1451,29 @@ class RetryPolicy:
             and sum(shot.field_edit_counts.values()) < self._config.max_qc_retries_per_shot
         ):
             identical_run = _identical_failed_prompt_run(cycle_prior)
-            if identical_run >= identical_limit:
+            complex_motion, complex_kind = is_complex_timing_or_prop_motion(shot)
+            failed_video_tries = sum(
+                1
+                for a in cycle_prior
+                if a.error is None
+                and a.qc is not None
+                and not a.qc.passed
+                and not _only_vision_unverified_failures(a)
+            )
+            if identical_run >= identical_limit or (complex_motion and failed_video_tries >= 2):
                 log.info(
-                    "%s video: %d failed attempts reused one motion prompt; rewriting with a "
-                    "structural simplification instead of %s",
+                    "%s video: escalating after %d failed attempt(s) (%s) to structural simplify",
                     shot.id,
-                    identical_run,
-                    strategy.value,
+                    max(identical_run, failed_video_tries),
+                    complex_kind or "identical_prompt",
                 )
                 return AttemptPlan(
                     number=number,
                     strategy=RetryStrategy.REWRITE_PROMPT,
                     seed=self.seed_for(shot, kind, number),
                     structural_simplify=True,
+                    propose_cut_redesign=bool(complex_motion),
+                    redesign_suggestion=_CUT_REDESIGN_SUGGESTION if complex_motion else None,
                 )
         return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
 
@@ -1404,8 +1557,11 @@ class RetryPolicy:
                 clean_slate=clean_slate,
                 can_restart_still=can_restart_still,
                 structural_simplify=plan.structural_simplify,
+                propose_cut_redesign=plan.propose_cut_redesign,
             )
             structural = plan.structural_simplify
+            propose_redesign = plan.propose_cut_redesign
+            redesign_note = plan.redesign_suggestion
             plan = self._apply_retry_action(
                 shot,
                 kind,
@@ -1442,7 +1598,12 @@ class RetryPolicy:
                     lipsync_widest_framing=lipsync_widest_framing,
                 )
             if structural and plan.strategy is RetryStrategy.REWRITE_PROMPT:
-                plan = replace(plan, structural_simplify=True)
+                plan = replace(
+                    plan,
+                    structural_simplify=True,
+                    propose_cut_redesign=propose_redesign,
+                    redesign_suggestion=redesign_note,
+                )
             state.director_note = None
         elif plan.strategy is RetryStrategy.ESCALATE_PROFILE and autonomous and not user_owned:
             # When profile escalation preempts REWRITE_PROMPT on a lipsync/face-only failure
@@ -1785,6 +1946,7 @@ class RetryPolicy:
         clean_slate: bool = False,
         can_restart_still: bool = True,
         structural_simplify: bool = False,
+        propose_cut_redesign: bool = False,
     ) -> RetryAction:
         """Propose a structured ``RetryAction`` via the retry LLM or deterministic fallback."""
         prior = [
@@ -1897,7 +2059,10 @@ class RetryPolicy:
             if structural_simplify and kind is AssetKind.VIDEO:
                 extra_sections.append(
                     structural_simplify_directive(
-                        shot, manifest, can_restart_still=can_restart_still
+                        shot,
+                        manifest,
+                        can_restart_still=can_restart_still,
+                        propose_cut_redesign=propose_cut_redesign,
                     )
                 )
 

@@ -27,6 +27,7 @@ from mvdirector.models import (
     Shot,
     ShotSpec,
     ShotType,
+    VideoRole,
     VisualBible,
     current_motion_facts,
     motion_facts_rule_out_travel,
@@ -1215,6 +1216,7 @@ def compose_end_frame_prompt(
         bound_references=bound_references,
         bound_prop_names=_humanize_bound_prop_names(manifest, bound_prop_names),
         reference_notation=reference_notation,
+        locomotion=is_locomotion_shot(shot),
     )
 
 
@@ -1624,26 +1626,86 @@ def has_camera_or_subject_travel(motion_text: str) -> bool:
     return False
 
 
-_HIGH_DRIFT_LOCOMOTION_RE = re.compile(
-    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|"
-    r"climb(?:s|ing)?|descend(?:s|ing)?|ascend(?:s|ing)?|leap(?:s|ing)?|"
-    r"jump(?:s|ing)?|stroll(?:s|ing)?|track(?:s|ing)?|orbit(?:s|ing)?|crane)\b",
+_SUBJECT_LOCOMOTION_RE = re.compile(
+    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|stroll(?:s|ing)?|"
+    r"march(?:es|ing)?|pac(?:e|es|ed|ing)|driv(?:e|es|ing)|drove|rid(?:e|es|ing)|"
+    r"cycl(?:e|es|ing)|pedal(?:s|ing)?|swim(?:s|ming)?|climb(?:s|ing)?|descend(?:s|ing)?|"
+    r"ascend(?:s|ing)?|leap(?:s|ing)?|jump(?:s|ing)?|retreat(?:s|ing)?|"
+    r"(?:step(?:s|ping)?|advanc(?:e|es|ing))\s+(?:forward|across|deeper|away|out|into|down|up|toward|towards)|"
+    r"cross(?:es|ing)?\s+(?:the\s+)?(?:room|street|road|hall|hallway|corridor|bridge|courtyard|"
+    r"alley|stage|floor|frame|path|sidewalk|plaza|deck|pier)|(?:enter|exit)(?:s|ing)?\s+(?:the\s+)?frame)\b",
     re.IGNORECASE,
+)
+_HIGH_DRIFT_LOCOMOTION_RE = _SUBJECT_LOCOMOTION_RE
+_EXTRA_DYNAMIC_CAMERA_RE = re.compile(
+    r"\b(?:zoom(?:s|ing)?|tilt(?:s|ing)?|handheld|whip[\s-]?pan)\b", re.IGNORECASE
 )
 
 
+def is_locomotion_text(motion_text: str) -> bool:
+    """True when ``motion_text`` requests unnegated subject/vehicle spatial locomotion."""
+    cleaned = motion_text or ""
+    for m in _SUBJECT_LOCOMOTION_RE.finditer(cleaned):
+        prev = re.findall(r"[a-z]+", cleaned[max(0, m.start() - 28) : m.start()].lower())
+        if not _is_non_locomotion_match(cleaned, m) and (
+            not prev or prev[-1] not in ("camera", "lens")
+        ):
+            return True
+    return False
+
+
+def _effective_motion_text(shot: Shot) -> str:
+    spec_act = shot.spec.motion_action.strip() if shot.spec is not None else ""
+    return (
+        (shot.video.prompt_override or "").strip() or spec_act or (shot.motion_prompt or "").strip()
+    )
+
+
+def is_locomotion_shot(shot: Shot) -> bool:
+    """True when ``shot`` depicts spatial subject locomotion or dance travel."""
+    mt = _effective_motion_text(shot)
+    still_sc = shot.spec.still_scene.strip() if shot.spec is not None else ""
+    still = (
+        (shot.still.prompt_override or "").strip() or still_sc or (shot.still_prompt or "").strip()
+    )
+    facts = current_motion_facts(shot.spec, still_scene=still, motion_action=mt)
+    travels = facts is not None and facts.travel is not None and facts.travel.value == "travels"
+    return shot.video_role is VideoRole.DANCE_SEQUENCE or travels or is_locomotion_text(mt)
+
+
+def is_locked_off_non_locomotion_shot(shot: Shot) -> bool:
+    """True only for locked-off, non-lipsync, non-locomotion ambient shots."""
+    blocked = (
+        shot.type is ShotType.LIPSYNC
+        or shot.requires_audio_input
+        or bool((shot.driving_video or "").strip())
+        or shot.camera_path_zoom is not None
+        or is_locomotion_shot(shot)
+    )
+    if blocked:
+        return False
+    ov = shot.video.retry_override
+    spec_cam = shot.spec.camera_move if shot.spec is not None else None
+    cam = ov.camera_move if (ov is not None and ov.camera_move is not None) else spec_cam
+    if cam is not None and cam is not CameraMove.STATIC:
+        return False
+    mt = _effective_motion_text(shot)
+    dyn = any(
+        not _is_negated_travel_span(mt, m.start()) for m in _EXTRA_DYNAMIC_CAMERA_RE.finditer(mt)
+    )
+    return not (has_camera_or_subject_travel(mt) or dyn)
+
+
 MIN_AUTO_FLF2V_SECONDS = 1.5
+_HIGH_DRIFT_CAMERA_RE = re.compile(r"\b(?:track(?:s|ing)?|orbit(?:s|ing)?|crane)\b", re.IGNORECASE)
 
 
 def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
-    if shot.duration < MIN_AUTO_FLF2V_SECONDS - 1e-6:
-        return False
-    if shot.type is not ShotType.PERFORMANCE:
+    if shot.duration < MIN_AUTO_FLF2V_SECONDS - 1e-6 or shot.type is not ShotType.PERFORMANCE:
         return False
     if shot.framing is Framing.WIDE:
         return True
-    still_text = (shot.still.prompt_override or shot.still_prompt or "").strip()
-    if is_rear_view_prompt(still_text):
+    if is_rear_view_prompt((shot.still.prompt_override or shot.still_prompt or "").strip()):
         return True
     if shot.spec is not None and shot.spec.camera_move in (
         CameraMove.ORBIT,
@@ -1652,7 +1714,262 @@ def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
         CameraMove.TRACK_LATERAL,
     ):
         return True
-    return bool(_HIGH_DRIFT_LOCOMOTION_RE.search(shot.motion_prompt or ""))
+    motion_text = _effective_motion_text(shot)
+    return bool(is_locomotion_text(motion_text) or _HIGH_DRIFT_CAMERA_RE.search(motion_text))
+
+
+_FACING_LATERAL_RE = re.compile(
+    r"\b(?:(?:facing|pointing|pointed|oriented|angled|headed|turned|(?:nose|front|bow)\s+pointed)\s+"
+    r"(?:(?:to|toward|towards)\s+(?:the\s+)?)?(?:(?:screen|camera|frame)[\s-]+)?(?P<d1>left|right)|"
+    r"(?P<d2>left|right)[\s-]+facing|(?:screen|camera|frame)[\s-]+(?P<d3>left|right)\s+(?:facing|profile))\b",
+    re.I,
+)
+_FACING_CAMERA_DIRECT_RE = re.compile(
+    r"\b(?:facing\s+(?:(?:straight|directly)\s+)?(?:(?:toward|towards|into)\s+)?(?:the\s+)?(?:camera|lens)|"
+    r"(?:straight|head)[\s-]+on\s+(?:to|toward|facing)\s+(?:the\s+)?(?:camera|lens))\b",
+    re.I,
+)
+_MOTION_VERBS = (
+    r"(?:walk|run|sprint|strid|stroll|march|step|mov|driv|roll|glid|sail|fly|rid|cycl|pedal|"
+    r"accelerat|head|advanc|exit|cross|travel|cruis|rush)(?:e|es|s|ing|ping|ning)?"
+)
+_MOTION_LATERAL_TRAVEL_RE = re.compile(
+    rf"\b(?:{_MOTION_VERBS}\s+(?:(?:slowly|steadily|briskly|quickly|rapidly|smoothly|forward|out|off|away|across(?:\s+the\s+frame)?)\s+){{0,3}}"
+    r"(?:(?:to|toward|towards)\s+(?:the\s+)?)?(?:(?:screen|camera|frame)[\s-]+)?(?P<m1>left|right)|"
+    r"from\s+(?:(?:screen|camera|frame)[\s-]+)?(?P<f>left|right)\s+to\s+(?:(?:screen|camera|frame)[\s-]+)?(?P<t>left|right))\b",
+    re.I,
+)
+_MOTION_DEPTH_TRAVEL_RE = re.compile(
+    rf"\b{_MOTION_VERBS}\s+(?:(?:slowly|steadily|briskly|quickly|rapidly|smoothly|straight|directly|forward)\s+){{0,3}}"
+    r"(?P<depth>toward(?:s)?\s+(?:the\s+)?(?:camera|lens)|away\s+from\s+(?:the\s+)?(?:camera|lens))\b",
+    re.I,
+)
+_CAMERA_SUBJECT_BEFORE_RE = re.compile(
+    r"\b(?:camera|lens|frame|shot|dolly|gimbal|crane)\s+"
+    r"(?:(?:[a-z]+ly|slow|smooth|gentle|steady)\s+){0,2}"
+    r"(?:(?:pan|track|dolly|dollie|glid|slid|mov|drift|arc|orbit|sweep|swing|push|pull|creep|truck)(?:s|es|ing)?\s+)?$"
+    r"|\b(?:pan|track(?:s|ing)?)\s+(?:[a-z]+ly\s+){0,2}$",
+    re.I,
+)
+_REVERSE_OR_TURN_RE = re.compile(
+    r"\b(?:revers(?:e|es|ing)|back(?:s|ing)?\s+(?:up|away|out)|in\s+reverse|step(?:s|ping)?\s+back(?:ward)?|"
+    r"moonwalk(?:s|ing)?|(?:turn|pivot)(?:s|ing)?\s+(?:around|back|right|left|toward|towards|away)|"
+    r"spins?\s+around|u[\s-]?turn)\b",
+    re.I,
+)
+
+
+def _motion_has_valid_match(motion: str, m: re.Match[str]) -> bool:
+    pre = motion[max(0, m.start() - 32) : m.start()]
+    return not (_is_negated_travel_span(motion, m.start()) or _CAMERA_SUBJECT_BEFORE_RE.search(pre))
+
+
+def find_facing_motion_direction_conflict(
+    still_text: str, motion_text: str
+) -> tuple[str, str, str] | None:
+    """Detect Frame-1 facing/orientation vs. motion-direction contradictions."""
+    still, motion = (still_text or "").strip(), (motion_text or "").strip()
+    if not still or not motion or _REVERSE_OR_TURN_RE.search(motion):
+        return None
+    f_sides: set[str] = set()
+    for m in _FACING_LATERAL_RE.finditer(still):
+        if not _is_negated_travel_span(still, m.start()):
+            d = (m.group("d1") or m.group("d2") or m.group("d3") or "").lower()
+            if d in ("left", "right"):
+                f_sides.add(d)
+    if len(f_sides) == 1:
+        f_side = next(iter(f_sides))
+        opp = "right" if f_side == "left" else "left"
+        m_sides: set[str] = set()
+        for m in _MOTION_LATERAL_TRAVEL_RE.finditer(motion):
+            if not _motion_has_valid_match(motion, m):
+                continue
+            f_dir, t_dir = (m.group("f") or "").lower(), (m.group("t") or "").lower()
+            val = m.group("m1") or (t_dir if f_dir != t_dir else "")
+            if val:
+                m_sides.add(val.lower())
+        if opp in m_sides and f_side not in m_sides:
+            msg = f"Frame 1 faces {f_side}, but motion moves {opp} without turning or reversing."
+            return f"facing_{f_side}", f"moving_{opp}", msg
+    s_rear = is_rear_view_prompt(still)
+    s_front = any(
+        not _is_negated_travel_span(still, m.start())
+        for m in _FACING_CAMERA_DIRECT_RE.finditer(still)
+    )
+    if s_rear ^ s_front:
+        for m in _MOTION_DEPTH_TRAVEL_RE.finditer(motion):
+            if not _motion_has_valid_match(motion, m):
+                continue
+            depth = (m.group("depth") or "").lower()
+            if s_rear and depth.startswith("toward"):
+                msg = "Frame 1 faces away, but motion moves forward toward camera without turning."
+                return "facing_away", "moving_toward_camera", msg
+            if s_front and depth.startswith("away"):
+                msg = "Frame 1 faces camera, but motion moves forward away without turning/backing."
+                return "facing_camera", "moving_away_from_camera", msg
+    return None
+
+
+_STILL_HELD_INTRO_RE = re.compile(
+    r"\b(?:hold|grip|carr|cradl|clutch|grasp|wield|hand|pass|lift|rais|offer|extend)"
+    r"(?:s|es|ed|ies|ing)?\s+(?:a|an|one|single)\s+([^.!?;,\n]{3,48})",
+    re.I,
+)
+_NP_STOP_WORDS = frozenset({
+    "in", "on", "at", "to", "with", "from", "by", "of", "for", "over", "under", "near", "beside",
+    "against", "across", "through", "into", "onto", "toward", "towards", "behind", "between",
+    "and", "or", "but", "as", "while", "his", "her", "their", "its", "the", "a", "an", "that",
+    "which", "who", "is", "are", "was", "were",
+})  # fmt: skip
+_INHERENTLY_PLURAL_NOUNS = frozenset({
+    "glasses", "sunglasses", "spectacles", "scissors", "headphones", "earphones", "trousers",
+    "pants", "jeans", "shorts", "pliers", "tweezers", "binoculars", "goggles", "gloves", "shoes",
+    "boots", "socks", "earrings", "drumsticks", "cymbals", "maracas", "cuffs", "mittens", "dice",
+    "stairs", "hands", "fingers", "eyes", "lips", "arms", "legs", "feet", "shoulders", "knees",
+    "wings", "strings", "chords", "pages", "coins", "cards", "matches", "flowers", "petals",
+    "candles", "keys", "books", "bracelets", "beads", "pearls", "earbuds", "sticks", "skates",
+    "skis", "heels", "sneakers", "sandals", "slippers", "earmuffs", "leggings",
+})  # fmt: skip
+_SINGULAR_ENDS_WITH_S = frozenset({
+    "lens", "compass", "glass", "dress", "chess", "canvas", "cactus", "stylus", "thermos",
+    "atlas", "iris", "chassis", "hourglass", "bass", "brass", "moss", "cross", "harness",
+    "mattress", "fortress", "cypress", "bus",
+})  # fmt: skip
+_PLURAL_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:pair|set|bunch|stack|pile|bundle|row|cluster|bouquet)\s+of|"
+    r"two|three|four|five|several|multiple|many)\b",
+    re.I,
+)
+_IRREGULAR_F_VES = {
+    "knife": "knives", "leaf": "leaves", "scarf": "scarves",
+    "shelf": "shelves", "loaf": "loaves", "staff": "staves", "sheaf": "sheaves",
+}  # fmt: skip
+_NON_PROP_ABSTRACT_NOUNS = frozenset({
+    "hand", "finger", "thumb", "palm", "arm", "shoulder", "head", "face", "eye", "lip", "breath",
+    "moment", "beat", "pause", "step", "pace", "pose", "stance", "gaze", "look", "glance", "smile",
+    "grin", "frown", "sigh", "whisper", "word", "song", "melody", "chord", "sound", "voice",
+    "light", "shadow", "glow", "spark", "flame", "fire", "smoke", "mist", "fog", "rain", "drop",
+    "tear", "wave", "breeze", "wind", "person", "man", "woman", "boy", "girl", "child", "singer",
+    "performer", "partner", "friend", "stranger", "figure", "silhouette", "crowd", "pair", "set",
+    "bunch", "stack", "pile", "bundle", "handful", "few", "couple", "row", "line", "group", "side",
+    "edge", "end", "way", "time", "night", "day", "room", "wall", "floor", "door", "window",
+    "street", "road", "bridge", "sky", "cloud", "tree", "star", "moon", "sun",
+})  # fmt: skip
+_PLURAL_QUANTIFIERS = frozenset({
+    "these", "those", "both", "all", "two", "three", "four", "five", "multiple", "several",
+    "many", "some", "few", "extra", "duplicate", "duplicated", "twin", "matching", "identical",
+    "spare",
+})  # fmt: skip
+_NOMINAL_PLURAL_DET_PREP = _PLURAL_QUANTIFIERS | frozenset({
+    "the", "his", "her", "their", "my", "our", "your", "with", "of", "between", "into", "onto",
+    "from", "over", "under", "among",
+})  # fmt: skip
+_TRANSITIVE_PROP_VERB_RE = re.compile(
+    r"^(?:hold|grip|hand|pass|exchang|swap|lift|drop|carr|toss|slid|plac|set|grab|clutch|offer|"
+    r"rais|lower|tak|pick|extend|juggl|play|strum|pour|open|clos|fold|tear|brandish|wield|"
+    r"cradl|grasp|collect|gather|shar|giv|receiv)[a-z]*$",
+    re.I,
+)
+_SINGULAR_SUBJECT_PRONOUNS = frozenset({
+    "he", "she", "it", "who", "that", "someone", "somebody", "anyone", "nobody", "everyone",
+})  # fmt: skip
+
+
+def _is_inherently_plural_prop_name(name: str) -> bool:
+    low = (name or "").strip().lower()
+    toks = re.findall(r"[a-z]+", low)
+    if not toks or _PLURAL_PREFIX_RE.search(low):
+        return True
+    h = toks[-1]
+    end_s = h.endswith("s") and not h.endswith(("ss", "us", "is", "ous"))
+    return h in _INHERENTLY_PLURAL_NOUNS or (end_s and h not in _SINGULAR_ENDS_WITH_S)
+
+
+def find_singular_prop_pluralization(
+    still_text: str, motion_text: str, *, singular_prop_names: Sequence[str] = ()
+) -> list[tuple[str, str]]:
+    """Detect accidental pluralization of singular hero props in ``motion_text``."""
+    motion = (motion_text or "").strip()
+    if not motion:
+        return []
+    cands: list[tuple[str, str, frozenset[str]]] = []
+    seen: set[str] = set()
+
+    def _add(label: str, head: str, mods: frozenset[str]) -> None:
+        if (
+            len(head) >= 3
+            and head not in _NON_PROP_ABSTRACT_NOUNS
+            and head not in seen
+            and not _is_inherently_plural_prop_name(label)
+        ):
+            seen.add(head)
+            cands.append((label, head, mods))
+
+    for raw in singular_prop_names:
+        cleaned = " ".join(str(raw or "").split())
+        if toks := re.findall(r"[a-z]+", cleaned.lower()):
+            _add(cleaned, toks[-1], frozenset(toks[:-1]))
+    still = (still_text or "").strip()
+    for m in _STILL_HELD_INTRO_RE.finditer(still):
+        if _is_negated_travel_span(still, m.start()):
+            continue
+        np_w: list[str] = []
+        for tok in re.findall(r"[a-z]+", m.group(1).lower()):
+            if tok in _NP_STOP_WORDS or len(np_w) >= 4:
+                break
+            np_w.append(tok)
+        if np_w:
+            _add(np_w[-1], np_w[-1], frozenset(np_w[:-1]))
+
+    def _det(w: str, quant_only: bool = False) -> bool:
+        pool = _PLURAL_QUANTIFIERS if quant_only else _NOMINAL_PLURAL_DET_PREP
+        return w in pool or bool(_TRANSITIVE_PROP_VERB_RE.match(w))
+
+    hits: list[tuple[str, str]] = []
+    for label, head, mods in cands:
+        if _is_inherently_plural_prop_name(head):
+            continue
+        ies = head.endswith("y") and len(head) >= 4 and head[-2] not in "aeiou"
+        plural = _IRREGULAR_F_VES.get(head) or (
+            f"{head}es"
+            if head.endswith(("s", "x", "z", "ch", "sh"))
+            else f"{head[:-1]}ies"
+            if ies
+            else f"{head}s"
+        )
+        for m in re.finditer(rf"\b{re.escape(plural)}\b", motion, re.I):
+            if _is_negated_travel_span(motion, m.start()):
+                continue
+            chunk = motion[max(0, m.start() - 56) : m.start()]
+            ws = re.findall(r"[a-z]+", re.split(r"[.!?;:\n]", chunk)[-1].lower())
+            if ws and ws[-1] in _SINGULAR_SUBJECT_PRONOUNS:
+                continue
+            subjs = any(w in _SINGULAR_SUBJECT_PRONOUNS for w in ws[-3:])
+            mod_ok = bool(ws) and ws[-1] in mods and any(_det(w) for w in ws[-3:-1])
+            q_ok = any(_det(w, True) for w in ws[-3:-1]) and not subjs
+            if not ws or _det(ws[-1]) or mod_ok or q_ok:
+                hits.append((label, m.group(0)))
+                break
+    return hits
+
+
+def audit_motion_prompt_hygiene(
+    still_text: str, motion_text: str, *, singular_prop_names: Sequence[str] = ()
+) -> list[dict[str, str]]:
+    """Run deterministic Frame-1-vs-motion direction and singular-prop hygiene checks."""
+    out: list[dict[str, str]] = []
+
+    def _add(code: str, detail: str, snippet: str) -> None:
+        out.append({"code": code, "detail": detail, "snippet": snippet})
+
+    if c := find_facing_motion_direction_conflict(still_text, motion_text):
+        _add("facing_motion_direction_conflict", c[2], f"{c[0]} vs {c[1]}")
+    for lbl, hit in find_singular_prop_pluralization(
+        still_text, motion_text, singular_prop_names=singular_prop_names
+    ):
+        msg = f"Motion prompt pluralizes singular hero prop {lbl!r} as {hit!r}."
+        _add("singular_prop_pluralized_in_motion", msg, f"{lbl} -> {hit}")
+    return out
 
 
 _SOMBER_MOOD_RE = re.compile(

@@ -1268,3 +1268,123 @@ class ImageQC:
         eff_id_min = min(1.0, self._cfg.identity_hard_min + margin)
         identity = identity_check(similarity, eff_id_min, max(self._cfg.identity_good, eff_id_min))
         return [present, framing, identity], None
+
+
+_PARITY_GRID_W, _PARITY_GRID_H = 128, 72
+
+
+def _to_uint8_rgb_array(img: np.ndarray) -> np.ndarray | None:
+    arr = np.asarray(img)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[:, :, 0]
+    bad_ch = arr.ndim == 3 and arr.shape[2] not in (3, 4)
+    if arr.ndim not in (2, 3) or min(arr.shape[:2]) < 8 or bad_ch or not np.all(np.isfinite(arr)):
+        return None
+    if np.issubdtype(arr.dtype, np.floating):
+        hi, lo = (float(np.max(arr)), float(np.min(arr))) if arr.size else (0.0, 0.0)
+        arr = np.rint(arr * 255.0 if lo >= 0.0 and hi <= 1.0 else arr)
+    return np.asarray(Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert("RGB"))
+
+
+def check_end_frame_framing_parity(
+    start_image: np.ndarray,
+    end_image: np.ndarray,
+    *,
+    locomotion: bool = False,
+    face_analyzer: FaceAnalyzer | None = None,
+    aspect_tolerance: float = 0.05,
+    max_scale_ratio: float = 1.65,
+    locomotion_max_scale_ratio: float = 2.60,
+    hard: bool = True,
+) -> CheckResult:
+    """Deterministic framing, layout, palette, and scale-parity guard for FLF2V end-frames."""
+
+    def _mk(
+        st: CheckStatus, score: float, detail: str, m: dict[str, float] | None = None
+    ) -> CheckResult:
+        hint = "Keep Frame 1 camera distance, framing, and set layout." if detail else None
+        return CheckResult(
+            name="end_frame_framing_parity", status=st, hard=hard,
+            score=score, detail=detail, fix_hint=hint, metrics=m or {},
+        )  # fmt: skip
+
+    s_rgb, e_rgb = _to_uint8_rgb_array(start_image), _to_uint8_rgb_array(end_image)
+    if s_rgb is None or e_rgb is None:
+        return _mk(CheckStatus.FAILED, 0.0, "start or synthesized end-frame image is degenerate")
+    s_ar = int(s_rgb.shape[1]) / max(int(s_rgb.shape[0]), 1)
+    e_ar = int(e_rgb.shape[1]) / max(int(e_rgb.shape[0]), 1)
+    ar_diff = abs(e_ar - s_ar) / max(s_ar, 1e-6)
+    sz = (_PARITY_GRID_W, _PARITY_GRID_H)
+    a = np.asarray(Image.fromarray(s_rgb).resize(sz), dtype=np.float32)
+    b = np.asarray(Image.fromarray(e_rgb).resize(sz), dtype=np.float32)
+
+    pal_terms = []
+    for ch in range(3):
+        ha = np.histogram(a[..., ch], 16, (0.0, 256.0))[0].astype(np.float64)
+        hb = np.histogram(b[..., ch], 16, (0.0, 256.0))[0].astype(np.float64)
+        pal_terms.append(float(np.minimum(ha / max(ha.sum(), 1.0), hb / max(hb.sum(), 1.0)).sum()))
+    palette_sim = float(np.mean(pal_terms))
+    diff_tiles = np.abs(a - b).reshape(6, 12, 8, 16, 3).mean(axis=(1, 3, 4))
+    bg_tile_sim = float(np.percentile(1.0 - diff_tiles / 255.0, 65.0 if locomotion else 50.0))
+
+    bh, bw = max(1, round(_PARITY_GRID_H * 0.18)), max(1, round(_PARITY_GRID_W * 0.18))
+    bmask = np.zeros((_PARITY_GRID_H, _PARITY_GRID_W), dtype=bool)
+    bmask[:bh, :] = bmask[-bh:, :] = bmask[:, :bw] = bmask[:, -bw:] = True
+    a_b, b_b = a[bmask], b[bmask]
+    border_sim = 1.0 - float(np.mean(np.abs(a_b - b_b))) / 255.0
+    a_std, b_std = float(np.std(a_b)), float(np.std(b_b))
+    border_corr: float | None = None
+    if a_std >= 15.0 and b_std >= 15.0:
+        af, bf = a_b.reshape(-1) - float(np.mean(a_b)), b_b.reshape(-1) - float(np.mean(b_b))
+        denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
+        border_corr = float(np.dot(af, bf) / denom) if denom > 1e-6 else None
+
+    scale_ratio: float | None = None
+    scale_src = "none"
+    if face_analyzer is not None:
+        try:
+            sh = max((f.height_fraction for f in face_analyzer.faces(s_rgb)), default=0.0)
+            eh = max((f.height_fraction for f in face_analyzer.faces(e_rgb)), default=0.0)
+            if sh > 0.0 and eh > 0.0:
+                scale_ratio, scale_src = max(sh, eh) / min(sh, eh), "face"
+        except Exception:  # noqa: BLE001
+            pass
+    if scale_ratio is None and a_std < 35.0 and b_std < 35.0:
+        fgs: list[float] = []
+        for arr, bpx in ((a, a_b), (b, b_b)):
+            fg = np.mean(np.abs(arr - np.median(bpx, axis=0)), axis=-1) > 28.0
+            rows = np.where(np.any(fg, axis=1))[0]
+            if 0.005 <= float(np.mean(fg)) <= 0.85 and rows.size:
+                fgs.append(float(rows[-1] - rows[0] + 1) / float(arr.shape[0]))
+        if len(fgs) == 2 and min(fgs) > 0.0:
+            scale_ratio, scale_src = max(fgs) / min(fgs), "foreground_bbox"
+
+    eff_scale = locomotion_max_scale_ratio if locomotion else max_scale_ratio
+    eff_bg, eff_corr, eff_pal = (0.65, 0.35, 0.50) if locomotion else (0.72, 0.45, 0.55)
+    fails: list[str] = []
+    if ar_diff > aspect_tolerance:
+        fails.append(f"aspect ratio mismatch ({s_ar:.3f} vs {e_ar:.3f})")
+    if scale_ratio is not None and scale_ratio > eff_scale:
+        fails.append(f"{scale_src} scale {scale_ratio:.2f}x > {eff_scale:.2f}x")
+    if palette_sim < eff_pal:
+        fails.append(f"palette similarity {palette_sim:.2f} below {eff_pal:.2f}")
+    if bg_tile_sim < eff_bg:
+        fails.append(f"background layout {bg_tile_sim:.2f} below {eff_bg:.2f}")
+    if border_corr is not None and border_corr < eff_corr and border_sim < 0.90:
+        fails.append(f"border framing correlation {border_corr:.2f} below {eff_corr:.2f}")
+
+    metrics: dict[str, float] = {
+        "aspect_diff": round(ar_diff, 4), "palette_similarity": round(palette_sim, 4),
+        "bg_tile_similarity": round(bg_tile_sim, 4), "border_similarity": round(border_sim, 4),
+        "locomotion": 1.0 if locomotion else 0.0,
+    }  # fmt: skip
+    terms = [palette_sim, bg_tile_sim, border_sim]
+    if border_corr is not None:
+        metrics["border_correlation"] = round(border_corr, 4)
+        terms.append(max(0.0, min(1.0, (border_corr + 1.0) / 2.0)))
+    if scale_ratio is not None:
+        metrics["subject_scale_ratio"] = round(scale_ratio, 4)
+        terms.append(max(0.0, min(1.0, 1.0 / max(1.0, scale_ratio))))
+    overall = round(float(np.mean(terms)), 4)
+    st = CheckStatus.FAILED if fails else CheckStatus.PASSED
+    return _mk(st, min(overall, 0.45) if fails else overall, "; ".join(fails), metrics)

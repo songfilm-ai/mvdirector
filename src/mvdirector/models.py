@@ -2216,6 +2216,10 @@ class RetryOverride(StrictModel):
         default=None,
         description="Adjusted camera move proposed on video retry.",
     )
+    flf2v_static_pin: bool = Field(
+        default=False,
+        description="Pin end_image to start still on video retry for drifted locked-off shots.",
+    )
 
     @field_validator("unbind_props")
     @classmethod
@@ -2248,6 +2252,7 @@ class RetryOverride(StrictModel):
             or self.framing is not None
             or self.face_visibility is not None
             or self.camera_move is not None
+            or self.flf2v_static_pin
         )
 
     def merge(self, patch: RetryOverride) -> RetryOverride:
@@ -2271,6 +2276,7 @@ class RetryOverride(StrictModel):
                 patch.face_visibility if patch.face_visibility is not None else self.face_visibility
             ),
             camera_move=patch.camera_move if patch.camera_move is not None else self.camera_move,
+            flf2v_static_pin=bool(self.flf2v_static_pin or patch.flf2v_static_pin),
         )
 
 
@@ -2282,14 +2288,14 @@ def validate_retry_override_for_kind(
 ) -> RetryOverride:
     """Strictly validate ``override`` modality bounds at write time.
 
-    Raises ``ValueError`` if a writer tries to attach ``camera_move`` to a still override or
-    Frame-1 plate/framing/face fields to a video override.
+    Raises ``ValueError`` if a writer tries to attach ``camera_move`` or ``flf2v_static_pin``
+    to a still override or Frame-1 plate/framing/face fields to a video override.
     """
     prefix = f"Shot {shot_id!r}: " if shot_id else ""
-    if kind is AssetKind.STILL and override.camera_move is not None:
+    if kind is AssetKind.STILL and (override.camera_move is not None or override.flf2v_static_pin):
         raise ValueError(
-            f"{prefix}still.retry_override must not set camera_move "
-            "(camera motion belongs on video.retry_override)."
+            f"{prefix}still.retry_override must not set camera_move or flf2v_static_pin "
+            "(video camera controls belong on video.retry_override)."
         )
     if kind is AssetKind.VIDEO and (
         override.drop_plate
@@ -2298,8 +2304,8 @@ def validate_retry_override_for_kind(
         or override.face_visibility is not None
     ):
         raise ValueError(
-            f"{prefix}video.retry_override may only set unbind_props and "
-            "camera_move (Frame-1 plate/framing/face_visibility belong on still)."
+            f"{prefix}video.retry_override may only set unbind_props, camera_move, and "
+            "flf2v_static_pin (Frame-1 plate/framing/face_visibility belong on still)."
         )
     return override
 
@@ -2316,13 +2322,20 @@ def sanitize_retry_override_for_kind(
     stripped fields loudly. Returns ``None`` if no valid fields remain after stripping.
     """
     if kind is AssetKind.STILL:
-        if override.camera_move is None:
+        bad = [
+            f
+            for f, on in (
+                ("camera_move", override.camera_move is not None),
+                ("flf2v_static_pin", override.flf2v_static_pin),
+            )
+            if on
+        ]
+        if not bad:
             return override
         log.warning(
-            "Shot %r: stripping disallowed still.retry_override field(s) ['camera_move'] on load",
-            shot_id,
+            "Shot %r: stripping disallowed still.retry_override field(s) %s on load", shot_id, bad
         )
-        cleaned = override.model_copy(update={"camera_move": None})
+        cleaned = override.model_copy(update={"camera_move": None, "flf2v_static_pin": False})
         return None if cleaned.is_empty() else cleaned
 
     if kind is AssetKind.VIDEO:
@@ -2971,6 +2984,10 @@ class Shot(StrictModel):
     end_frame_path: str | None = Field(
         default=None,
         description="Optional target end-frame image path for first/last-frame (FLF2V) workflows.",
+    )
+    flf2v_static_pin: bool = Field(
+        default=False,
+        description="Opt-in FLF2V pin (end_image = start_image) for locked-off ambient shots.",
     )
     camera_path_zoom: float | None = Field(
         default=None,

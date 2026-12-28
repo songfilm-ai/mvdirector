@@ -235,6 +235,12 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        or nail beds, thumb-only/stub hands missing remaining fingers, wrong-side thumbs,
        fingernails rendered on the palm side, or unnaturally elongated/cramped finger grips
        (inspect especially closely on stylized or non-human characters).
+   16. Inconsistent cyclic & rotational motion: spinning or rotating mechanisms — such as
+       identical ceiling or box fans, vehicle wheels, propellers, turbines, gears, vinyl
+       turntables, or clock hands — spinning in conflicting or opposite directions when they
+       should match, abruptly reversing spin mid-clip, wobbling off-axis, or freezing static
+       while active rotation or travel is depicted (do NOT penalize intentionally parked wheels
+       or switched-off appliances when no motion is requested).
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
     hovering, impossible footing on top of a narrow railing/parapet, unnatural liquid stream
     pouring from face/chin, shadow pop, extra or vanishing handheld prop, prop-to-prop or
@@ -244,10 +250,11 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     impossible physical containment, impossible vehicle light/steering or backward neck/joint
     orientation, mirror-reflection pose/identity mismatch or reflection motion lag,
     pause-test hand-anatomy defect (fused/featureless fingers, palm-side nails, wrong-side thumb,
-    or cramped/unnatural grip), a prominent or foreground unprompted
-    animal or extra person, a human body part replacing a described non-human one, or a
-    center-face seam) or a cluster of 2+ simultaneous tells MUST be named in 'issues' and
-    penalized clearly in artifact_free (<= 0.40) or character_match."""
+    or cramped/unnatural grip), inconsistent cyclic/rotational motion (fans, wheels, propellers,
+    or clock hands spinning in conflicting directions, frozen, or reversing), a prominent or
+    foreground unprompted animal or extra person, a human body part replacing a described
+    non-human one, or a center-face seam) or a cluster of 2+ simultaneous tells MUST be named in
+    'issues' and penalized clearly in artifact_free (<= 0.40) or character_match."""
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
@@ -547,8 +554,10 @@ Describe concretely:
   prop-to-prop fusion, unrequested prop duplication, implausible prop scale, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors/wheels/halves or
   floating seats outside a vehicle), mirror-reflection pose/identity mismatches or reflection
-  motion lag, or pause-test hand-anatomy defects (fused/featureless fingers lacking knuckles,
-  palm-side nails, wrong-side thumbs, stub hands, or cramped/unnatural grips), plus
+  motion lag, pause-test hand-anatomy defects (fused/featureless fingers lacking knuckles,
+  palm-side nails, wrong-side thumbs, stub hands, or cramped/unnatural grips), or inconsistent
+  cyclic/rotational motion (identical fans, wheels, propellers, or clock hands spinning in
+  conflicting directions, reversing mid-clip, or frozen during active movement), plus
   any typography overlaid on the picture (title cards, opening credits, subtitles, captions, logos,
   watermarks) even when it is clean and legible. Say for each piece of text whether it is overlaid
   on the picture, inherited from the REFERENCE SET PLATE (when a set plate image is provided—such
@@ -599,8 +608,11 @@ Score from 0 to 1:
   scale, extra deformed figures in b-roll, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors, wheels, or halves
   unless explicitly requested; detached/floating seats outside a cabin), mirror-reflection
-  pose/identity mismatches or reflection motion lag, or pause-test hand-anatomy defects
-  (fused/featureless fingers, palm-side nails, wrong-side thumbs, or cramped/unnatural grips). Any
+  pose/identity mismatches or reflection motion lag, pause-test hand-anatomy defects
+  (fused/featureless fingers, palm-side nails, wrong-side thumbs, or cramped/unnatural grips), or
+  inconsistent cyclic/rotational motion (identical fans, wheels, propellers, or clock hands
+  spinning in conflicting directions, reversing mid-clip, or frozen while active motion is
+  depicted). Any
   observed overlaid typography (title cards, opening credits,
   subtitles, captions, logos, watermarks), even clean and legible, MUST score artifact_free <= 0.2
   unless the specification explicitly asks for text. Background signage, posters, whiteboards,
@@ -1390,16 +1402,21 @@ hair, or prop only), set 'hand_visible' to false and 'passed' to true.
 For each visible hand, trace all four anatomical checks:
 1. handedness: which hand is it ('left', 'right', or 'unclear').
 2. surface: are we seeing the 'palm', the 'back', 'side', or 'unclear'.
-3. thumb_and_fingers_valid & finger_count: verify the thumb sits on the anatomically correct side
-   with natural finger count (1 thumb + 4 fingers when fully visible; naturally occluded fingers
-   behind an object or curl are fine — NEVER fail normal occlusion, ONLY fail extra fingers,
-   thumb-only/stub hands missing the rest of the hand, or wrong-side thumbs).
-4. nails_and_knuckles_valid & natural_grip: check for distinct joints/knuckles and realistic grip
-   or surface contact. Nails must appear ONLY on the back of fingers (NEVER on palm pads). Fail
-   smooth featureless 'bread-roll' or melted/fused fingers lacking knuckles/structure, cramped or
-   impossibly twisted grips, or objects fused through fingers. Exempt gloved/mittened hands and
-   deep backlit silhouettes from requiring visible bare-skin nails or knuckles (still check clean
-   finger separation and silhouette contour).
+3. thumb_and_fingers_valid & finger_count: verify left/right palm-vs-back chirality and confirm
+   the thumb sits on the anatomically correct side for that handedness and surface (for example,
+   on a right palm facing the camera the thumb is on viewer-left, whereas on the back of a right
+   hand facing the camera the thumb is on viewer-right; mirror-reversed thumb placement relative to
+   left/right + palm/back is a hard chirality defect). Check natural finger count (1 thumb + 4
+   fingers when fully visible; naturally occluded fingers behind an object or curl are fine —
+   NEVER fail normal occlusion, ONLY fail extra fingers, thumb-only/stub hands missing the rest
+   of the hand, or wrong-side thumbs).
+4. nails_and_knuckles_valid & natural_grip: check for distinct joints/knuckles, proper nail
+   placement, and realistic grip or surface contact. Nails must appear ONLY on the back of fingers
+   (NEVER on palm pads or finger undersides). Fail smooth featureless 'bread-roll' or
+   melted/fused fingers missing knuckles or nails, cramped or impossibly twisted grips, or objects
+   fused through fingers. Exempt gloved/mittened hands and deep backlit silhouettes from requiring
+   visible bare-skin nails or knuckles (still check clean finger separation and silhouette
+   contour).
 
 Set 'passed' to false and score <= 0.40 whenever thumb_and_fingers_valid, nails_and_knuckles_valid,
 or natural_grip fails on a visible hand. Keep 'issue' concrete and 'fix' a short affirmative

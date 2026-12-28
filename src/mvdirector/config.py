@@ -951,6 +951,21 @@ class VideoConfig(_Section):
             "mid-clip direction reversals or orientation flips."
         ),
     )
+    end_frame_framing_parity_guard: bool = Field(
+        default=True,
+        description="Reject auto-generated FLF2V end-frames violating Frame-1 framing parity.",
+    )
+    flf2v_static_pin_on_drift: bool = Field(
+        default=False,
+        description="Opt-in: self-pin end_image=start_image on drift retries for static shots.",
+    )
+    flf2v_static_pin_max_share: float = Field(
+        default=0.20,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Maximum share of shots allowed to use FLF2V same-frame static camera pinning.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -1022,6 +1037,7 @@ class VideoConfig(_Section):
         "duplicate_clip_max_hamming",
         "driving_video_min_tempo_ratio",
         "driving_video_max_tempo_ratio",
+        "flf2v_static_pin_max_share",
         mode="before",
     )
     @classmethod

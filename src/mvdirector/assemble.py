@@ -289,14 +289,17 @@ def static_micro_push_filter(
 
 def _shot_has_static_camera(shot: Shot) -> bool:
     """True when ``shot`` is staged with a static camera eligible for gentle micro-push-in."""
+    override = shot.video.retry_override
     if (
         shot.previz_video
         or shot.driving_video
         or shot.end_frame_path
         or shot.requires_first_last_frame
+        or shot.flf2v_static_pin
+        or (override is not None and override.flf2v_static_pin)
+        or bool(shot.video.selected and shot.video.selected.params.get("flf2v_static_pin"))
     ):
         return False
-    override = shot.video.retry_override
     if override is not None and override.camera_move is not None:
         return override.camera_move is CameraMove.STATIC
     raw_override = (shot.video.prompt_override or "").strip()
@@ -2422,6 +2425,7 @@ def clip_command(
             graph,
             "-map",
             "[out]",
+            "-an",
             "-frames:v",
             str(target_frames),
             *thread_args,
@@ -2443,6 +2447,9 @@ def clip_command(
         "error",
         *filter_thread_args,
         *source,
+        "-map",
+        "0:v:0",
+        "-an",
         "-vf",
         filters,
         "-frames:v",
@@ -2621,6 +2628,9 @@ def _transition_pieces_with_frames(
                         *thread_args,
                         "-i",
                         str(clip_path.resolve()),
+                        "-map",
+                        "0:v:0",
+                        "-an",
                         "-vf",
                         f"trim=start_frame={head_skip}:end_frame={plan.frames},"
                         f"setpts=PTS-STARTPTS,settb={tb}",
@@ -2670,6 +2680,7 @@ def _transition_pieces_with_frames(
                         graph,
                         "-map",
                         "[v]",
+                        "-an",
                         "-frames:v",
                         str(overlap),
                         *thread_args,
@@ -3445,6 +3456,7 @@ def assemble(
                 "concat",
                 "-i",
                 str(concat_list.resolve()),
+                "-an",
                 *concat_codec,
                 str(silent.resolve()),
             ]

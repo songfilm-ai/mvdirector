@@ -611,9 +611,23 @@ class ProfileRouter:
         return not ("end_image" in required and not has_end_guide)
 
     @staticmethod
-    def _shot_has_end_guide(shot: Shot) -> bool:
-        return bool((shot.end_frame_path or "").strip()) or (
-            shot.camera_path_zoom is not None and not shot.type.shows_singer
+    def _shot_has_static_pin(shot: Shot) -> bool:
+        override = shot.video.retry_override
+        if not ((override is not None and override.flf2v_static_pin) or shot.flf2v_static_pin):
+            return False
+        from mvdirector.planning.prompts import is_locked_off_non_locomotion_shot
+
+        return is_locked_off_non_locomotion_shot(shot)
+
+    @classmethod
+    def _shot_has_end_guide(cls, shot: Shot, *, static_pin_active: bool | None = None) -> bool:
+        pin_ok = (
+            cls._shot_has_static_pin(shot) if static_pin_active is None else bool(static_pin_active)
+        )
+        return (
+            bool((shot.end_frame_path or "").strip())
+            or (shot.camera_path_zoom is not None and not shot.type.shows_singer)
+            or pin_ok
         )
 
     def _resolve_legacy(
@@ -625,6 +639,7 @@ class ProfileRouter:
         excluded: set[str],
         effective_requires_audio: bool,
         is_duet: bool,
+        static_pin_active: bool | None = None,
     ) -> ResolvedProfile | None:
         if kind is AssetKind.STILL:
             order = ("still", "t2i") if shot.type.shows_singer else ("t2i", "still")
@@ -643,7 +658,7 @@ class ProfileRouter:
 
         is_lipsync = effective_requires_audio
         has_driving_video = bool((shot.driving_video or "").strip())
-        has_end_guide = self._shot_has_end_guide(shot)
+        has_end_guide = self._shot_has_end_guide(shot, static_pin_active=static_pin_active)
 
         # Explicit per-shot driving video routes to a motion-transfer slot when available.
         if has_driving_video:
@@ -790,9 +805,10 @@ class ProfileRouter:
         *,
         excluded: set[str],
         effective_requires_audio: bool,
+        static_pin_active: bool | None = None,
     ) -> ResolvedProfile | None:
         has_driving_video = bool((shot.driving_video or "").strip())
-        has_end_guide = self._shot_has_end_guide(shot)
+        has_end_guide = self._shot_has_end_guide(shot, static_pin_active=static_pin_active)
         candidates: list[tuple[tuple[int, int, int], ResolvedProfile]] = []
         for idx, (pid, profile) in enumerate(self._profiles.items()):
             if pid in excluded or not self._policy_filter.allows(profile):
@@ -909,6 +925,7 @@ class ProfileRouter:
         style_tags_context: str = "",
         target_profile_override: str | None = None,
         manifest: Manifest | None = None,
+        static_pin_active: bool | None = None,
     ) -> ResolvedProfile:
         """Select the best permitted ``ResolvedProfile`` for ``shot`` and ``kind``."""
         excluded = set(exclude_profiles)
@@ -971,6 +988,7 @@ class ProfileRouter:
             excluded=excluded,
             effective_requires_audio=req_audio,
             is_duet=is_duet,
+            static_pin_active=static_pin_active,
         )
         if legacy is not None:
             return legacy
@@ -980,6 +998,7 @@ class ProfileRouter:
             kind,
             excluded=excluded,
             effective_requires_audio=req_audio,
+            static_pin_active=static_pin_active,
         )
         if scanned is not None:
             return scanned
