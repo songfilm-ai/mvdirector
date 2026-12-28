@@ -752,11 +752,12 @@ class VideoConfig(_Section):
         ),
     )
     hit_aligned_ending: bool = Field(
-        default=True,
+        default=False,
         description=(
             "Cut decaying non-vocal outro tails cleanly on the song's final musical hit "
             "during assembly instead of holding lingering static outro frames (never clips "
-            "active vocal tails or full-energy endings)."
+            "active vocal tails or full-energy endings). Opt-in: this shortens the song's own "
+            "audio, so the master no longer matches the uploaded track's full length."
         ),
     )
     encoder: Literal["libx264", "auto", "h264_nvenc", "h264_videotoolbox"] = Field(
