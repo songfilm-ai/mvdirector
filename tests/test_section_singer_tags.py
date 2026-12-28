@@ -356,11 +356,11 @@ def test_resolve_section_vocalists_and_post_plan_validator_enforce_solo_and_unis
     assert s_unison_finale.framing is Framing.MEDIUM_CLOSE
     assert set(s_unison_finale.character_wardrobes) == {"aria", "bram", "claire"}
 
-    # s007: user raw_override never mutates raw still text, while still clamping solo spillover.
+    # s007: user raw_override preserves user-bound characters & raw text while syncing singers.
     assert s_raw_override.raw_override is not None
     assert s_raw_override.raw_override.still == "Custom raw scene with Aria and Bram."
     assert s_raw_override.singers == ["aria"]
-    assert s_raw_override.characters == ["aria"]
+    assert s_raw_override.characters == ["aria", "bram"]
 
     # Idempotency: a second validation pass makes zero further adjustments.
     assert validate_manifest_vocalists(manifest) == []
@@ -506,3 +506,375 @@ def test_resolve_section_vocalists_and_post_plan_validator_enforce_solo_and_unis
         )
         == []
     )
+
+
+def test_instrumental_prefixes_duet_vs_unison_solo_vocals_and_long_prose_regressions() -> None:
+    """Cover blind-review regressions across lyrics cues, diarization, spillover, and raw shots."""
+    from mvdirector.audio import lyrics as lyrics_mod
+    from mvdirector.models import (
+        Framing,
+        Manifest,
+        MotionFacts,
+        RawPromptOverride,
+        SetDesign,
+        ShotSpec,
+        VideoStyle,
+        VisualBible,
+        WardrobeState,
+        current_motion_facts,
+        shot_prose_fingerprint,
+    )
+    from mvdirector.planning import planner
+    from mvdirector.planning.planner import (
+        resolve_section_vocalists,
+        resolve_shot_singers,
+        validate_manifest_vocalists,
+    )
+
+    trio_cast = {
+        "aria": Character(
+            name="Aria",
+            appearance="Tall vocalist in a cobalt jacket.",
+            wardrobe=[WardrobeState(id="base", description="Cobalt jacket.")],
+        ),
+        "bram": Character(
+            name="Bram",
+            appearance="Compact vocalist in a rust vest.",
+            wardrobe=[WardrobeState(id="base", description="Rust vest.")],
+        ),
+        "claire": Character(
+            name="Claire",
+            appearance="Guitarist in a charcoal blazer.",
+            wardrobe=[WardrobeState(id="base", description="Charcoal blazer.")],
+        ),
+    }
+    duet_vmap = {"voice_1": "aria", "voice_2": "bram"}
+
+    # 1. Instrumental prefixes and bare quartet/trio cues never resolve as ensemble vocalists.
+    for inst_header in (
+        "Instrumental: Quartet",
+        "Instrumental: Full Band",
+        "Interlude: Full Band",
+        "Instrumental (Full Band)",
+        "Instrumental - Full Band",
+        "Instrumental: Strings (Full Band)",
+        "Instrumental: Aria's Theme",
+        "Interlude: Aria",
+        "String Quartet Solo",
+        "Jazz Trio Break",
+        "Brass Ensemble Interlude",
+    ):
+        assert lyrics_mod.section_singers(inst_header) == set(), inst_header
+        assert resolve_section_vocalists(_shot(inst_header), trio_cast, duet_vmap) == [], (
+            inst_header
+        )
+
+    # 2. Explicit 2-person finale cues stay 2-person; full-cast unison cues expand to full cast.
+    for duet_finale in ("Final Chorus: Duet", "Final Chorus: Both"):
+        assert resolve_section_vocalists(_shot(duet_finale), trio_cast, duet_vmap) == [
+            "aria",
+            "bram",
+        ]
+    for unison_hdr in (
+        "Unison Finale",
+        "Final Chorus: Full Band Unison",
+        "Chorus: All Together",
+        "Outro: All Members",
+    ):
+        assert resolve_section_vocalists(_shot(unison_hdr), trio_cast, duet_vmap) == [
+            "aria",
+            "bram",
+            "claire",
+        ], unison_hdr
+
+    # 3. Single-cluster diarization (voice_1) never collapses explicit full-cast/unison headers,
+    #    including in public resolve_shot_singers() and _ask_for_batch() steering hints.
+    diar_v1 = _analysis("voice_1", start=10.0, end=13.0)
+    for unison_hdr in (
+        "Chorus: Unison",
+        "Final Chorus: Unison",
+        "Chorus: Full Band",
+        "Outro: All Members",
+        "Unison Finale",
+    ):
+        assert resolve_shot_singers(_shot(unison_hdr), diar_v1, trio_cast, duet_vmap) == [
+            "aria",
+            "bram",
+            "claire",
+        ], unison_hdr
+    # Explicit 2-person duet still narrows when diarization proves a 100% solo adlib.
+    assert resolve_shot_singers(_shot("Chorus: Both"), diar_v1, trio_cast, duet_vmap) == ["aria"]
+
+    # Verify _ask_for_batch emits unison_finale=true even when diarization merges voices to voice_1.
+    captured_prompt: list[str] = []
+
+    class _CaptureLLM:
+        def complete_json(self, *, system: str, content: list[dict], schema, **kwargs):
+            del system, kwargs
+            captured_prompt.append(
+                "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+            )
+            return schema.model_validate({"shots": []})
+
+    batch_shot = Shot(
+        id="s001",
+        index=0,
+        start=10.0,
+        end=13.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Final Chorus: Unison",
+        setting="Hall",
+        audio_slice=AudioSlice(path="a.wav", start=10.0, end=13.0, head_handle=0.0),
+        num_frames=73,
+    )
+    batch_manifest = Manifest(
+        title="Batch Diar",
+        duration=15.0,
+        fps=24,
+        characters=trio_cast,
+        visual_bible=VisualBible(
+            style="35mm live-action concert film",
+            settings=[SetDesign(name="Hall", description="Warm hall.")],
+        ),
+        shots=[batch_shot],
+    )
+    planner._ask_for_batch(
+        batch_manifest,
+        [batch_shot],
+        0,
+        None,
+        None,
+        _CaptureLLM(),  # type: ignore[arg-type]
+        analysis=diar_v1,
+        voice_map=duet_vmap,
+        video_style=VideoStyle.LIPSYNC,
+    )
+    assert captured_prompt and "unison_finale=true" in captured_prompt[0]
+
+    # 4. solo_vocals=True is never bypassed on unison/ensemble finales.
+    solo_finale = Shot(
+        id="s_solo_fin",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Final Chorus: Full Band",
+        character="aria",
+        characters=["aria"],
+        singers=["aria"],
+        audio_slice=AudioSlice(path="a.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+    )
+    solo_choir = Shot(
+        id="s_solo_choir",
+        index=1,
+        start=4.0,
+        end=8.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Final Chorus: Choir",
+        character="aria",
+        characters=["aria"],
+        singers=["aria"],
+        audio_slice=AudioSlice(path="a.wav", start=4.0, end=8.0, head_handle=0.0),
+        num_frames=97,
+    )
+    m_solo = Manifest(
+        title="Solo Guard",
+        duration=8.0,
+        fps=24,
+        characters=trio_cast,
+        shots=[solo_finale, solo_choir],
+    )
+    validate_manifest_vocalists(m_solo, solo_vocals=True)
+    assert solo_finale.singers == ["aria"]
+    assert solo_finale.characters == ["aria"]
+    assert solo_choir.singers == ["aria"]
+    assert solo_choir.characters == ["aria"]
+
+    # 5. Frontal "listening silently" is NOT bypassed; 465-char still_scene stays <=480 chars,
+    #    retains "side profile", keeps current_motion_facts() valid, and is strictly idempotent.
+    long_scene = (
+        "Bram stands under golden tungsten sconces facing forward while Aria stands beside him "
+        "listening silently near the arched timber doorway as rain ripples across tall studio "
+        "windows behind warm amplifier stacks, weathered brass mic stands, coiled cables along "
+        "the floorboards, drifting amber dust motes in the backlight, velvet stage curtains "
+        "parted slightly on the far left, and subtle bokeh reflections shimmering across the "
+        "polished walnut piano lid nearby."
+    )
+    assert 440 <= len(long_scene) <= 475
+    motion_act = "Bram delivers the verse with subtle shoulder sway."
+    s_long_silent = Shot(
+        id="s_long",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Verse 2: Bram",
+        character="bram",
+        characters=["bram", "aria"],
+        singers=["bram", "aria"],
+        still_prompt=long_scene,
+        spec=ShotSpec(
+            framing=Framing.MEDIUM_CLOSE,
+            still_scene=long_scene,
+            motion_action=motion_act,
+            motion_facts=MotionFacts(
+                prose_hash=shot_prose_fingerprint(long_scene, motion_act),
+                people_visible=True,
+                hands_in_frame=False,
+            ),
+        ),
+        audio_slice=AudioSlice(path="a.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+    )
+    # 6. Final Chorus: Duet stays 2-person in validator; raw_override CLOSE_UP preserves cast;
+    #    unlabeled shot reads ShotSpec prose; unison branch prunes stale wardrobes.
+    s_duet_fin = Shot(
+        id="s_duet_fin",
+        index=1,
+        start=4.0,
+        end=8.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Final Chorus: Duet",
+        character="aria",
+        characters=["aria", "bram"],
+        singers=["aria"],
+        audio_slice=AudioSlice(path="a.wav", start=4.0, end=8.0, head_handle=0.0),
+        num_frames=97,
+    )
+    s_raw_cu = Shot(
+        id="s_raw_cu",
+        index=2,
+        start=8.0,
+        end=12.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        section="Verse 1: Aria",
+        character="aria",
+        characters=["aria", "bram"],
+        singers=["aria", "bram"],
+        raw_override=RawPromptOverride(
+            still="Custom raw closeup featuring Aria and Bram.", bypass_structured_render=True
+        ),
+        audio_slice=AudioSlice(path="a.wav", start=8.0, end=12.0, head_handle=0.0),
+        num_frames=97,
+    )
+    s_spec_unlabeled = Shot(
+        id="s_spec_unlab",
+        index=3,
+        start=12.0,
+        end=16.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Bridge",
+        character="aria",
+        characters=["aria", "bram"],
+        singers=[],
+        still_prompt="",
+        motion_prompt="",
+        spec=ShotSpec(
+            framing=Framing.MEDIUM_CLOSE,
+            still_scene="Aria and Bram sing together under warm lamps.",
+            motion_action="Both lean into the harmony.",
+        ),
+        audio_slice=AudioSlice(path="a.wav", start=12.0, end=16.0, head_handle=0.0),
+        num_frames=97,
+    )
+    s_unison_wardrobe = Shot(
+        id="s_uni_w",
+        index=4,
+        start=16.0,
+        end=20.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Final Chorus: Unison",
+        character="aria",
+        characters=["aria"],
+        singers=["aria"],
+        character_wardrobes={"aria": "base", "ghost_id": "coat"},
+        audio_slice=AudioSlice(path="a.wav", start=16.0, end=20.0, head_handle=0.0),
+        num_frames=97,
+    )
+    m_reg = Manifest(
+        title="Regressions",
+        duration=20.0,
+        fps=24,
+        characters=trio_cast,
+        shots=[s_long_silent, s_duet_fin, s_raw_cu, s_spec_unlabeled, s_unison_wardrobe],
+    )
+    assert validate_manifest_vocalists(m_reg, voice_map=duet_vmap)
+    assert s_long_silent.spec is not None
+    assert len(s_long_silent.spec.still_scene) <= 480
+    assert "side profile" in s_long_silent.spec.still_scene.lower()
+    assert current_motion_facts(s_long_silent.spec) is not None
+    assert s_duet_fin.singers == ["aria", "bram"]
+    assert s_duet_fin.characters == ["aria", "bram"]
+    assert s_raw_cu.singers == ["aria"]
+    assert s_raw_cu.characters == ["aria", "bram"]
+    assert s_raw_cu.raw_override is not None
+    assert s_raw_cu.raw_override.still == "Custom raw closeup featuring Aria and Bram."
+    assert s_spec_unlabeled.singers == ["aria", "bram"]
+    assert set(s_unison_wardrobe.character_wardrobes) == {"aria", "bram", "claire"}
+    # Strictly idempotent on second pass (including 465-char spillover-guarded shot).
+    assert validate_manifest_vocalists(m_reg, voice_map=duet_vmap) == []
+
+    # 7. Stale singers on non-singer BROLL shots do not distort active_cast priority (>cap roster).
+    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+
+    ten_cast = {
+        f"m{i}": Character(name=f"Member{i}", appearance=f"Performer {i}.") for i in range(1, 11)
+    }
+    active_ids = [f"m{i}" for i in range(3, 3 + MAX_SIMULTANEOUS_MEMBERS)]
+    broll_stale = Shot(
+        id="s_broll",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.BROLL,
+        section="Intro",
+        character="m10",
+        characters=["m10"],
+        singers=["m10"],
+        audio_slice=AudioSlice(path="a.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+    )
+    active_perf = Shot(
+        id="s_active",
+        index=1,
+        start=4.0,
+        end=8.0,
+        type=ShotType.PERFORMANCE,
+        section="Verse 1",
+        characters=list(active_ids),
+        audio_slice=AudioSlice(path="a.wav", start=4.0, end=8.0, head_handle=0.0),
+        num_frames=97,
+    )
+    finale_ten = Shot(
+        id="s_fin_ten",
+        index=2,
+        start=8.0,
+        end=12.0,
+        type=ShotType.LIPSYNC,
+        section="Unison Finale",
+        character=active_ids[0],
+        characters=[active_ids[0]],
+        singers=[active_ids[0]],
+        audio_slice=AudioSlice(path="a.wav", start=8.0, end=12.0, head_handle=0.0),
+        num_frames=97,
+    )
+    m_ten = Manifest(
+        title="Ten Cast",
+        duration=12.0,
+        fps=24,
+        characters=ten_cast,
+        shots=[broll_stale, active_perf, finale_ten],
+    )
+    validate_manifest_vocalists(m_ten)
+    assert broll_stale.singers == []
+    assert finale_ten.singers == active_ids
+    assert "m10" not in finale_ten.singers

@@ -980,14 +980,18 @@ _ENSEMBLE_SECTION_WORDS = frozenset(
         "all vocals",
         "all singers",
         "all members",
+        "all together",
         "full band",
+        "full band unison",
         "full cast",
+        "full cast unison",
+        "unison finale",
+        "finale unison",
         "todos",
         "everyone",
+        "everyone together",
         "choir",
         "group",
-        "trio",
-        "quartet",
         "вместе",
         "оба",
         "дуэт",
@@ -1296,6 +1300,29 @@ def _unwrap_designator_dash(cue: str) -> str:
     return lhs.strip()
 
 
+_INSTRUMENTAL_PREFIX_WORDS = frozenset(
+    {
+        "instrumental",
+        "interlude",
+        "inst",
+        "interludio",
+        "intermède",
+        "intermede",
+        "zwischenspiel",
+        "проигрыш",
+        "間奏",
+        "间奏",
+        "간주",
+        "موسيقى",
+    }
+)
+
+
+def _has_instrumental_prefix(text: str) -> bool:
+    tokens = "".join(ch if ch.isalnum() else " " for ch in text.casefold()).split()
+    return any(_strip_section_affixes(w) in _INSTRUMENTAL_PREFIX_WORDS for w in tokens)
+
+
 def _split_section_cue(label: str) -> tuple[str, bool, bool]:
     """Return ``(cue, explicit, after_structural_dash)`` for ``label``."""
     norm = unicodedata.normalize("NFKC", label.strip().strip(_BIDI_AND_BOM)).translate(
@@ -1304,20 +1331,28 @@ def _split_section_cue(label: str) -> tuple[str, bool, bool]:
     norm = _REPEAT_MARKER.sub("", norm)
     bracketed = _BRACKETED_CUE.match(norm)
     if bracketed:
+        if _has_instrumental_prefix(bracketed.group(1)):
+            return "", False, False
         return _unwrap_designator_dash(bracketed.group(2).strip()), True, False
     if ":" in norm:
         lhs, rhs = norm.split(":", 1)
         lhs_words = [w for w in lhs.casefold().split() if w]
-        if lhs_words and all(w in _NON_SINGER_CUE_WORDS for w in lhs_words):
+        if _has_instrumental_prefix(lhs) or (
+            lhs_words and all(w in _NON_SINGER_CUE_WORDS for w in lhs_words)
+        ):
             return "", False, False
         return _unwrap_designator_dash(rhs.strip()), True, False
     if _DASH_SPLIT.search(norm):
         lhs, rhs = _DASH_SPLIT.split(norm, maxsplit=1)
+        if _has_instrumental_prefix(lhs):
+            return "", False, False
         lhs_structural = _is_structural(lhs.casefold().split())
         if lhs_structural:
             return rhs.strip(), False, True
         unwrapped = _unwrap_designator_dash(norm)
         return (unwrapped if unwrapped != norm else lhs.strip()), False, False
+    if _has_instrumental_prefix(norm):
+        return "", False, False
     return norm, False, False
 
 
