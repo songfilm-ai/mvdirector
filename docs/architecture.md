@@ -211,6 +211,8 @@ src/mvdirector/
   timeline.py         declarative timeline.json built from the resolved edit plan (source_video
                       fingerprint, staleness check)
   post.py             post-assembly hook runner (`mvd post`, `mvdirector.post_assemble` entry points)
+  framing_post.py     built-in framing-device hooks: clock/countdown/counter badges and device
+                      transitions (`framing_overlays`, `device_transitions`)
   audio/              analysis.py (beats, vocals, diarization, key/Camelot), genre.py (song genre
                       resolution), cut_features.py, blind_gut.py, stem_autopsy.py, cues.py,
                       lyrics.py, alignment_qa.py, broadcast_qa.py, foley.py, stems.py (Demucs),
@@ -236,12 +238,14 @@ src/mvdirector/
                       binding, auto FLF2V end frames), driving_retiming.py (BPM/beat-aligned
                       driving-video retiming), candidates.py, reference.py, plates.py, props.py,
                       previz.py, draft_grid.py, upscale.py (chunked + handle-trimmed upscaling),
-                      preflight.py (asset checks + zero-LLM lint_reference_coverage)
+                      preflight.py (asset checks + zero-LLM lint_reference_coverage),
+                      cutout.py (BackgroundRemovalHook, neutral-grey cutouts bound to source digest)
   qc/                 scoring.py, common.py, image.py, video.py, continuity.py, color_drift.py,
                       lipsync.py, syncnet.py (LatentSync StableSyncNet + MediaPipe), faces.py,
                       vision.py (VisionJudge + prompts), hands.py (tiled MediaPipe hand crops
                       for the hand-anatomy gate), cross_shot.py (contact-sheet scale continuity),
-                      remote.py (RemoteLocalQCExecutor), factory.py
+                      remote.py (RemoteLocalQCExecutor), mouth_composite.py (opt-in feathered
+                      lower-face rescue composite), factory.py
   llm/                base.py (LLMClient protocol, ChatBackend loop, circuit breaker), http.py
                       (shared HTTP/retry/SSE), anthropic_backend.py, gemini_backend.py,
                       openai_backend.py, ollama_backend.py, factory.py (build_llm), check.py
