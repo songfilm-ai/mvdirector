@@ -1831,9 +1831,13 @@ class ImageQCConfig(_Section):
         ),
     )
     hand_crop_hard: bool = Field(
-        default=True,
+        default=False,
         strict=True,
-        description="Treat a failed 100% hand-crop anatomy trace as a hard still QC gate.",
+        description=(
+            "Make the hand_anatomy_crop check (100% native-resolution hand-crop VLM anatomy "
+            "trace) a hard still QC failure. Off by default: the check is advisory (weight 0) "
+            "and only reported until calibrated."
+        ),
     )
     hand_crop_hard_min: float = Field(
         default=0.60,

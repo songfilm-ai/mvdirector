@@ -1741,18 +1741,23 @@ class ShotRunner:
                 item_kind is AssetKind.VIDEO
                 and self._project.config.retry.lipsync_fallback
                 and shot.type is ShotType.LIPSYNC
+                and self._has_evaluated_failed_clip(shot, state)
                 and not self._shot_failed_on_background_drift(shot, state)
-                and self._can_fall_back_from_lipsync(shot)
+                and self._can_fall_back_from_lipsync(shot, state)
             ):
-                prefer_broll = (
-                    self._project.config.retry.lipsync_fallback_mode == "broll"
-                    or self._is_lead_vocal_lipsync_shot(shot)
-                ) and self._can_become_cutaway(shot)
-                if prefer_broll:
-                    rescue = self._begin_cutaway_rescue(
-                        shot,
-                        state,
-                        on_fail="exhaust",
+                if self._project.config.retry.lipsync_fallback_mode == "broll":
+                    rescue = (
+                        self._begin_cutaway_rescue(
+                            shot,
+                            state,
+                            on_fail=(
+                                "fallback_to_performance"
+                                if self._project.config.planning.max_broll_share is not None
+                                else "exhaust"
+                            ),
+                        )
+                        if self._can_become_cutaway(shot)
+                        else None
                     )
                     if rescue is not None:
                         return (
@@ -1772,7 +1777,9 @@ class ShotRunner:
                 item_kind,
                 state,
                 model_limit=inferred_limit,
-                suggest_rescue=True,
+                suggest_rescue=(
+                    item_kind is AssetKind.VIDEO and self._has_evaluated_failed_clip(shot, state)
+                ),
             )
             if (
                 item_kind is AssetKind.STILL
@@ -1806,7 +1813,7 @@ class ShotRunner:
                 return None, shot.id
             if (
                 ctx.on_fail == "fallback_to_performance"
-                and not self._is_lead_vocal_lipsync_shot(shot)
+                and self._has_evaluated_failed_clip(shot, ctx.video_state)
                 and not self._shot_failed_on_background_drift(shot, ctx.video_state)
                 and self._fall_back_to_performance(shot, ctx.video_state)
             ):
@@ -4576,7 +4583,9 @@ class ShotRunner:
                         kind,
                         state,
                         model_limit=inferred_limit,
-                        suggest_rescue=True,
+                        suggest_rescue=(
+                            kind is AssetKind.VIDEO and self._has_evaluated_failed_clip(shot, state)
+                        ),
                     )
                     break
                 can_repair = (
@@ -8371,13 +8380,25 @@ class ShotRunner:
                     return True
         return False
 
+    @staticmethod
+    def _has_evaluated_failed_clip(shot: Shot, state: AssetState) -> bool:
+        """True when the current pass has at least one produced, QC-evaluated failed clip."""
+        after_fallback = shot.fallback_from is not None
+        return any(
+            a.number > state.strategy_reset_through
+            and a.error is None
+            and a.qc is not None
+            and not a.qc.passed
+            for a in state.pass_attempts(after_fallback=after_fallback)
+        )
+
     def _shot_failed_on_background_drift(self, shot: Shot, state: AssetState) -> bool:
         """True when the latest evaluated pass attempt failed purely on background drift."""
         after_fallback = shot.fallback_from is not None
         evaluated = [
             a
             for a in state.pass_attempts(after_fallback=after_fallback)
-            if a.error is None and a.qc is not None
+            if a.number > state.strategy_reset_through and a.error is None and a.qc is not None
         ]
         if not evaluated:
             return False
@@ -8393,7 +8414,7 @@ class ShotRunner:
         evaluated = [
             a
             for a in state.pass_attempts(after_fallback=after_fallback)
-            if a.error is None and a.qc is not None
+            if a.number > state.strategy_reset_through and a.error is None and a.qc is not None
         ]
         if not evaluated:
             return None
@@ -8407,13 +8428,13 @@ class ShotRunner:
             return model_limit_info("lipsync_tracking")
         return None
 
-    def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:
-        if self._conversion_lock_reason(shot) is not None:
+    def _can_fall_back_from_lipsync(self, shot: Shot, state: AssetState | None = None) -> bool:
+        video_state = shot.video if state is None else state
+        if self._conversion_lock_reason(shot) is not None or not self._has_evaluated_failed_clip(
+            shot, video_state
+        ):
             return False
-        wants_broll = (
-            self._project.config.retry.lipsync_fallback_mode == "broll"
-            or self._is_lead_vocal_lipsync_shot(shot)
-        )
+        wants_broll = self._project.config.retry.lipsync_fallback_mode == "broll"
         if wants_broll and self._can_become_cutaway(shot):
             return self._can_fall_back_to_broll(shot) and self._can_afford_fallback_conversion(
                 shot, prefer_broll=True
@@ -8455,10 +8476,7 @@ class ShotRunner:
             if best is not None
             else list(conversion_options)
         )
-        wants_broll = (
-            self._project.config.retry.lipsync_fallback_mode == "broll"
-            or self._is_lead_vocal_lipsync_shot(shot)
-        )
+        wants_broll = self._project.config.retry.lipsync_fallback_mode == "broll"
         if best is not None:
             recommended: RescueOption = "keep_best_take"
         elif wants_broll and "convert_to_cutaway" in options and self._cutaway_slot_available(shot):
@@ -8757,20 +8775,19 @@ class ShotRunner:
         *,
         client: ComfyClient | None = None,
     ) -> bool:
-        """Convert an exhausted singing shot to b-roll (or performance when non-lead-vocal)."""
+        """Convert an exhausted singing shot to b-roll or performance per fallback config."""
         if (
             not self._project.config.retry.lipsync_fallback
             or shot.type is not ShotType.LIPSYNC
+            or not self._has_evaluated_failed_clip(shot, state)
             or self._shot_failed_on_background_drift(shot, state)
-            or not self._can_fall_back_from_lipsync(shot)
+            or not self._can_fall_back_from_lipsync(shot, state)
         ):
             return False
-        prefer_broll = (
-            self._project.config.retry.lipsync_fallback_mode == "broll"
-            or self._is_lead_vocal_lipsync_shot(shot)
-        ) and self._can_become_cutaway(shot)
-        if prefer_broll:
-            if self._convert_lipsync_to_broll(shot, state, client=client):
+        if self._project.config.retry.lipsync_fallback_mode == "broll":
+            if self._can_become_cutaway(shot) and self._convert_lipsync_to_broll(
+                shot, state, client=client
+            ):
                 return True
             if self._project.config.planning.max_broll_share is not None:
                 return self._fall_back_to_performance(shot, state)

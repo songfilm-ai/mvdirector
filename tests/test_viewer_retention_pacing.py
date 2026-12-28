@@ -50,6 +50,7 @@ from mvdirector.planning.planner import (
     _enforce_viewer_retention_pacing,
     _first_chorus_start_seconds,
     _first_vocal_onset_seconds,
+    _has_faceless_opening_text,
     _shot_shows_visible_face,
     _thin_lipsync,
     direct_manifest_shots,
@@ -808,3 +809,28 @@ def test_hit_aligned_ending_respects_word_spans_and_avoids_flash_frame_sliver() 
     )
     assert [(p.shot_id, p.frames) for p in trimmed] == [("s001", 72)]
     assert trimmed_n == 72
+
+
+def test_has_faceless_opening_text_word_boundaries_and_phrases() -> None:
+    """Zero-regex faceless opening matcher catches normalized phrases without partial-word hits."""
+    for positive in (
+        "Title card glowing over dark backdrop",
+        "OPENING-TITLE in neon sans-serif",
+        "Floating text   overlay across mist",
+        "Swirling abstract waves in twilight",
+        "Minimal abstract wave of light",
+        "Empty darkness before dawn",
+        "Fade from black into rehearsal room",
+        "Solid black screen",
+    ):
+        assert _has_faceless_opening_text(positive) is True, positive
+
+    for negative in (
+        "",
+        None,
+        "Untitled card resting on a wooden piano",
+        "Solid blackbird perched near the studio window",
+        "Lead vocalist lit by warm tungsten key light",
+        "Abstract painter smiling beside a canvas",
+    ):
+        assert _has_faceless_opening_text(negative) is False, repr(negative)

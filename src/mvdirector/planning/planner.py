@@ -89,11 +89,13 @@ from mvdirector.models import (
     WardrobeState,
     allows_receding_rear_crowd,
     ascii_fold,
+    bound_prose,
     coerce_enum_value,
     current_motion_facts,
     normalize_exclusions,
     sanitize_prompt_text,
     section_listed,
+    shot_prose_fingerprint,
     update_shot_spec,
     validate_safe_id,
 )
@@ -149,10 +151,26 @@ PRE_CHORUS_CUTAWAY_MAX_SECONDS = 2.5
 _PRE_CHORUS_CUTAWAY_MIN_SECONDS = 1.5
 _PRE_CHORUS_FALLBACK_MAX_SECONDS = 30.0
 _PRE_CHORUS_FALLBACK_SHARE = 0.35
-_FACELESS_OPENING_TEXT_RE = re.compile(
-    r"\b(?:title\s+card|opening\s+title|text\s+overlay|abstract\s+(?:pattern|shapes|void|glow|"
-    r"light|texture|waves?)|empty\s+(?:void|screen|black|darkness)|solid\s+black|fade\s+from\s+black)\b",
-    re.IGNORECASE,
+_FACELESS_OPENING_PHRASES: frozenset[str] = frozenset(
+    {
+        "title card",
+        "opening title",
+        "text overlay",
+        "abstract pattern",
+        "abstract shapes",
+        "abstract void",
+        "abstract glow",
+        "abstract light",
+        "abstract texture",
+        "abstract wave",
+        "abstract waves",
+        "empty void",
+        "empty screen",
+        "empty black",
+        "empty darkness",
+        "solid black",
+        "fade from black",
+    }
 )
 # Shot scale for shots with no singing to frame, by pace: the closer the lens, the faster it feels.
 _PACE_FRAMING = {"calm": Framing.WIDE, "moderate": Framing.MEDIUM, "high": Framing.MEDIUM_CLOSE}
@@ -1780,7 +1798,15 @@ def direct_manifest_shots(
             and not shot.lock_mouth
             and ((shot.lyrics or "").strip() or _shot_overlaps_vocals(shot, analysis))
         ):
-            shot.lock_mouth = True
+            if (
+                video_style is VideoStyle.LIPSYNC
+                and not shot.user_locked_type
+                and not shot.coverage_group
+                and _is_frontal_tight_vocal_shot(shot)
+            ):
+                _confine_auto_performance_framing(shot)
+            else:
+                shot.lock_mouth = True
     _populate_slice_mutes(manifest, analysis, voice_map, solo_vocals=solo_vocals)
     _report_mix(
         manifest.shots,
@@ -2623,6 +2649,121 @@ def _demote_polyphonic_solo_lipsync(
     return len(candidates), True
 
 
+_HIGH_LIPSYNC_SHARE_BYPASS = 0.90
+_NON_FRONTAL_FACE_VISIBILITIES = frozenset(
+    {
+        FaceVisibilityMode.THREE_QUARTER,
+        FaceVisibilityMode.PROFILE,
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.NONE,
+    }
+)
+_NON_FRONTAL_ANGLE_TOKENS = frozenset(
+    {
+        "rear",
+        "behind",
+        "back",
+        "profile",
+        "side",
+        "silhouette",
+        "overhead",
+        "top",
+        "three",
+        "quarter",
+        "oblique",
+        "over",
+        "shoulder",
+        "ots",
+    }
+)
+
+
+def _is_drop_section(section: str | None) -> bool:
+    """True for chorus/hook sections or explicit drop sections (excluding pre/post-drop)."""
+    if not section:
+        return False
+    if _is_hook_section(section):
+        return True
+    tokens = "".join(ch if ch.isalnum() else " " for ch in section.casefold()).split()
+    for idx, tok in enumerate(tokens):
+        if tok == "drop" and (idx == 0 or tokens[idx - 1] not in ("pre", "post")):
+            return True
+    return False
+
+
+def _is_chorus_drop_position(shots: Sequence[Shot], pos: int) -> bool:
+    """True when ``shots[pos]`` is the opening vocal landing of a chorus/hook/drop section."""
+    shot = shots[pos]
+    if not _is_drop_section(shot.section):
+        return False
+    sec_key = (shot.section or "").strip().casefold()
+    back = pos - 1
+    while back >= 0 and (shots[back].section or "").strip().casefold() == sec_key:
+        if shots[back].type is ShotType.LIPSYNC:
+            return False
+        back -= 1
+    return True
+
+
+def _is_non_frontal_shot(shot: Shot) -> bool:
+    """True when ``shot`` is staged away from a frontal camera-facing portrait."""
+    if shot.ots_shoulder:
+        return True
+    if shot.spec is not None:
+        if shot.spec.camera_angle in (
+            CameraAnglePreset.OVER_THE_SHOULDER,
+            CameraAnglePreset.OVERHEAD,
+        ):
+            return True
+        if shot.spec.face_visibility is not None:
+            return shot.spec.face_visibility in _NON_FRONTAL_FACE_VISIBILITIES
+    angle = (shot.camera_angle or "").strip().casefold()
+    if angle:
+        tokens = "".join(ch if ch.isalnum() else " " for ch in angle).split()
+        if any(tok in _NON_FRONTAL_ANGLE_TOKENS for tok in tokens):
+            return True
+    return False
+
+
+def _is_frontal_tight_vocal_shot(shot: Shot) -> bool:
+    """True when ``shot`` is framed as a frontal ``close_up`` or ``medium_close`` vocal shot."""
+    framing = (
+        shot.spec.framing
+        if shot.spec is not None and shot.spec.framing is not None
+        else shot.framing
+    )
+    if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        return False
+    return not _is_non_frontal_shot(shot)
+
+
+def _is_guarded_frontal_locked_performance(shot: Shot) -> bool:
+    """True for an automatic mouth-locked frontal ``PERFORMANCE`` shot kept out of tight framing."""
+    return (
+        shot.type is ShotType.PERFORMANCE
+        and shot.lock_mouth
+        and not shot.user_locked_type
+        and not shot.coverage_group
+        and not _is_non_frontal_shot(shot)
+    )
+
+
+def _confine_auto_performance_framing(shot: Shot) -> None:
+    """Convert a vocal shot to an automatic mouth-locked ``PERFORMANCE`` wide/non-frontal insert."""
+    non_frontal = _is_non_frontal_shot(shot)
+    shot.type = ShotType.PERFORMANCE
+    shot.lock_mouth = True
+    target_framing = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
+    spec_updates: dict[str, Any] = {"mouth_state": MouthStateMode.CLOSED}
+    if not non_frontal:
+        spec_updates["framing"] = target_framing
+        spec_updates["face_visibility"] = FaceVisibilityMode.THREE_QUARTER
+    update_shot_spec(shot, **spec_updates)
+
+
 def _thin_lipsync(
     shots: list[Shot],
     max_share: float,
@@ -2637,12 +2778,13 @@ def _thin_lipsync(
 
     By default, thinned non-hook shots become character-free ``BROLL`` cutaways (capped at
     ``_MAX_CUTAWAY_RUN`` consecutive cutaways). When ``allow_action_performance=True`` (used on
-    full-length ``lipsync`` plans), higher-energy thinned vocal shots and long 4+ shot chorus
-    runs also yield ``PERFORMANCE`` action shots (``lock_mouth=True``) so characters can move,
-    interact, or react in wide/medium framing during sung sections instead of relying solely
-    on empty-scene object inserts. When ``verse_min_share > 0`` and ``max_share > 0``, each
-    contiguous non-hook vocal section keeps a proportional lip-sync floor before surplus shots
-    are thinned, and empty-lyric vocal-tail shots are always thinned ahead of lyric-bearing shots.
+    full-length ``lipsync`` plans) and ``max_share < 0.90`` while over budget (``excess > 0``),
+    higher-energy thinned vocal shots and long 4+ shot vocal runs also yield wide/non-frontal
+    ``PERFORMANCE`` action inserts (``lock_mouth=True``) while never locking mouths on chorus
+    drops or frontal ``close_up`` / ``medium_close`` vocal shots. When ``verse_min_share > 0``
+    and ``max_share > 0``, each contiguous non-hook vocal section keeps a proportional lip-sync
+    floor before surplus shots are thinned, and empty-lyric vocal-tail shots are always thinned
+    ahead of lyric-bearing shots.
     """
     total = sum(s.duration for s in shots)
     indexed_sung = [(i, s) for i, s in enumerate(shots) if s.type is ShotType.LIPSYNC]
@@ -2705,13 +2847,18 @@ def _thin_lipsync(
     broll_forbidden = max_broll_share is not None and max_broll_share <= 0.0
     broll_cap = (max_broll_share * total) if max_broll_share is not None else (0.25 * total)
     allow_perf_fallback = allow_action_performance or max_broll_share is not None
+    allow_auto_run_break = (
+        allow_action_performance and max_share < _HIGH_LIPSYNC_SHARE_BYPASS - _SHARE_EPS
+    )
     converted_broll = 0
     converted_perf = 0
 
     def _break_long_runs(*, hooks_only: bool) -> None:
         nonlocal excess, converted_perf
+        if excess <= _SHARE_EPS:
+            return
         idx = 0
-        while idx < len(shots):
+        while idx < len(shots) and excess > _SHARE_EPS:
             if shots[idx].type is not ShotType.LIPSYNC or (
                 hooks_only and not _is_hook_section(shots[idx].section)
             ):
@@ -2725,10 +2872,7 @@ def _thin_lipsync(
             ):
                 run_end += 1
             run_len = run_end - idx
-            should_break_run = run_len >= 5 or (
-                run_len >= 4 and (excess > _SHARE_EPS or len(indexed_sung) >= 8)
-            )
-            if should_break_run:
+            if run_len >= 4 and excess > _SHARE_EPS:
                 pick = idx + 2
                 converted_at: int | None = None
                 while pick < run_end - 1:
@@ -2748,11 +2892,13 @@ def _thin_lipsync(
                     if (
                         cand is not last_sung
                         and cand is not protected_opening
+                        and not cand.user_locked_type
                         and not violates_singer
                         and not violates_block
+                        and not _is_chorus_drop_position(shots, pick)
+                        and not _is_frontal_tight_vocal_shot(cand)
                     ):
-                        cand.type = ShotType.PERFORMANCE
-                        cand.lock_mouth = True
+                        _confine_auto_performance_framing(cand)
                         if singer is not None and singer in floor:
                             on_camera[singer] -= 1
                         if bid is not None:
@@ -2769,7 +2915,7 @@ def _thin_lipsync(
 
     # Step 1: Break long 4+ shot hook/chorus runs first so those interior action beats count
     # toward the lip-sync budget instead of double-thinning verses below max_share.
-    if allow_action_performance and max_share < 1.0:
+    if allow_auto_run_break and excess > _SHARE_EPS:
         _break_long_runs(hooks_only=True)
 
     # Step 2: Thin excess sung shots. Thin empty-lyric vocal-tail shots ahead of lyric-bearing
@@ -2793,6 +2939,8 @@ def _thin_lipsync(
             if s.type is ShotType.LIPSYNC
             and s is not last_sung
             and s is not protected_opening
+            and not s.user_locked_type
+            and not _is_chorus_drop_position(shots, i)
             and (not _is_hook_section(s.section) or _is_empty_hook_tail(i, s))
         ]
 
@@ -2838,18 +2986,25 @@ def _thin_lipsync(
                 if block_id is not None:
                     block_on_camera[block_id] -= 1
                 broll_over_cap = (broll_dur + shot.duration) > (broll_cap + _SHARE_EPS)
+                is_frontal_tight = _is_frontal_tight_vocal_shot(shot)
+                explicit_broll_over_cap = max_broll_share is not None and broll_over_cap
                 use_performance = allow_perf_fallback and (
                     not can_broll
-                    or broll_over_cap
+                    or explicit_broll_over_cap
                     or (
-                        allow_action_performance
-                        and shot.intensity >= 0.55
-                        and converted_broll > converted_perf
+                        not is_frontal_tight
+                        and (
+                            broll_over_cap
+                            or (
+                                allow_action_performance
+                                and shot.intensity >= 0.55
+                                and converted_broll > converted_perf
+                            )
+                        )
                     )
                 )
                 if use_performance:
-                    shot.type = ShotType.PERFORMANCE
-                    shot.lock_mouth = True
+                    _confine_auto_performance_framing(shot)
                     converted_perf += 1
                 else:
                     shot.type = ShotType.BROLL
@@ -2857,8 +3012,9 @@ def _thin_lipsync(
                     converted_broll += 1
                 excess -= shot.duration
 
-    # Step 3: Break any remaining monotonous 4+ shot consecutive lip-sync runs across sections.
-    if allow_action_performance and max_share < 1.0:
+    # Step 3: Break any remaining monotonous 4+ shot consecutive lip-sync runs across sections
+    # only when still over the lip-sync budget and below the high-vocal-share bypass.
+    if allow_auto_run_break and excess > _SHARE_EPS:
         _break_long_runs(hooks_only=False)
 
     if excess > _SHARE_EPS:
@@ -4951,6 +5107,15 @@ _NON_VISIBLE_FACE_MODES = frozenset(
 )
 
 
+def _has_faceless_opening_text(text: str | None) -> bool:
+    """True when ``text`` describes a faceless title-card, abstract, or black-frame opening."""
+    tokens = _alnum_tokens(text)
+    if not tokens:
+        return False
+    normalized = f" {' '.join(tokens)} "
+    return any(f" {phrase} " in normalized for phrase in _FACELESS_OPENING_PHRASES)
+
+
 def _shot_shows_visible_face(shot: Shot) -> bool:
     """True when ``shot`` presents a readable artist/character face on camera."""
     if not shot.type.shows_singer:
@@ -4959,13 +5124,11 @@ def _shot_shows_visible_face(shot: Shot) -> bool:
         if shot.spec.face_visibility in _NON_VISIBLE_FACE_MODES:
             return False
         scene = f"{shot.spec.still_scene} {shot.still_prompt}".strip()
-        return not (
-            _FACELESS_OPENING_TEXT_RE.search(scene) or prompts.is_face_obscured_prompt(scene)
-        )
+        return not (_has_faceless_opening_text(scene) or prompts.is_face_obscured_prompt(scene))
     prompt = (shot.still_prompt or "").strip()
     if not prompt:
         return True
-    if prompts.is_face_obscured_prompt(prompt) or _FACELESS_OPENING_TEXT_RE.search(prompt):
+    if prompts.is_face_obscured_prompt(prompt) or _has_faceless_opening_text(prompt):
         return False
     return parse_face_visibility(prompt) not in _NON_VISIBLE_FACE_MODES
 
@@ -5302,7 +5465,7 @@ def _enforce_viewer_retention_pacing(
             if (
                 not scene.strip()
                 or orig_fv in _NON_VISIBLE_FACE_MODES
-                or _FACELESS_OPENING_TEXT_RE.search(scene)
+                or _has_faceless_opening_text(scene)
                 or prompts.is_face_obscured_prompt(scene)
                 or parse_face_visibility(scene) in _NON_VISIBLE_FACE_MODES
             ):
@@ -6831,6 +6994,145 @@ def _section_is_explicit_tag(label: str | None) -> bool:
     return explicit
 
 
+# Two-person ensemble cues are recognised by a single pairing word anywhere in the cue head
+# ("Both Voices", "Duet - Soft", "Beide"); every other ensemble cue that ``section_singers``
+# resolves to the whole cast ("Full Band Unison", "All Members") is a full-cast cue. Phrases are
+# composed from words rather than enumerated, so new header spellings need no new entries.
+_TWO_PERSON_ENSEMBLE_WORDS = frozenset(
+    {
+        "duet",
+        "dueto",
+        "duo",
+        "dúo",
+        "both",
+        "ambos",
+        "beide",
+        "оба",
+        "дуэт",
+        "二人",
+        "ふたり",
+        "듀엣",
+    }
+)
+_TWO_PERSON_ENSEMBLE_PHRASES = frozenset({"tous les deux"})
+_FINALE_SECTION_TOKENS = frozenset(
+    {
+        "finale",
+        "final",
+        "last",
+        "closing",
+        "climax",
+        "grand",
+        "最終",
+        "ラスト",
+        "마지막",
+    }
+)
+_SOLO_VERSE_SECTION_TOKENS = frozenset(
+    {
+        "verse",
+        "pre",
+        "prechorus",
+        "rap",
+        "strophe",
+        "couplet",
+        "verso",
+        "куплет",
+        "벌스",
+        "절",
+        "aメロ",
+        "bメロ",
+    }
+)
+_SAFE_LISTENER_STAGING_PHRASES = (
+    "over-the-shoulder",
+    "over the shoulder",
+    "over_the_shoulder",
+    "from behind",
+    "back turned",
+    "back of",
+    "rear view",
+    "in profile",
+    "side profile",
+    "soft profile",
+    "facing away",
+    "turned away",
+    "silhouette",
+    "out of focus in the background",
+    "blurred in the background",
+    "soft-focus background",
+)
+
+
+def _alnum_tokens(text: str | None) -> list[str]:
+    if not text:
+        return []
+    return "".join(ch if ch.isalnum() else " " for ch in text.casefold()).split()
+
+
+def _ensemble_cue_head_tokens(section: str | None) -> list[str] | None:
+    """Cue-head tokens of an ensemble section header, or ``None`` when it is not an ensemble."""
+    if not section or section_singers(section) is not None:
+        return None
+    cue, _ = section_cue(section)
+    return _alnum_tokens(cue.split(",", 1)[0].strip())
+
+
+def _is_two_person_ensemble_cue(section: str | None) -> bool:
+    """True when ``section`` explicitly cues a 2-person duet/both pairing."""
+    tokens = _ensemble_cue_head_tokens(section)
+    if not tokens:
+        return False
+    return any(tok in _TWO_PERSON_ENSEMBLE_WORDS for tok in tokens) or (
+        " ".join(tokens) in _TWO_PERSON_ENSEMBLE_PHRASES
+    )
+
+
+def _is_full_cast_ensemble_cue(section: str | None) -> bool:
+    """True when ``section`` explicitly cues full-cast/unison singing (not a 2-person duet)."""
+    tokens = _ensemble_cue_head_tokens(section)
+    return bool(tokens) and not _is_two_person_ensemble_cue(section)
+
+
+def _is_unison_finale_section(section: str | None) -> bool:
+    """True when ``section`` is a finale/final-chorus header with a full-cast/unison vocal cue."""
+    if not _is_full_cast_ensemble_cue(section):
+        return False
+    tokens = _alnum_tokens(section)
+    if not tokens:
+        return False
+    if any(tok in _FINALE_SECTION_TOKENS for tok in tokens):
+        return True
+    return "outro" in tokens and _is_hook_section(section)
+
+
+def _is_solo_verse_section(section: str | None) -> bool:
+    """True when ``section`` labels a verse/pre-chorus/rap section (excluding hooks/finales)."""
+    if not section or _is_hook_section(section):
+        return False
+    head = section.split(":", 1)[0]
+    tokens = _alnum_tokens(head)
+    return any(tok in _SOLO_VERSE_SECTION_TOKENS for tok in tokens)
+
+
+def _has_safe_silent_listener_staging(shot: Shot) -> bool:
+    """True when a silent co-star in ``shot`` is already framed away from frontal lip-sync bleed."""
+    if shot.ots_shoulder:
+        return True
+    if shot.spec is not None and shot.spec.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER:
+        return True
+    angle = (shot.camera_angle or "").casefold()
+    if any(tok in angle for tok in ("over-the-shoulder", "over the shoulder", "over_the_shoulder")):
+        return True
+    scene = (
+        shot.spec.still_scene
+        if shot.spec is not None and shot.spec.still_scene
+        else shot.still_prompt
+    )
+    scene_low = (scene or "").casefold()
+    return any(phrase in scene_low for phrase in _SAFE_LISTENER_STAGING_PHRASES)
+
+
 def _section_singers_for_shot(
     shot: Shot,
     characters: dict[str, Character],
@@ -6839,8 +7141,13 @@ def _section_singers_for_shot(
     """Character ids indicated by ``shot.section`` (1 for solo, 2+ for ensemble/both, 0 if none)."""
     if not shot.section or not characters:
         return []
+    cue, _ = section_cue(shot.section)
+    if not cue:
+        return []
     cues = section_singers(shot.section)
     if cues is None:
+        if _is_full_cast_ensemble_cue(shot.section):
+            return list(characters.keys())[:MAX_SIMULTANEOUS_MEMBERS]
         return _duet_character_ids(characters, voice_map)
     named = _section_named_singers(shot.section, characters)
     if named:
@@ -6851,6 +7158,15 @@ def _section_singers_for_shot(
         if cid and cid not in resolved:
             resolved.append(cid)
     return resolved
+
+
+def resolve_section_vocalists(
+    shot: Shot,
+    characters: dict[str, Character],
+    voice_map: dict[str, str] | None = None,
+) -> list[str]:
+    """Deterministically resolve section-header vocalists for ``shot`` (capped at cast limit)."""
+    return _section_singers_for_shot(shot, characters, voice_map)[:MAX_SIMULTANEOUS_MEMBERS]
 
 
 def _shot_voice_dominance(shot: Shot, analysis: Analysis) -> tuple[str | None, float, float]:
@@ -6922,11 +7238,340 @@ def _resolve_shot_singers(
         acoustic_char = voice_map[best_voice]
         if not sec_singers and share >= 0.70:
             return [acoustic_char]
-        if len(sec_singers) >= 2 and share >= 0.85 and seconds >= 0.25:
+        if (
+            len(sec_singers) >= 2
+            and share >= 0.85
+            and seconds >= 0.25
+            and not _is_full_cast_ensemble_cue(shot.section)
+        ):
             return [acoustic_char]
         if len(sec_singers) == 1 and share >= 0.85:
             return [acoustic_char]
     return sec_singers
+
+
+def resolve_shot_singers(
+    shot: Shot,
+    analysis: Analysis | None,
+    characters: dict[str, Character],
+    voice_map: dict[str, str] | None = None,
+    *,
+    solo_vocals: bool = False,
+) -> list[str]:
+    """Public deterministic vocalist resolver combining section headers and vocal turns."""
+    return _resolve_shot_singers(
+        shot,
+        analysis,
+        characters,
+        voice_map,
+        solo_vocals=solo_vocals,
+    )[:MAX_SIMULTANEOUS_MEMBERS]
+
+
+def _manifest_active_cast_ids(manifest: Manifest) -> list[str]:
+    """Ordered canonical cast ids active across ``manifest`` (capped at cast limit)."""
+    if not manifest.characters:
+        return []
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for shot in manifest.shots:
+        if not shot.type.shows_singer:
+            continue
+        singer_ids = shot.singers if shot.type is ShotType.LIPSYNC else ()
+        for raw_cid in (
+            *singer_ids,
+            *shot.characters,
+            *([shot.character] if shot.character else []),
+        ):
+            cid = manifest.resolve_character_id(raw_cid)
+            if cid and cid not in seen:
+                seen.add(cid)
+                ordered.append(cid)
+    for cid in manifest.characters:
+        if cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered[:MAX_SIMULTANEOUS_MEMBERS]
+
+
+def validate_manifest_vocalists(
+    manifest: Manifest,
+    *,
+    analysis: Analysis | None = None,
+    voice_map: dict[str, str] | None = None,
+    solo_vocals: bool = False,
+) -> list[str]:
+    """Deterministically sync ``shot.singers``, solo-verse framing, and unison finale lineups.
+
+    Enforces four invariants after planning without requiring an LLM:
+    1. Non-``LIPSYNC`` shots carry ``singers=[]``.
+    2. Solo-section ``LIPSYNC`` shots bind ``shot.singers``, ``shot.character``, and leading
+       ``shot.characters`` to the declared vocalist; solo-verse multi-character shots without
+       back/profile-listener staging are steered to single-performer or side-profile-listener
+       framing to avoid multi-face lip-sync spillover.
+    3. Unison/ensemble ``LIPSYNC`` shots (and unison finales with full active cast) expand
+       ``shot.singers`` and ``shot.characters`` to include every declared active vocalist (widening
+       ``close_up`` to ``medium_close`` when 2+ singers appear).
+    4. User-locked shots (``user_locked_type``), user-owned raw prompts, and unlabeled/instrumental
+       sections are respected without fabricating section attribution.
+    """
+    notes: list[str] = []
+    for shot in manifest.shots:
+        if shot.type is not ShotType.LIPSYNC and shot.singers:
+            shot.singers = []
+            notes.append(f"{shot.id}: cleared stale singers on {shot.type.value}")
+
+    if not manifest.characters:
+        return notes
+
+    if len(manifest.characters) == 1:
+        sole_id = next(iter(manifest.characters))
+        for shot in manifest.shots:
+            if shot.type is not ShotType.LIPSYNC:
+                continue
+            if shot.singers != [sole_id]:
+                shot.singers = [sole_id]
+                notes.append(f"{shot.id}: bound single-cast lipsync singers to [{sole_id}]")
+        return notes
+
+    active_cast = _manifest_active_cast_ids(manifest)
+    for shot in manifest.shots:
+        if shot.type is not ShotType.LIPSYNC:
+            continue
+
+        # Canonicalize any existing characters/singers against the manifest roster.
+        canon_chars: list[str] = []
+        for raw_cid in shot.characters:
+            cid = manifest.resolve_character_id(raw_cid)
+            if cid and cid not in canon_chars:
+                canon_chars.append(cid)
+        if not canon_chars and shot.character:
+            lead = manifest.resolve_character_id(shot.character)
+            if lead:
+                canon_chars = [lead]
+        canon_singers: list[str] = []
+        for raw_cid in shot.singers:
+            cid = manifest.resolve_character_id(raw_cid)
+            if cid and cid not in canon_singers:
+                canon_singers.append(cid)
+
+        resolved = resolve_shot_singers(
+            shot,
+            analysis,
+            manifest.characters,
+            voice_map,
+            solo_vocals=solo_vocals,
+        )
+        is_finale_unison = (
+            not solo_vocals
+            and _is_unison_finale_section(shot.section)
+            and (len(resolved) >= 2 or section_singers(shot.section) is None)
+        )
+        if is_finale_unison:
+            target_ensemble: list[str] = []
+            for cid in (*active_cast, *resolved):
+                if cid in manifest.characters and cid not in target_ensemble:
+                    target_ensemble.append(cid)
+            resolved = target_ensemble[:MAX_SIMULTANEOUS_MEMBERS]
+
+        # Respect creator-locked shot types: never drop locked cast or overwrite valid explicit
+        # singers, only sanitize unknown IDs and populate empty singers within locked cast.
+        if shot.user_locked_type:
+            next_locked_chars = canon_chars[:MAX_SIMULTANEOUS_MEMBERS]
+            allowed_locked = set(next_locked_chars)
+            valid_locked_singers = [cid for cid in canon_singers if cid in allowed_locked]
+            if valid_locked_singers:
+                next_locked_singers = valid_locked_singers[:MAX_SIMULTANEOUS_MEMBERS]
+            elif not next_locked_chars:
+                next_locked_singers = []
+            elif resolved:
+                in_frame = [cid for cid in resolved if cid in allowed_locked]
+                next_locked_singers = in_frame if in_frame else [next_locked_chars[0]]
+            else:
+                lead = manifest.resolve_character_id(shot.character)
+                next_locked_singers = (
+                    [lead] if lead and lead in allowed_locked else [next_locked_chars[0]]
+                )
+            if shot.characters != next_locked_chars or shot.singers != next_locked_singers:
+                notes.append(
+                    f"{shot.id}: sanitized user-locked cast={next_locked_chars} "
+                    f"singers={next_locked_singers}"
+                )
+            shot.characters = next_locked_chars
+            shot.singers = next_locked_singers
+            continue
+
+        # Unlabeled or instrumental section with no declared/acoustic vocalist: preserve cast
+        # without fabricating section attribution, only keeping singers consistent with cast.
+        if not resolved:
+            next_unlabeled_chars = canon_chars[:MAX_SIMULTANEOUS_MEMBERS]
+            allowed = set(next_unlabeled_chars)
+            filtered_singers = [cid for cid in canon_singers if cid in allowed]
+            if filtered_singers:
+                next_unlabeled_singers = filtered_singers[:MAX_SIMULTANEOUS_MEMBERS]
+            elif next_unlabeled_chars:
+                scene_text = (
+                    shot.spec.still_scene
+                    if shot.spec is not None and shot.spec.still_scene
+                    else shot.still_prompt
+                )
+                motion_text = (
+                    shot.spec.motion_action
+                    if shot.spec is not None and shot.spec.motion_action
+                    else shot.motion_prompt
+                )
+                if len(next_unlabeled_chars) >= 2 and _TOGETHER_PROMPT_RE.search(
+                    f"{scene_text} {motion_text}"
+                ):
+                    next_unlabeled_singers = list(next_unlabeled_chars)
+                else:
+                    lead = manifest.resolve_character_id(shot.character)
+                    next_unlabeled_singers = (
+                        [lead] if lead and lead in allowed else [next_unlabeled_chars[0]]
+                    )
+            else:
+                next_unlabeled_singers = []
+            if shot.characters != next_unlabeled_chars or shot.singers != next_unlabeled_singers:
+                notes.append(
+                    f"{shot.id}: synced unlabeled singers={next_unlabeled_singers} "
+                    f"cast={next_unlabeled_chars}"
+                )
+            shot.characters = next_unlabeled_chars
+            shot.singers = next_unlabeled_singers
+            continue
+
+        # Solo declared vocalist.
+        if len(resolved) == 1:
+            vocalist = resolved[0]
+            is_user_raw = bool(
+                shot.raw_override is not None and shot.raw_override.bypass_structured_render
+            )
+            next_chars = [vocalist, *(cid for cid in canon_chars if cid != vocalist)][
+                :MAX_SIMULTANEOUS_MEMBERS
+            ]
+            if not is_user_raw:
+                if shot.framing is Framing.CLOSE_UP and len(next_chars) > 1:
+                    next_chars = [vocalist]
+                    notes.append(f"{shot.id}: clamped solo close_up cast to [{vocalist}]")
+                elif (
+                    len(next_chars) > 1
+                    and _is_solo_verse_section(shot.section)
+                    and not _has_safe_silent_listener_staging(shot)
+                ):
+                    scene_text = (
+                        shot.spec.still_scene
+                        if shot.spec is not None and shot.spec.still_scene
+                        else shot.still_prompt
+                    )
+                    mentioned = set(
+                        _characters_in_text(
+                            _strip_negated_cast_phrases(scene_text or ""),
+                            manifest.characters,
+                        )
+                    )
+                    named_listeners = [cid for cid in next_chars[1:] if cid in mentioned]
+                    if not named_listeners:
+                        next_chars = [vocalist]
+                        notes.append(
+                            f"{shot.id}: steered solo-verse lipsync to single-performer "
+                            f"[{vocalist}]"
+                        )
+                    else:
+                        next_chars = [vocalist, *named_listeners][:MAX_SIMULTANEOUS_MEMBERS]
+                        listener_names = prompts.join_names(
+                            [manifest.characters[cid].name or cid for cid in named_listeners]
+                        )
+                        vocalist_name = manifest.characters[vocalist].name or vocalist
+                        suffix = sanitize_prompt_text(
+                            f"{listener_names} turned in soft side profile listening silently "
+                            f"while {vocalist_name} faces the camera.",
+                            max_chars=0,
+                        )
+                        if len(suffix) > 480:
+                            suffix = (
+                                "Silent listener turned in soft side profile while the "
+                                "vocalist faces the camera."
+                            )
+                        base_scene = sanitize_prompt_text(scene_text or "", max_chars=0)
+                        if base_scene:
+                            budget = 480 - len(suffix) - 2
+                            trimmed_base = bound_prose(base_scene, budget) if budget > 0 else ""
+                            if trimmed_base:
+                                sep = " " if trimmed_base.endswith((".", "!", "?")) else ". "
+                                updated_scene = f"{trimmed_base}{sep}{suffix}"
+                            else:
+                                updated_scene = suffix
+                        else:
+                            updated_scene = bound_prose(
+                                f"{vocalist_name} faces the camera singing with "
+                                f"{listener_names} turned in soft side profile listening "
+                                "silently.",
+                                480,
+                            )
+                            if "side profile" not in updated_scene.casefold():
+                                updated_scene = suffix
+                        updated_spec = update_shot_spec(shot, still_scene=updated_scene)
+                        if updated_spec.motion_facts is not None:
+                            update_shot_spec(
+                                shot,
+                                motion_facts=updated_spec.motion_facts.model_copy(
+                                    update={
+                                        "prose_hash": shot_prose_fingerprint(
+                                            updated_spec.still_scene,
+                                            updated_spec.motion_action,
+                                        )
+                                    }
+                                ),
+                            )
+                        notes.append(
+                            f"{shot.id}: steered solo-verse listener(s) {named_listeners} to "
+                            "side-profile staging"
+                        )
+
+            if shot.singers != [vocalist]:
+                notes.append(
+                    f"{shot.id}: bound solo vocalist singers {shot.singers} -> [{vocalist}]"
+                )
+            shot.singers = [vocalist]
+            shot.character = vocalist
+            shot.characters = next_chars
+            if shot.character_wardrobes:
+                kept_set = set(next_chars)
+                shot.character_wardrobes = {
+                    cid: w for cid, w in shot.character_wardrobes.items() if cid in kept_set
+                }
+            continue
+
+        # Unison / ensemble declared vocalists (2+ singers, including unison finales).
+        target_singers = resolved[:MAX_SIMULTANEOUS_MEMBERS]
+        lead_id = manifest.resolve_character_id(shot.character) if shot.character else None
+        if lead_id not in target_singers:
+            lead_id = target_singers[0]
+        ordered_singers = [lead_id, *(cid for cid in target_singers if cid != lead_id)]
+        next_chars = [
+            *ordered_singers,
+            *(cid for cid in canon_chars if cid not in ordered_singers),
+        ][:MAX_SIMULTANEOUS_MEMBERS]
+        if shot.singers != ordered_singers or shot.characters != next_chars:
+            notes.append(
+                f"{shot.id}: synced unison lineup singers={ordered_singers} cast={next_chars}"
+            )
+        shot.singers = ordered_singers
+        shot.character = lead_id
+        shot.characters = next_chars
+        if shot.character_wardrobes:
+            kept_set = set(next_chars)
+            shot.character_wardrobes = {
+                cid: w for cid, w in shot.character_wardrobes.items() if cid in kept_set
+            }
+            for cid in next_chars:
+                if cid not in shot.character_wardrobes and manifest.characters[cid].wardrobe:
+                    shot.character_wardrobes[cid] = manifest.characters[cid].wardrobe[0].id
+        if shot.framing is Framing.CLOSE_UP and len(next_chars) >= 2:
+            update_shot_spec(shot, framing=Framing.MEDIUM_CLOSE)
+            notes.append(f"{shot.id}: widened unison closeup to medium_close")
+
+    return notes
 
 
 def _shot_singer_hint(
@@ -7836,6 +8481,18 @@ def _direct_shots(
             len(prop_stats.tightened_to_detail),
             ", ".join(prop_stats.tightened_to_detail) or "-",
         )
+    vocalist_notes = validate_manifest_vocalists(
+        manifest,
+        analysis=analysis,
+        voice_map=voice_map,
+        solo_vocals=effective_solo_vocals,
+    )
+    if vocalist_notes:
+        log.info(
+            "Post-plan vocalist validator applied %d adjustment(s): %s",
+            len(vocalist_notes),
+            "; ".join(vocalist_notes[:6]),
+        )
     repair_manifest_prompts(
         manifest,
         config=config,
@@ -8488,10 +9145,21 @@ def _ask_for_batch(
             )
             if len(resolved_singers) >= 2:
                 joined = ", ".join(repr(cid) for cid in resolved_singers)
-                singer_hint = f"vocal='together' singers=[{joined}] "
+                finale_note = (
+                    " unison_finale=true (include full active cast on camera)"
+                    if _is_unison_finale_section(s.section)
+                    else ""
+                )
+                singer_hint = f"vocal='together' singers=[{joined}]{finale_note} "
             elif len(resolved_singers) == 1:
-                singer_hint = f"vocal='solo' singer={resolved_singers[0]!r} "
-            elif not solo_vocals:
+                solo_guard = (
+                    " (solo verse: prefer single-performer framing, or place any silent "
+                    "listener turned in soft side profile so only the vocalist faces camera)"
+                    if s.type is ShotType.LIPSYNC and _is_solo_verse_section(s.section)
+                    else ""
+                )
+                singer_hint = f"vocal='solo' singer={resolved_singers[0]!r}{solo_guard} "
+            elif not solo_vocals and s.section and section_cue(s.section)[0]:
                 sec_chars = _characters_in_text(s.section, manifest.characters)
                 if sec_chars:
                     singer_hint = f"vocal='solo' singer={sec_chars[0]!r} "
@@ -8516,6 +9184,11 @@ def _ask_for_batch(
             extra_tail += " editorial_lock=true"
         if s.coverage_group:
             extra_tail += f" coverage_group={s.coverage_group} required_framing={s.framing.value}"
+        if s.type is ShotType.PERFORMANCE and s.lock_mouth and video_style is VideoStyle.LIPSYNC:
+            extra_tail += (
+                " lock_mouth=true (wide or non-frontal action framing; avoid frontal"
+                " close_up/medium_close)"
+            )
         if s.duration <= prompts.MIN_AUTO_FLF2V_SECONDS + 1e-6:
             extra_tail += " short_clip=true (<=1.5s: 1 instant beat, <=15 words, avoid wide)"
         allowed_sets = allowed_sets_for_section(manifest, s.section)
@@ -8549,8 +9222,9 @@ def _ask_for_batch(
             "RAPID VOCAL DELIVERY GUIDANCE (vocal_density >= 3.5 syl/s): "
             "Keep the performer's face and mouth clearly visible and stably tracked in close_up "
             "or medium_close framing while directing assertive, beat-locked vocal/rap performance "
-            "(rhythmic head nods, expressive brows, leaning into punchlines, and below-chin hand "
-            "cadence rather than stiff spoken recitation)."
+            "(rhythmic head nods, expressive brows, leaning into punchlines, and grounded "
+            "shoulders with hands relaxed at the sides out of frame rather than stiff spoken "
+            "recitation)."
         )
     if stationary_lipsync:
         lines.append(
@@ -9922,6 +10596,19 @@ def _apply_creative(
     )
     if not shot.type.shows_singer:
         parsed_vis = FaceVisibilityMode.NONE
+    if (
+        shot.type is ShotType.PERFORMANCE
+        and shot.lock_mouth
+        and has_other_lipsync
+        and not shot.user_locked_type
+        and not shot.coverage_group
+        and chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and parsed_vis is FaceVisibilityMode.FRONTAL
+        and not shot.ots_shoulder
+        and parsed_angle not in (CameraAnglePreset.OVER_THE_SHOULDER, CameraAnglePreset.OVERHEAD)
+    ):
+        chosen_framing = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
+        parsed_vis = FaceVisibilityMode.THREE_QUARTER
     if shot.type is not ShotType.LIPSYNC and parsed_vis is FaceVisibilityMode.HANDS_DETAIL:
         # Match Tier-0 resolver clamp so manifest camera_move never fights hands_detail.
         parsed_move = CameraMove.STATIC
@@ -10018,6 +10705,14 @@ def _apply_creative(
             lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
             raw_still=raw_still_scene,
         )
+        if (
+            has_other_lipsync
+            and _is_guarded_frontal_locked_performance(shot)
+            and _is_frontal_tight_vocal_shot(shot)
+        ):
+            # Reconciler tightened wide -> medium_close for facial detail; keep non-frontal so
+            # mouth-locked performance does not revert to a frontal tight portrait.
+            update_shot_spec(shot, face_visibility=FaceVisibilityMode.THREE_QUARTER)
 
 
 def _unique_prop_states(states: list[PropStateReply]) -> list[PropState]:
@@ -10504,12 +11199,20 @@ def _apply_rule_based(
             motion_action="The singer performs the line to camera with natural head movement.",
         )
         return
+    perf_face_vis = FaceVisibilityMode.FRONTAL
+    if shot.lock_mouth:
+        if not shot.coverage_group and (
+            chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            or (shot.framing is Framing.WIDE and shot.duration >= 1.5)
+        ):
+            chosen_framing = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
+        perf_face_vis = FaceVisibilityMode.THREE_QUARTER
     update_shot_spec(
         shot,
         framing=chosen_framing,
         camera_angle=CameraAnglePreset.EYE_LEVEL,
         camera_move=CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN,
-        face_visibility=FaceVisibilityMode.FRONTAL,
+        face_visibility=perf_face_vis,
         mouth_state=MouthStateMode.CLOSED,
         still_scene=f"The singer moving to the music, {energy} mood, {shot.setting}.",
         motion_action="The singer moves naturally with the music.",
@@ -11672,6 +12375,7 @@ def _enforce_section_scale_progression(
 ) -> None:
     if bible.interpretation is None or not bible.interpretation.section_beats:
         return
+    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
     runs: list[tuple[str, list[Shot]]] = []
     for shot in shots:
         if not shot.section:
@@ -11709,6 +12413,12 @@ def _enforce_section_scale_progression(
                 and chosen is Framing.CLOSE_UP
             ):
                 chosen = Framing.MEDIUM_CLOSE
+            if (
+                has_lipsync
+                and _is_guarded_frontal_locked_performance(shot)
+                and chosen in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            ):
+                chosen = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
             if chosen is not shot.framing and not _is_non_overridable_staging(shot, chosen):
                 update_shot_spec(shot, framing=chosen)
 
@@ -11744,16 +12454,23 @@ def _enforce_framing_readability_and_cuts(
     """Repair unreadable <1.5s wide shots and consecutive same-framing jump cuts."""
     scale_order = [Framing.CLOSE_UP, Framing.MEDIUM_CLOSE, Framing.MEDIUM, Framing.WIDE]
     max_ls_idx = scale_order.index(lipsync_widest)
+    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
 
     # 1. Shots under 1.5s cannot read a wide frame; tighten them deterministically.
     for shot in shots:
         if shot.duration < 1.5 and shot.framing is Framing.WIDE:
-            target_idx = 2 if len(shot.characters) >= 2 else 1
+            guarded_locked_perf = has_lipsync and _is_guarded_frontal_locked_performance(shot)
+            target_idx = 2 if (len(shot.characters) >= 2 or guarded_locked_perf) else 1
             if shot.type is ShotType.LIPSYNC:
                 target_idx = min(target_idx, max_ls_idx)
             target = scale_order[target_idx]
             if not _is_non_overridable_staging(shot, target):
-                update_shot_spec(shot, framing=target)
+                if guarded_locked_perf:
+                    update_shot_spec(
+                        shot, framing=target, face_visibility=FaceVisibilityMode.THREE_QUARTER
+                    )
+                else:
+                    update_shot_spec(shot, framing=target)
 
     # 2. Break accidental consecutive same-framing jump cuts in the same setting:
     #    - Any run of >= 3 consecutive identical-framing shots in the same setting, OR
@@ -11792,6 +12509,8 @@ def _enforce_framing_readability_and_cuts(
         max_for_dur = 2 if curr.duration < 1.5 else 3
         allowed_max = min(max_ls_idx, max_for_dur) if curr.type is ShotType.LIPSYNC else max_for_dur
         allowed_min = 1 if len(curr.characters) >= 2 else 0
+        if has_lipsync and _is_guarded_frontal_locked_performance(curr):
+            allowed_min = max(allowed_min, 2)
         # Prefer stepping wider on tight PERFORMANCE shots so they breathe out into medium/wide;
         # otherwise step tighter on higher intensity and wider on lower intensity.
         if curr.type is ShotType.PERFORMANCE and cur_idx <= 1:
@@ -11813,7 +12532,6 @@ def _enforce_framing_readability_and_cuts(
     #    shot types and >=2.0s LLM-directed PERFORMANCE shots are boxed between tight shots (or
     #    >60% of >=2.0s PERFORMANCE shots stay stuck in close_up/medium_close), open eligible
     #    PERFORMANCE shots out to medium/wide so physical staging and scale carry the narrative.
-    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
     eligible_perf = [
         i
         for i, s in enumerate(shots)
@@ -12174,9 +12892,13 @@ def _apply_doc2_guards(
         if tagged_shots and not any(
             s.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) for s in tagged_shots
         ):
+            has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
             singer_tagged = [s for s in tagged_shots if s.type.shows_singer] or tagged_shots
             overridable_tagged = [
-                s for s in singer_tagged if not _is_non_overridable_staging(s, Framing.MEDIUM_CLOSE)
+                s
+                for s in singer_tagged
+                if not _is_non_overridable_staging(s, Framing.MEDIUM_CLOSE)
+                and not (has_lipsync and _is_guarded_frontal_locked_performance(s))
             ]
             if overridable_tagged:
                 hero_tight = max(
