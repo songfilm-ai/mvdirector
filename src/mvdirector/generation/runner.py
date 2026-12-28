@@ -417,6 +417,77 @@ class RunEvent:
 
 
 RunObserver = Callable[[RunEvent], None]
+VideoParamsHook = Callable[[Shot, WorkflowTemplate, Mapping[str, Any]], Mapping[str, Any] | None]
+
+_RESERVED_VIDEO_PARAM_KEYS: frozenset[str] = frozenset(
+    {
+        "positive_prompt",
+        "negative_prompt",
+        "nag_enabled",
+        "lyrics",
+        "seed",
+        "image",
+        "width",
+        "height",
+        "latent_width",
+        "latent_height",
+        "num_frames",
+        "duration",
+        "fps",
+        "audio",
+        "audio_2",
+        "audio_video",
+        "end_image",
+        "driving_video",
+        "previz_video",
+        "previz_depth_video",
+        "set_spot_image",
+        "grade_ref_image",
+        "set_image",
+        "draft_grid_image",
+        "mask_1",
+        "mask_2",
+        "context_video",
+        "lock_mouth",
+        "detect_face",
+        "speaker_mode",
+        "motion_speed",
+        "steps",
+        "skip_inline_upscale",
+    }
+)
+_RESERVED_VIDEO_PARAM_PREFIXES: tuple[str, ...] = ("reference_", "prop_image")
+
+
+def _is_numeric_template_param(template: WorkflowTemplate, key: str) -> bool:
+    """True when ``key`` binds to a numeric (int/float, non-bool) default or graph input."""
+    bindings = getattr(template, "bindings", None)
+    if bindings is None:
+        return False
+    defaults = getattr(bindings, "defaults", None)
+    if isinstance(defaults, Mapping):
+        default_val = defaults.get(key)
+        if isinstance(default_val, (int, float)) and not isinstance(default_val, bool):
+            return True
+    inputs = getattr(bindings, "inputs", None)
+    graph = getattr(template, "graph", None)
+    if not isinstance(inputs, Mapping) or not isinstance(graph, Mapping):
+        return False
+    for target in inputs.get(key, ()):
+        node_id = getattr(target, "node", None)
+        field_name = getattr(target, "field", None)
+        if node_id is None or field_name is None:
+            continue
+        node = graph.get(str(node_id))
+        if not isinstance(node, Mapping):
+            continue
+        node_inputs = node.get("inputs")
+        if not isinstance(node_inputs, Mapping):
+            continue
+        bound_val = node_inputs.get(field_name)
+        if isinstance(bound_val, (int, float)) and not isinstance(bound_val, bool):
+            return True
+    return False
 
 
 def _validate_optional_positive_seconds(value: float | None, name: str) -> float | None:
@@ -924,6 +995,7 @@ class ShotRunner:
         shot_video_profiles: Mapping[str, ResolvedProfile] | None = None,
         on_phase_complete: Callable[[AssetKind, Sequence[str], Callable[[], Any]], None]
         | None = None,
+        video_params_hook: VideoParamsHook | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -944,6 +1016,7 @@ class ShotRunner:
         self._content_safety_checker = content_safety_checker
         self._prompt_event_sink = prompt_event_sink
         self._on_phase_complete = on_phase_complete
+        self._video_params_hook = video_params_hook
         self._attempt_cost_estimator = attempt_cost_estimator
         self._qc_llm_cost_estimator = qc_llm_cost_estimator
         self._pre_escalation_tie_breaker = pre_escalation_tie_breaker
@@ -7802,6 +7875,54 @@ class ShotRunner:
                 params["steps"] = max(current_steps, floor_steps)
             if template.bindings.single_pass_chain and template.accepts("skip_inline_upscale"):
                 params["skip_inline_upscale"] = True
+        if self._video_params_hook is not None:
+            try:
+                extra_params = self._video_params_hook(shot, template, dict(params))
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "video_params_hook failed for shot %s (%s); continuing with defaults.",
+                    shot.id,
+                    exc,
+                )
+                extra_params = None
+            if extra_params is not None and not isinstance(extra_params, Mapping):
+                log.warning(
+                    "video_params_hook for shot %s returned %s instead of Mapping; ignoring.",
+                    shot.id,
+                    type(extra_params).__name__,
+                )
+                extra_params = None
+            if extra_params:
+                for key, val in extra_params.items():
+                    if not isinstance(key, str) or not key:
+                        continue
+                    if (
+                        key in params
+                        or key in _RESERVED_VIDEO_PARAM_KEYS
+                        or key.startswith(_RESERVED_VIDEO_PARAM_PREFIXES)
+                    ):
+                        continue
+                    if not template.accepts(key) or val is None:
+                        continue
+                    if isinstance(val, float) and not math.isfinite(val):
+                        log.warning(
+                            "video_params_hook for shot %s emitted non-finite float %r for %r; "
+                            "ignoring.",
+                            shot.id,
+                            val,
+                            key,
+                        )
+                        continue
+                    if isinstance(val, bool) and _is_numeric_template_param(template, key):
+                        log.warning(
+                            "video_params_hook for shot %s emitted boolean %r for numeric "
+                            "parameter %r; ignoring.",
+                            shot.id,
+                            val,
+                            key,
+                        )
+                        continue
+                    params[key] = val
         self._run_comfy(
             template.render(params),
             template.bindings.output,
