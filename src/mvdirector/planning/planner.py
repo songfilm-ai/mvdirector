@@ -6215,19 +6215,19 @@ def _section_is_explicit_tag(label: str | None) -> bool:
     return explicit
 
 
-_TWO_PERSON_ENSEMBLE_PHRASES = frozenset(
+# Two-person ensemble cues are recognised by a single pairing word anywhere in the cue head
+# ("Both Voices", "Duet - Soft", "Beide"); every other ensemble cue that ``section_singers``
+# resolves to the whole cast ("Full Band Unison", "All Members") is a full-cast cue. Phrases are
+# composed from words rather than enumerated, so new header spellings need no new entries.
+_TWO_PERSON_ENSEMBLE_WORDS = frozenset(
     {
         "duet",
         "dueto",
         "duo",
         "dúo",
         "both",
-        "both voices",
-        "both singers",
-        "both vocals",
         "ambos",
         "beide",
-        "tous les deux",
         "оба",
         "дуэт",
         "二人",
@@ -6235,43 +6235,7 @@ _TWO_PERSON_ENSEMBLE_PHRASES = frozenset(
         "듀엣",
     }
 )
-_FULL_CAST_ENSEMBLE_PHRASES = frozenset(
-    {
-        "all",
-        "all voices",
-        "all vocals",
-        "all singers",
-        "all members",
-        "all together",
-        "everyone",
-        "everyone together",
-        "ensemble",
-        "together",
-        "unison",
-        "in unison",
-        "unison finale",
-        "finale unison",
-        "full band",
-        "full band unison",
-        "full cast",
-        "full cast unison",
-        "choir",
-        "group",
-        "todos",
-        "tous",
-        "juntos",
-        "zusammen",
-        "insieme",
-        "вместе",
-        "хор",
-        "全員",
-        "みんなで",
-        "合唱",
-        "함께",
-        "같이",
-        "떼창",
-    }
-)
+_TWO_PERSON_ENSEMBLE_PHRASES = frozenset({"tous les deux"})
 _FINALE_SECTION_TOKENS = frozenset(
     {
         "finale",
@@ -6327,28 +6291,28 @@ def _alnum_tokens(text: str | None) -> list[str]:
     return "".join(ch if ch.isalnum() else " " for ch in text.casefold()).split()
 
 
+def _ensemble_cue_head_tokens(section: str | None) -> list[str] | None:
+    """Cue-head tokens of an ensemble section header, or ``None`` when it is not an ensemble."""
+    if not section or section_singers(section) is not None:
+        return None
+    cue, _ = section_cue(section)
+    return _alnum_tokens(cue.split(",", 1)[0].strip())
+
+
 def _is_two_person_ensemble_cue(section: str | None) -> bool:
     """True when ``section`` explicitly cues a 2-person duet/both pairing."""
-    if not section or section_singers(section) is not None:
+    tokens = _ensemble_cue_head_tokens(section)
+    if not tokens:
         return False
-    cue, _ = section_cue(section)
-    head = cue.split(",", 1)[0].strip()
-    norm = " ".join(_alnum_tokens(head))
-    return norm in _TWO_PERSON_ENSEMBLE_PHRASES
+    return any(tok in _TWO_PERSON_ENSEMBLE_WORDS for tok in tokens) or (
+        " ".join(tokens) in _TWO_PERSON_ENSEMBLE_PHRASES
+    )
 
 
 def _is_full_cast_ensemble_cue(section: str | None) -> bool:
     """True when ``section`` explicitly cues full-cast/unison singing (not a 2-person duet)."""
-    if not section or section_singers(section) is not None:
-        return False
-    if _is_two_person_ensemble_cue(section):
-        return False
-    cue, _ = section_cue(section)
-    head = cue.split(",", 1)[0].strip()
-    norm = " ".join(_alnum_tokens(head))
-    if norm in _FULL_CAST_ENSEMBLE_PHRASES:
-        return True
-    return any(tok in _FULL_CAST_ENSEMBLE_PHRASES for tok in norm.split())
+    tokens = _ensemble_cue_head_tokens(section)
+    return bool(tokens) and not _is_two_person_ensemble_cue(section)
 
 
 def _is_unison_finale_section(section: str | None) -> bool:

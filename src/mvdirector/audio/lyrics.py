@@ -961,9 +961,6 @@ _ENSEMBLE_SECTION_WORDS = frozenset(
         "duo",
         "dúo",
         "both",
-        "both voices",
-        "both singers",
-        "both vocals",
         "ambos",
         "beide",
         "tous",
@@ -974,22 +971,9 @@ _ENSEMBLE_SECTION_WORDS = frozenset(
         "insieme",
         "together",
         "unison",
-        "in unison",
         "all",
-        "all voices",
-        "all vocals",
-        "all singers",
-        "all members",
-        "all together",
-        "full band",
-        "full band unison",
-        "full cast",
-        "full cast unison",
-        "unison finale",
-        "finale unison",
         "todos",
         "everyone",
-        "everyone together",
         "choir",
         "group",
         "вместе",
@@ -1008,6 +992,32 @@ _ENSEMBLE_SECTION_WORDS = frozenset(
         "떼창",
     }
 )
+
+# Ensemble cues compose from single words instead of enumerating every phrase: a cue such as
+# "Full Band Unison", "All Members", "Both Voices" or "Unison Finale" names the whole cast when
+# its remaining words are ensemble words, group nouns, or "full" next to a group noun.
+_ENSEMBLE_GROUP_NOUNS = frozenset(
+    {"band", "cast", "members", "voices", "vocals", "singers", "crew"}
+)
+_ENSEMBLE_FILLER_WORDS = frozenset({"in", "the", "and", "finale"})
+
+
+def _is_ensemble_cue_words(words: Sequence[str]) -> bool:
+    """True when the casefolded cue ``words`` name the whole ensemble (see note above)."""
+    if not words:
+        return False
+    if " ".join(words) in _ENSEMBLE_SECTION_WORDS:
+        return True
+    tokens = [w for w in words if w not in _ENSEMBLE_FILLER_WORDS]
+    if not tokens:
+        return False
+    has_ensemble_word = any(w in _ENSEMBLE_SECTION_WORDS for w in tokens)
+    has_full_group = "full" in tokens and any(w in _ENSEMBLE_GROUP_NOUNS for w in tokens)
+    return (has_ensemble_word or has_full_group) and all(
+        w in _ENSEMBLE_SECTION_WORDS or w in _ENSEMBLE_GROUP_NOUNS or w == "full" for w in tokens
+    )
+
+
 _ENGLISH_DESIGNATOR_WORDS = frozenset(
     {"male", "female", "man", "woman", "boy", "girl", "guy", "lady", "he", "she", "him", "her"}
 )
@@ -1287,8 +1297,7 @@ def _unwrap_designator_dash(cue: str) -> str:
     lhs, rhs = _DASH_SPLIT.split(cue, maxsplit=1)
     lhs_words = lhs.casefold().split()
     lhs_is_role = bool(lhs_words) and (
-        " ".join(lhs_words) in _ENSEMBLE_SECTION_WORDS
-        or all(w in _DESIGNATOR_WORDS for w in lhs_words)
+        _is_ensemble_cue_words(lhs_words) or all(w in _DESIGNATOR_WORDS for w in lhs_words)
     )
     if not lhs_is_role:
         return cue
@@ -1384,8 +1393,7 @@ def singers_in_cue(
         if not part:
             continue
         words = part.casefold().split()
-        joined = " ".join(words)
-        if joined in _ENSEMBLE_SECTION_WORDS:
+        if _is_ensemble_cue_words(words):
             return None
         if len(words) == 1:
             compact = _COMPACT_NUMBERED_RE.match(words[0])

@@ -878,3 +878,44 @@ def test_instrumental_prefixes_duet_vs_unison_solo_vocals_and_long_prose_regress
     assert broll_stale.singers == []
     assert finale_ten.singers == active_ids
     assert "m10" not in finale_ten.singers
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Chorus: Full Band",
+        "Finale: Full Cast Unison",
+        "Outro: Unison Finale",
+        "Chorus: All Voices Together",
+        "Bridge: Full Crew",
+        "Final Chorus: Everyone in Unison",
+        "Chorus: Both Singers",
+    ],
+)
+def test_ensemble_cues_compose_from_words_not_enumerated_phrases(header: str) -> None:
+    from mvdirector.audio.lyrics import section_singers
+
+    # Ensemble cues resolve compositionally: unlisted combinations still name the full cast.
+    assert section_singers(header) is None
+
+
+@pytest.mark.parametrize("header", ["Chorus: Full Chorus", "Verse 2: Full"])
+def test_full_without_a_group_noun_is_not_an_ensemble_cue(header: str) -> None:
+    from mvdirector.audio.lyrics import section_singers
+
+    assert section_singers(header) == set()
+
+
+def test_two_person_vs_full_cast_cue_split_is_word_based() -> None:
+    from mvdirector.planning.planner import (
+        _is_full_cast_ensemble_cue,
+        _is_two_person_ensemble_cue,
+        _is_unison_finale_section,
+    )
+
+    assert _is_two_person_ensemble_cue("Chorus: Both Voices")
+    assert _is_two_person_ensemble_cue("Chorus (Tous les deux)")
+    assert not _is_full_cast_ensemble_cue("Chorus: Both Voices")
+    assert _is_full_cast_ensemble_cue("Bridge: Full Crew")
+    assert _is_unison_finale_section("Final Chorus: All Members")
+    assert not _is_full_cast_ensemble_cue("Verse: Aria")
