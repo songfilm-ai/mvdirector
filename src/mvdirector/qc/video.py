@@ -1734,7 +1734,7 @@ class VideoQC:
             hard=blocking,
             score=sync_score,
             detail=sync_detail,
-            fix_hint=sync_hint,
+            fix_hint=sync_hint if blocking else None,
             metrics=sync_metrics,
         )
         return [presence, sync]
