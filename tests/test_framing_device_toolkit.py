@@ -22,8 +22,11 @@ from mvdirector.framing_post import (
     DIEGETIC_OVERLAY_KINDS,
     DIEGETIC_STYLES,
     PROGRAMMATIC_TRANSITION_KINDS,
+    BadgeChrome,
+    _overlay_eval,
     apply_timeline_device_transitions,
     apply_timeline_framing_overlays,
+    encode_diegetic_badge_mov,
     escape_ffmpeg_drawtext,
     format_countdown_at,
     format_counter_at,
@@ -551,3 +554,85 @@ def test_crt_channel_snap_respects_beat_times() -> None:
     )
     assert float(np.mean(early[5, :, :, 0])) > float(np.mean(early[5, :, :, 2]))
     assert float(np.mean(late[5, :, :, 2])) > float(np.mean(late[5, :, :, 0]))
+
+
+def test_section_times_repeated_labels_do_not_spin_or_rewind() -> None:
+    tl = Timeline(
+        title="Arc",
+        width=320,
+        height=180,
+        fps=24,
+        duration=50.0,
+        total_frames=1200,
+        audio=TimelineAudioTrack(mix_path="inputs/mix.wav"),
+        clips=[
+            TimelineClip(shot_id="s1", index=0, start=0.0, end=10.0, frames=240, section="Intro"),
+            TimelineClip(shot_id="s2", index=1, start=10.0, end=20.0, frames=240, section="Verse"),
+            TimelineClip(shot_id="s3", index=2, start=20.0, end=30.0, frames=240, section="Chorus"),
+            TimelineClip(shot_id="s4", index=3, start=30.0, end=40.0, frames=240, section="Verse"),
+            TimelineClip(shot_id="s5", index=4, start=40.0, end=50.0, frames=240, section="Chorus"),
+        ],
+    )
+    ov = TimelineOverlay(
+        id="rep_sec_clock",
+        kind="clock",
+        start=0.0,
+        end=50.0,
+        params={
+            "start_time": "23:50",
+            "end_time": "01:00",
+            "section_times": {"Intro": "23:50", "Verse": "00:05", "Chorus": "00:20"},
+        },
+    )
+    spec = parse_clock_spec(ov, tl)
+    assert len(spec.keyframes) == 3
+    assert format_story_clock_at(0.0, 0.0, 50.0, spec) == "23:50"
+    assert format_story_clock_at(10.0, 0.0, 50.0, spec) == "00:05"
+    assert format_story_clock_at(25.0, 0.0, 50.0, spec) == "00:20"
+    assert format_story_clock_at(35.0, 0.0, 50.0, spec) == "00:20"
+
+    # Explicit section_starts deduplicates repeated keys the same way
+    spec_starts = parse_clock_spec(
+        ov.params,
+        section_starts=[(0.0, "Intro"), (10.0, "Verse"), (20.0, "Chorus"), (30.0, "Verse")],
+    )
+    assert len(spec_starts.keyframes) == 3
+
+
+def test_overlay_eval_preserves_declarative_clock_span_and_empty_input_guards(
+    tmp_path: Path,
+) -> None:
+    tl = Timeline(
+        title="Preview",
+        width=320,
+        height=180,
+        fps=24,
+        duration=100.0,
+        total_frames=2400,
+        audio=TimelineAudioTrack(mix_path="inputs/mix.wav"),
+    )
+    ov = TimelineOverlay(
+        id="long_clk",
+        kind="clock",
+        start=0.0,
+        end=100.0,
+        params={"start_time": "23:57", "end_time": "06:40"},
+    )
+    _, _, eval_fn = _overlay_eval(ov, tl, 24.0, None)
+    # At t=0.5s of a 100s span (e.g. during a shorter preview cut), clock stays near 23:59
+    assert eval_fn(0.5) == "23:59"
+
+    with pytest.raises(ConfigError, match="at least one text frame"):
+        encode_diegetic_badge_mov(
+            tmp_path / "empty.mov",
+            width=320,
+            height=180,
+            ov_fps=4.0,
+            texts=[],
+            chrome=BadgeChrome(),
+        )
+
+    out_a = np.full((4, 32, 32, 3), (10, 20, 200), dtype=np.uint8)
+    empty_b = np.empty((0, 32, 32, 3), dtype=np.uint8)
+    res = render_device_transition_frames(out_a, empty_b, kind="grid_tile_flip")
+    assert res.shape == out_a.shape and np.array_equal(res, out_a)

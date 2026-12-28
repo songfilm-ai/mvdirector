@@ -222,20 +222,19 @@ def parse_clock_spec(
             for k, v in list(raw_sec.items())[:_MAX_KF]
             if isinstance(k, str) and k.strip()
         }
-        if section_starts:
-            anchors = [
-                (float(t), smap[n.strip().lower()])
-                for t, n in section_starts
-                if n.strip().lower() in smap
+        sec_pairs: Sequence[tuple[float, str]] = (
+            section_starts
+            if section_starts
+            else [
+                (float(c.start), str(c.section or "")) for c in (timeline.clips if timeline else ())
             ]
-        elif timeline is not None:
-            prev = None
-            for clip in timeline.clips:
-                key = str(clip.section or "").strip().lower()
-                if key and key != prev:
-                    prev = key
-                    if key in smap:
-                        anchors.append((float(clip.start), smap[key]))
+        )
+        seen_keys: set[str] = set()
+        for t, name in sec_pairs:
+            key = name.strip().lower()
+            if key and key in smap and key not in seen_keys:
+                seen_keys.add(key)
+                anchors.append((float(t), smap[key]))
     anchors.sort(key=lambda x: x[0])
     ds = s_raw.count(":") == 2 or e_raw.count(":") == 2
     return DiegeticClockSpec(
@@ -556,6 +555,8 @@ def encode_diegetic_badge_mov(
     chrome: BadgeChrome,
 ) -> tuple[int, int]:
     """Encode a compact ``qtrle`` alpha badge stream; returns ``(px, py)``."""
+    if not texts:
+        raise ConfigError("encode_diegetic_badge_mov requires at least one text frame.")
     metrics = _badge_metrics(width, height, max(texts, key=len), chrome.label)
     bw, bh = metrics[0], metrics[1]
     mx, my = max(8, int(round(width * 0.04))), max(8, int(round(height * 0.05)))
@@ -595,20 +596,23 @@ def encode_diegetic_badge_mov(
         proc.kill()
         proc.wait(timeout=10)
         raise
+    finally:
+        if proc.stderr is not None:
+            proc.stderr.close()
     if rc != 0 or not out_mov.is_file():
         raise MVDError(f"FFmpeg overlay stream encoding failed (rc={rc}): {err}")
     return px, py
 
 
 def _overlay_eval(
-    ov: TimelineOverlay, tl: Timeline, st: float, en: float, src_fps: float, ov_fps: float | None
+    ov: TimelineOverlay, tl: Timeline, src_fps: float, ov_fps: float | None
 ) -> tuple[float, BadgeChrome, Callable[[float], str]]:
     if ov.kind == "clock":
         sc = parse_clock_spec(ov, tl)
         return (
             ov_fps or (8.0 if sc.show_seconds else 4.0),
             sc.chrome,
-            lambda t: format_story_clock_at(t, st, en, sc),
+            lambda t: format_story_clock_at(t, float(ov.start), float(ov.end), sc),
         )
     if ov.kind == "countdown":
         sd = parse_countdown_spec(ov)
@@ -622,7 +626,7 @@ def _overlay_eval(
     return (
         ov_fps or min(_MAX_OV_FPS, max(4.0, min(src_fps, 12.0))),
         sk.chrome,
-        lambda t: format_counter_at(t, st, trigs, sk),
+        lambda t: format_counter_at(t, float(ov.start), trigs, sk),
     )
 
 
@@ -652,7 +656,7 @@ def apply_timeline_framing_overlays(
             en = max(0.0, min(duration, float(ov.end)))
             if en - st < 0.04:
                 continue
-            ov_fps, ch, ev = _overlay_eval(ov, timeline, st, en, src_fps, safe_fps)
+            ov_fps, ch, ev = _overlay_eval(ov, timeline, src_fps, safe_fps)
             if (en - st) * ov_fps > _MAX_OV_FRAMES:
                 ov_fps = max(1.0, _MAX_OV_FRAMES / (en - st))
             n_f = max(1, min(_MAX_OV_FRAMES, int(math.ceil((en - st) * ov_fps))))
@@ -718,6 +722,8 @@ def render_device_transition_frames(
         return src
     h, w = int(src.shape[1]), int(src.shape[2])
     a = np.stack([_resize_rgb(src[min(i, src.shape[0] - 1)], w, h) for i in range(n)])
+    if inc.shape[0] == 0:
+        return a
     b = np.stack([_resize_rgb(inc[min(i, inc.shape[0] - 1)], w, h) for i in range(n)])
     out = np.empty((n, h, w, 3), dtype=np.uint8)
     cfg = params if isinstance(params, Mapping) else {}
