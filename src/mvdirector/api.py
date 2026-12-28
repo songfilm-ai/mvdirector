@@ -77,7 +77,13 @@ from mvdirector.generation.draft_grid import DraftGridResult
 from mvdirector.generation.plates import DualPlateResult, PlateEditResult, PlateTurnaroundResult
 from mvdirector.generation.preflight import CoverageFinding, check_assets, lint_reference_coverage
 from mvdirector.generation.reference import SeedReferenceResult
-from mvdirector.generation.runner import RunBudget, RunEvent, ShotRunner, load_templates
+from mvdirector.generation.runner import (
+    RunBudget,
+    RunEvent,
+    ShotRunner,
+    VideoParamsHook,
+    load_templates,
+)
 from mvdirector.llm import LLMClient, build_llm
 from mvdirector.llm.base import CallTelemetry
 from mvdirector.llm.check import LLMCheckResult, ping_llm, run_llm_check
@@ -2308,6 +2314,7 @@ def generate(
     pre_escalation_tie_breaker: TieBreakerHook | None = None,
     hold_project_lock: bool = True,
     shot_workflow_overrides: Mapping[str, str] | None = None,
+    video_params_hook: VideoParamsHook | None = None,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -2622,6 +2629,7 @@ def generate(
                     merge_on_save=not hold_project_lock,
                     shot_video_profiles=shot_video_profiles or None,
                     on_phase_complete=on_phase_complete,
+                    video_params_hook=video_params_hook,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)

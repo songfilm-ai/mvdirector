@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, PngImagePlugin, UnidentifiedImageError
 
 from mvdirector import media
 from mvdirector.comfy.client import ComfyClient, call_comfy_run, linked_cancel_event
@@ -206,14 +206,19 @@ def load_rgb_candidate(image: Path, label: str) -> Image.Image:
         raise ConfigError(f"{label} image could not be opened: {image} ({exc})") from exc
 
 
-def atomic_save_png(image: Image.Image, dst: Path) -> Path:
+def atomic_save_png(
+    image: Image.Image, dst: Path, *, pnginfo: PngImagePlugin.PngInfo | None = None
+) -> Path:
     """Save ``image`` as PNG atomically via a temporary sibling file and ``os.replace``."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.stem}.", suffix=".png", dir=dst.parent)
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        image.save(tmp_path, format="PNG")
+        if pnginfo is None:
+            image.save(tmp_path, format="PNG")
+        else:
+            image.save(tmp_path, format="PNG", pnginfo=pnginfo)
         os.replace(tmp_path, dst)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

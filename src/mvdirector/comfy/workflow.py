@@ -60,6 +60,7 @@ OPTIONAL_FILE_PARAMS = frozenset(
         "draft_grid_image",
         "sketch_image",
         "grade_ref_image",
+        "lighting_anchor_image",
         "mask_image",
         "markup_image",
         "audio_2",

@@ -42,7 +42,31 @@ if TYPE_CHECKING:
 TIMELINE_SCHEMA_VERSION = 1
 
 CompositedSurfaceKind = Literal["screen", "mirror", "sign"]
-OverlayKind = Literal["title", "lyric_callout", "hud", "composited_surface", "atmosphere", "custom"]
+OverlayKind = Literal[
+    "title",
+    "lyric_callout",
+    "hud",
+    "composited_surface",
+    "atmosphere",
+    "clock",
+    "countdown",
+    "counter",
+    "custom",
+]
+DeviceTransitionKind = Literal[
+    "screen_portal_cut",
+    "grid_tile_flip",
+    "phone_swipe_up",
+    "crt_channel_snap",
+    "strip_scan_reveal",
+]
+DEVICE_TRANSITION_KINDS: tuple[DeviceTransitionKind, ...] = (
+    "screen_portal_cut",
+    "grid_tile_flip",
+    "phone_swipe_up",
+    "crt_channel_snap",
+    "strip_scan_reveal",
+)
 
 _FPS_RATIONAL_RE = re.compile(r"^[1-9]\d*(?:/[1-9]\d*)?$")
 
@@ -108,9 +132,16 @@ _OptRelPosix = Annotated[str | None, AfterValidator(_opt_rel_posix_v)]
 class TimelineTransition(StrictModel):
     """Transition joining the preceding clip into this clip."""
 
-    kind: str = Field(min_length=1, description="Transition kind (e.g. 'blend', 'whip', 'flash').")
+    kind: str = Field(
+        min_length=1,
+        description=(
+            "Transition kind (e.g. 'blend', 'whip', 'flash', 'screen_portal_cut', "
+            "'grid_tile_flip', 'phone_swipe_up', 'crt_channel_snap', 'strip_scan_reveal')."
+        ),
+    )
     duration_seconds: _NumFloat = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     overlap_frames: _NumInt = Field(default=0, ge=0)
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 class TimelineOverlay(StrictModel):

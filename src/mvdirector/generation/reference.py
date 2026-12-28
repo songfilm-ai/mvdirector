@@ -40,6 +40,7 @@ from mvdirector.generation.candidates import (
     load_rgb_candidate,
     render_candidate_batch,
 )
+from mvdirector.generation.cutout import remove_derived_cutout
 from mvdirector.models import (
     COLUMNS_PANEL_NAMES,
     HEADLESS_3PANEL_NAMES,
@@ -1318,6 +1319,7 @@ def lock_reference(
     project.reference_dir.mkdir(parents=True, exist_ok=True)
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
     atomic_save_png(sheet, sheet_path)
+    remove_derived_cutout(project.root, sheet_path)
     panels: dict[str, str] = {}
     if split:
         panel_dir = project.path(Path("assets") / "reference" / prefix)
@@ -1325,6 +1327,7 @@ def lock_reference(
         for name, crop in cropped_panels.items():
             path = project.path(Path("assets") / "reference" / prefix / f"{prefix}_{name}.png")
             atomic_save_png(crop, path)
+            remove_derived_cutout(project.root, path)
             panels[name] = project.rel(path)
     existing = character.references.get(key)
     reference = ReferenceSet(
@@ -1598,6 +1601,7 @@ def seed_from_photos(
                 continue
             dst = project.path(Path("assets") / "reference" / prefix / f"{prefix}_{angle_name}.png")
             atomic_save_png(img, dst)
+            remove_derived_cutout(project.root, dst)
             panel_rel_map[angle_name] = project.rel(dst)
             panel_paths[angle_name] = dst
 
@@ -1621,6 +1625,7 @@ def seed_from_photos(
         )
         sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
         atomic_save_png(sheet_img, sheet_path)
+        remove_derived_cutout(project.root, sheet_path)
 
         reference: ReferenceSet | None = None
         if lock:
@@ -1737,6 +1742,7 @@ def seed_from_photos(
     project.reference_dir.mkdir(parents=True, exist_ok=True)
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
     atomic_save_png(chosen, sheet_path)
+    remove_derived_cutout(project.root, sheet_path)
 
     panel_names = SEED_GRID_PANEL_NAMES if (effective_layout == "grid" and include_back) else None
     panel_dir = project.path(Path("assets") / "reference" / prefix)
@@ -1753,6 +1759,7 @@ def seed_from_photos(
     for name, crop in split_panels.items():
         path = project.path(Path("assets") / "reference" / prefix / f"{prefix}_{name}.png")
         atomic_save_png(crop, path)
+        remove_derived_cutout(project.root, path)
         panel_rel_map[name] = project.rel(path)
         panel_paths[name] = path
 

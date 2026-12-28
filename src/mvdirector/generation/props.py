@@ -18,6 +18,7 @@ from mvdirector.generation.candidates import (
     load_rgb_candidate,
     render_candidate_batch,
 )
+from mvdirector.generation.cutout import remove_derived_cutout
 from mvdirector.models import Manifest, PropDesign
 from mvdirector.planning import prompts
 from mvdirector.project import Project, require_safe_id
@@ -89,5 +90,6 @@ def lock_prop(project: Project, manifest: Manifest, image: Path, prop_name: str)
     project.props_dir.mkdir(parents=True, exist_ok=True)
     locked = project.path(Path("assets") / "props" / f"{safe_id}.png")
     atomic_save_png(loaded, locked)
+    remove_derived_cutout(project.root, locked)
     prop.plate = project.rel(locked)
     return locked

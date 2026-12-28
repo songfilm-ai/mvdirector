@@ -50,7 +50,13 @@ from mvdirector.qc.common import (
     vision_checks,
     vision_identity_check,
 )
-from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, MouthTracker
+from mvdirector.qc.faces import (
+    Face,
+    FaceAnalyzer,
+    IdentityReference,
+    MouthTracker,
+    derive_mouth_box_from_face_bbox,
+)
 from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, RemoteVideoQCResult
 from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
 from mvdirector.qc.tiebreaker import vision_kept_after_lipsync_failure
@@ -372,6 +378,96 @@ def upper_face_motion_median(
     return float(max(scores[:pool_limit]))
 
 
+_UPPER_FACE_VITALITY_CHECK_NAMES = frozenset(
+    {
+        "upper_face_vitality",
+        "upper_face_motion",
+        "brow_vitality",
+        "eye_brow_vitality",
+        "face_vitality",
+        "vitality",
+    }
+)
+_FROZEN_UPPER_FACE_FLAG_KEYS = ("advisory_alert", "upper_face_frozen", "frozen_upper_face")
+_UPPER_FACE_FLOOR_METRIC_PAIRS: tuple[tuple[str, str], ...] = (
+    ("upper_face_std", "upper_face_min_std"),
+    ("upper_face_vitality", "upper_face_vitality_min"),
+)
+_BROW_FLOOR_METRIC_PAIRS: tuple[tuple[str, str], ...] = (
+    ("brow_squint_std", "brow_squint_min_std"),
+    ("brow_std", "brow_min_std"),
+)
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _below_metric_floor(
+    metrics: dict[str, float], pairs: Sequence[tuple[str, str]]
+) -> tuple[float, float] | None:
+    for val_key, floor_key in pairs:
+        val, floor = _finite_number(metrics.get(val_key)), _finite_number(metrics.get(floor_key))
+        if val is not None and floor is not None and floor > 0.0 and val < floor:
+            return val, floor
+    return None
+
+
+def _upper_face_vitality_block_reason(checks: Sequence[CheckResult]) -> str | None:
+    """Return a concise block reason when any vitality check flags a frozen upper face."""
+    external_blink_alive = any(
+        c.name == "blink_rate"
+        and c.status is CheckStatus.PASSED
+        and (_finite_number(c.metrics.get("advisory_alert")) or 0.0) < 0.5
+        and (_finite_number(c.metrics.get("blink_count")) or 0.0) >= 1.0
+        for c in checks
+    )
+    for check in checks:
+        if check.status is CheckStatus.SKIPPED:
+            continue
+        m = check.metrics
+        if check.name in _UPPER_FACE_VITALITY_CHECK_NAMES:
+            if check.status is CheckStatus.FAILED:
+                return f"{check.name} failed"
+            if any((_finite_number(m.get(k)) or 0.0) >= 0.5 for k in _FROZEN_UPPER_FACE_FLAG_KEYS):
+                return f"{check.name} flagged frozen upper face"
+            if low := _below_metric_floor(m, _UPPER_FACE_FLOOR_METRIC_PAIRS):
+                return f"{check.name} below floor ({low[0]:.4f} < {low[1]:.4f})"
+            blink_val, blink_floor = (
+                _finite_number(m.get("eye_blink_std")),
+                _finite_number(m.get("eye_blink_min_std")),
+            )
+            blink_alive = external_blink_alive or (
+                blink_val is not None
+                and blink_floor is not None
+                and blink_floor > 0.0
+                and blink_val >= blink_floor
+            )
+            if not blink_alive and (brow_low := _below_metric_floor(m, _BROW_FLOOR_METRIC_PAIRS)):
+                return (
+                    f"{check.name} brow motion below floor ({brow_low[0]:.4f} < {brow_low[1]:.4f})"
+                )
+        elif check.name == "blink_rate":
+            flagged = check.status is CheckStatus.FAILED or (
+                (_finite_number(m.get("advisory_alert")) or 0.0) >= 0.5
+            )
+            blink_count = _finite_number(m.get("blink_count"))
+            unblinking = (blink_count is not None and blink_count <= 0.0) or (
+                "unblinking" in (check.detail or "").lower()
+            )
+            if flagged and unblinking:
+                return "blink_rate flagged unblinking stare"
+        elif any(
+            (_finite_number(m.get(k)) or 0.0) >= 0.5
+            for k in ("upper_face_frozen", "frozen_upper_face")
+        ):
+            return f"{check.name} flagged frozen upper face"
+    return None
+
+
 def _waive_static_for_passing_lipsync(
     checks: list[CheckResult],
     *,
@@ -382,22 +478,22 @@ def _waive_static_for_passing_lipsync(
 
     In a lip-sync close-up the background may be locked, keeping whole-frame motion near
     ``static_max_motion``. However, waiving blindly on mouth-only lip-sync correlation lets
-    "frozen statue / karaoke" takes pass where only the jaw moves. We therefore refuse the waiver
-    when:
-    1. An active ``upper_face_vitality`` plugin check failed, OR
+    "frozen statue / talking photograph" takes pass where only the jaw moves. We therefore refuse
+    the waiver when:
+    1. An active upper-face vitality plugin check failed or flagged a frozen upper face (including
+       advisory alerts and separated brow/blink vitality checks), OR
     2. The generic OSS ``upper_face_motion`` measurement sits below ``min_upper_face_motion``.
     """
     sync = next((c for c in checks if c.name == "lipsync"), None)
     if sync is None or sync.status is not CheckStatus.PASSED:
         return checks
-    vitality_failed = any(
-        c.name == "upper_face_vitality" and c.status is CheckStatus.FAILED for c in checks
+    vitality_reason = _upper_face_vitality_block_reason(checks)
+    motion_val = _finite_number(upper_face_motion)
+    floor_val = _finite_number(min_upper_face_motion)
+    eff_floor = (
+        floor_val if (floor_val is not None and floor_val >= 0.0) else _UPPER_FACE_DEFAULT_FLOOR
     )
-    upper_frozen = (
-        upper_face_motion is not None
-        and math.isfinite(upper_face_motion)
-        and upper_face_motion < min_upper_face_motion
-    )
+    upper_frozen = motion_val is not None and motion_val < eff_floor
     waived: list[CheckResult] = []
     for check in checks:
         if (
@@ -406,21 +502,18 @@ def _waive_static_for_passing_lipsync(
             and check.detail == _STATIC_DETAIL
         ):
             extra_metrics = dict(check.metrics)
-            if upper_face_motion is not None and math.isfinite(upper_face_motion):
-                extra_metrics["upper_face_motion"] = round(float(upper_face_motion), 5)
-                extra_metrics["upper_face_floor"] = round(float(min_upper_face_motion), 5)
-            if vitality_failed or upper_frozen:
-                if vitality_failed:
+            if motion_val is not None:
+                extra_metrics["upper_face_motion"] = round(motion_val, 5)
+                extra_metrics["upper_face_floor"] = round(eff_floor, 5)
+            if vitality_reason is not None or upper_frozen:
+                if vitality_reason is not None:
                     extra_metrics["vitality_blocked_waiver"] = 1.0
                 if upper_frozen:
                     extra_metrics["upper_face_blocked_waiver"] = 1.0
                 reason = (
-                    "upper_face_vitality failed"
-                    if vitality_failed
-                    else (
-                        f"upper face remained frozen ({upper_face_motion:.5f} < "
-                        f"{min_upper_face_motion:.5f})"
-                    )
+                    vitality_reason
+                    if vitality_reason is not None
+                    else f"upper face remained frozen ({motion_val:.5f} < {eff_floor:.5f})"
                 )
                 waived.append(
                     check.model_copy(
@@ -1824,20 +1917,82 @@ class VideoQC:
             neural_lag_seconds=lag_seconds,
             beats_decoys=beats_decoys,
         )
+        face_mouth_boxes: list[tuple[float, float, float, float]] = []
         if self._faces is not None and frames:
-            sample_step = max(1, len(frames) // 5)
-            face_fracs = [
-                f[0].height_fraction for fr in frames[::sample_step] if (f := self._faces.faces(fr))
-            ]
+            step = max(1, len(frames) // 5)
+            face_fracs: list[float] = []
+            for fr in frames[::step]:
+                face_hits = self._faces.faces(fr)
+                if not face_hits:
+                    continue
+                face_fracs.append(face_hits[0].height_fraction)
+                if mbox := derive_mouth_box_from_face_bbox(
+                    face_hits[0].bbox, fr.shape[1], fr.shape[0]
+                ):
+                    face_mouth_boxes.append(mbox)
             if face_fracs:
                 med_face = float(np.median(face_fracs))
                 sync_metrics["median_face_fraction"] = round(med_face, 4)
-                visible_weight = (
+                vis_w = (
                     1.0
                     if med_face >= self._cfg.desync_face_fraction_min
                     else med_face / max(self._cfg.desync_face_fraction_min, 1e-6)
                 )
-                sync_metrics["desync_risk"] = round(abs(lag_seconds) * visible_weight, 4)
+                sync_metrics["desync_risk"] = round(abs(lag_seconds) * vis_w, 4)
+
+        # Resolve mouth track before reading last_mouth_box so it reflects this shot only.
+        tail_series: np.ndarray | None = None
+        mouth_ran = bool(mouth_tracks and mouth_tracks[0])
+        if mouth_ran:
+            tail_series = max(
+                mouth_tracks[0], key=lambda s: float(np.mean(~np.isnan(s))) if len(s) else -1.0
+            )
+        elif self._mouth is not None and frames:
+            try:
+                tail_series = self._mouth.track(frames)
+                mouth_ran = True
+            except Exception:  # noqa: BLE001
+                tail_series = None
+
+        tbox = getattr(self._mouth, "last_mouth_box", None) if mouth_ran else None
+        if isinstance(tbox, tuple) and len(tbox) == 4:
+            mouth_box: tuple[float, ...] | None = tbox
+        elif face_mouth_boxes:
+            mouth_box = tuple(
+                round(float(np.median([b[i] for b in face_mouth_boxes])), 4) for i in range(4)
+            )
+        else:
+            mouth_box = None
+        if mouth_box is not None:
+            for k, v in zip(
+                ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h"), mouth_box
+            ):  # noqa: E501
+                sync_metrics[k] = v
+
+        # Slice to played shot window [head_handle : head_handle + duration] (shot-relative).
+        tail_assessment = None
+        if tail_series is not None and len(tail_series) >= 6 and fps > 0:
+            head_idx = max(0, int(round(shot.audio_slice.head_handle * fps)))
+            win_end = min(
+                len(tail_series), len(envelope), head_idx + max(1, int(round(shot.duration * fps)))
+            )  # noqa: E501
+            if win_end - head_idx >= 6:
+                tail_assessment = lipsync.assess_lipsync_tail_quality(
+                    tail_series[head_idx:win_end],
+                    envelope[head_idx:win_end],
+                    fps,
+                    max_lag_frames=max(1, round(eff_max_lag * fps)),
+                    smooth_width=smooth_width,
+                    min_core_correlation=self._cfg.lipsync_min,
+                )
+        if tail_assessment is not None:
+            sync_metrics["vocal_core_correlation"] = tail_assessment.vocal_core_correlation
+            sync_metrics["post_vocal_tail_seconds"] = tail_assessment.tail_duration_seconds
+            sync_metrics["tail_mouth_drift"] = tail_assessment.tail_mouth_drift
+            if tail_assessment.tail_cutaway_recommended_at_seconds is not None:
+                sync_metrics["tail_cutaway_recommended_at_seconds"] = (
+                    tail_assessment.tail_cutaway_recommended_at_seconds
+                )
         if in_sync:
             sync_detail, sync_hint = "", None
         elif not beats_decoys and result.correlation >= self._cfg.lipsync_min:
@@ -1866,6 +2021,10 @@ class VideoQC:
                 "Keep the face frontal with the mouth unobstructed, and simplify body and "
                 "camera movement so the mouth can follow the vocal."
             )
+        if not in_sync and tail_assessment and tail_assessment.tail_cutaway_recommended_at_seconds:
+            cut_s = tail_assessment.tail_cutaway_recommended_at_seconds
+            suffix = f" (vocal core passed; consider early B-roll tail cutaway at {cut_s:.2f}s)"
+            sync_detail = f"{sync_detail}{suffix}" if sync_detail else suffix.strip()
         if in_sync:
             # A passing lip-sync check must score at least pass_score so its heavy weight cannot
             # drag an otherwise-passing clip below the overall pass mark and waste retry renders.
@@ -1888,7 +2047,7 @@ class VideoQC:
             hard=blocking,
             score=sync_score,
             detail=sync_detail,
-            fix_hint=sync_hint,
+            fix_hint=sync_hint if blocking else None,
             metrics=sync_metrics,
         )
         return [presence, sync]

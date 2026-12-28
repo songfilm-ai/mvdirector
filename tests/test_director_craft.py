@@ -541,7 +541,11 @@ def test_build_manifest_thins_duet_after_bible_using_section_singers():
     for label in ("Verse 1: Elias", "Verse 2: Odalie"):
         kept = [s for s in manifest.shots if s.section == label and s.type is ShotType.LIPSYNC]
         assert len(kept) >= 2
-    assert all(s.still_prompt == "still" for s in manifest.shots)
+    # Original LLM-directed shots preserve their prompts; any synthesized pre-chorus retention
+    # split returns to the character cleanly.
+    orig_shots = [s for s in manifest.shots if "_pc" not in s.id]
+    assert len(orig_shots) == n
+    assert all(s.still_prompt == "still" for s in orig_shots)
 
 
 def test_empty_landscape_performance_prompt_converts_to_broll_or_rule_based_singer():
