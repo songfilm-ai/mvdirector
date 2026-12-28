@@ -1761,7 +1761,15 @@ def direct_manifest_shots(
             and not shot.lock_mouth
             and ((shot.lyrics or "").strip() or _shot_overlaps_vocals(shot, analysis))
         ):
-            shot.lock_mouth = True
+            if (
+                video_style is VideoStyle.LIPSYNC
+                and not shot.user_locked_type
+                and not shot.coverage_group
+                and _is_frontal_tight_vocal_shot(shot)
+            ):
+                _confine_auto_performance_framing(shot)
+            else:
+                shot.lock_mouth = True
     _populate_slice_mutes(manifest, analysis, voice_map, solo_vocals=solo_vocals)
     _report_mix(
         manifest.shots,
@@ -2604,6 +2612,121 @@ def _demote_polyphonic_solo_lipsync(
     return len(candidates), True
 
 
+_HIGH_LIPSYNC_SHARE_BYPASS = 0.90
+_NON_FRONTAL_FACE_VISIBILITIES = frozenset(
+    {
+        FaceVisibilityMode.THREE_QUARTER,
+        FaceVisibilityMode.PROFILE,
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.NONE,
+    }
+)
+_NON_FRONTAL_ANGLE_TOKENS = frozenset(
+    {
+        "rear",
+        "behind",
+        "back",
+        "profile",
+        "side",
+        "silhouette",
+        "overhead",
+        "top",
+        "three",
+        "quarter",
+        "oblique",
+        "over",
+        "shoulder",
+        "ots",
+    }
+)
+
+
+def _is_drop_section(section: str | None) -> bool:
+    """True for chorus/hook sections or explicit drop sections (excluding pre/post-drop)."""
+    if not section:
+        return False
+    if _is_hook_section(section):
+        return True
+    tokens = "".join(ch if ch.isalnum() else " " for ch in section.casefold()).split()
+    for idx, tok in enumerate(tokens):
+        if tok == "drop" and (idx == 0 or tokens[idx - 1] not in ("pre", "post")):
+            return True
+    return False
+
+
+def _is_chorus_drop_position(shots: Sequence[Shot], pos: int) -> bool:
+    """True when ``shots[pos]`` is the opening vocal landing of a chorus/hook/drop section."""
+    shot = shots[pos]
+    if not _is_drop_section(shot.section):
+        return False
+    sec_key = (shot.section or "").strip().casefold()
+    back = pos - 1
+    while back >= 0 and (shots[back].section or "").strip().casefold() == sec_key:
+        if shots[back].type is ShotType.LIPSYNC:
+            return False
+        back -= 1
+    return True
+
+
+def _is_non_frontal_shot(shot: Shot) -> bool:
+    """True when ``shot`` is staged away from a frontal camera-facing portrait."""
+    if shot.ots_shoulder:
+        return True
+    if shot.spec is not None:
+        if shot.spec.camera_angle in (
+            CameraAnglePreset.OVER_THE_SHOULDER,
+            CameraAnglePreset.OVERHEAD,
+        ):
+            return True
+        if shot.spec.face_visibility is not None:
+            return shot.spec.face_visibility in _NON_FRONTAL_FACE_VISIBILITIES
+    angle = (shot.camera_angle or "").strip().casefold()
+    if angle:
+        tokens = "".join(ch if ch.isalnum() else " " for ch in angle).split()
+        if any(tok in _NON_FRONTAL_ANGLE_TOKENS for tok in tokens):
+            return True
+    return False
+
+
+def _is_frontal_tight_vocal_shot(shot: Shot) -> bool:
+    """True when ``shot`` is framed as a frontal ``close_up`` or ``medium_close`` vocal shot."""
+    framing = (
+        shot.spec.framing
+        if shot.spec is not None and shot.spec.framing is not None
+        else shot.framing
+    )
+    if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        return False
+    return not _is_non_frontal_shot(shot)
+
+
+def _is_guarded_frontal_locked_performance(shot: Shot) -> bool:
+    """True for an automatic mouth-locked frontal ``PERFORMANCE`` shot kept out of tight framing."""
+    return (
+        shot.type is ShotType.PERFORMANCE
+        and shot.lock_mouth
+        and not shot.user_locked_type
+        and not shot.coverage_group
+        and not _is_non_frontal_shot(shot)
+    )
+
+
+def _confine_auto_performance_framing(shot: Shot) -> None:
+    """Convert a vocal shot to an automatic mouth-locked ``PERFORMANCE`` wide/non-frontal insert."""
+    non_frontal = _is_non_frontal_shot(shot)
+    shot.type = ShotType.PERFORMANCE
+    shot.lock_mouth = True
+    target_framing = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
+    spec_updates: dict[str, Any] = {"mouth_state": MouthStateMode.CLOSED}
+    if not non_frontal:
+        spec_updates["framing"] = target_framing
+        spec_updates["face_visibility"] = FaceVisibilityMode.THREE_QUARTER
+    update_shot_spec(shot, **spec_updates)
+
+
 def _thin_lipsync(
     shots: list[Shot],
     max_share: float,
@@ -2617,12 +2740,13 @@ def _thin_lipsync(
 
     By default, thinned non-hook shots become character-free ``BROLL`` cutaways (capped at
     ``_MAX_CUTAWAY_RUN`` consecutive cutaways). When ``allow_action_performance=True`` (used on
-    full-length ``lipsync`` plans), higher-energy thinned vocal shots and long 4+ shot chorus
-    runs also yield ``PERFORMANCE`` action shots (``lock_mouth=True``) so characters can move,
-    interact, or react in wide/medium framing during sung sections instead of relying solely
-    on empty-scene object inserts. When ``verse_min_share > 0`` and ``max_share > 0``, each
-    contiguous non-hook vocal section keeps a proportional lip-sync floor before surplus shots
-    are thinned, and empty-lyric vocal-tail shots are always thinned ahead of lyric-bearing shots.
+    full-length ``lipsync`` plans) and ``max_share < 0.90`` while over budget (``excess > 0``),
+    higher-energy thinned vocal shots and long 4+ shot vocal runs also yield wide/non-frontal
+    ``PERFORMANCE`` action inserts (``lock_mouth=True``) while never locking mouths on chorus
+    drops or frontal ``close_up`` / ``medium_close`` vocal shots. When ``verse_min_share > 0``
+    and ``max_share > 0``, each contiguous non-hook vocal section keeps a proportional lip-sync
+    floor before surplus shots are thinned, and empty-lyric vocal-tail shots are always thinned
+    ahead of lyric-bearing shots.
     """
     total = sum(s.duration for s in shots)
     indexed_sung = [(i, s) for i, s in enumerate(shots) if s.type is ShotType.LIPSYNC]
@@ -2671,13 +2795,18 @@ def _thin_lipsync(
     broll_forbidden = max_broll_share is not None and max_broll_share <= 0.0
     broll_cap = (max_broll_share * total) if max_broll_share is not None else (0.25 * total)
     allow_perf_fallback = allow_action_performance or max_broll_share is not None
+    allow_auto_run_break = (
+        allow_action_performance and max_share < _HIGH_LIPSYNC_SHARE_BYPASS - _SHARE_EPS
+    )
     converted_broll = 0
     converted_perf = 0
 
     def _break_long_runs(*, hooks_only: bool) -> None:
         nonlocal excess, converted_perf
+        if excess <= _SHARE_EPS:
+            return
         idx = 0
-        while idx < len(shots):
+        while idx < len(shots) and excess > _SHARE_EPS:
             if shots[idx].type is not ShotType.LIPSYNC or (
                 hooks_only and not _is_hook_section(shots[idx].section)
             ):
@@ -2691,10 +2820,7 @@ def _thin_lipsync(
             ):
                 run_end += 1
             run_len = run_end - idx
-            should_break_run = run_len >= 5 or (
-                run_len >= 4 and (excess > _SHARE_EPS or len(indexed_sung) >= 8)
-            )
-            if should_break_run:
+            if run_len >= 4 and excess > _SHARE_EPS:
                 pick = idx + 2
                 converted_at: int | None = None
                 while pick < run_end - 1:
@@ -2711,9 +2837,15 @@ def _thin_lipsync(
                         and bid in block_floor
                         and block_on_camera[bid] - 1 < block_floor[bid]
                     )
-                    if cand is not last_sung and not violates_singer and not violates_block:
-                        cand.type = ShotType.PERFORMANCE
-                        cand.lock_mouth = True
+                    if (
+                        cand is not last_sung
+                        and not cand.user_locked_type
+                        and not violates_singer
+                        and not violates_block
+                        and not _is_chorus_drop_position(shots, pick)
+                        and not _is_frontal_tight_vocal_shot(cand)
+                    ):
+                        _confine_auto_performance_framing(cand)
                         if singer is not None and singer in floor:
                             on_camera[singer] -= 1
                         if bid is not None:
@@ -2730,7 +2862,7 @@ def _thin_lipsync(
 
     # Step 1: Break long 4+ shot hook/chorus runs first so those interior action beats count
     # toward the lip-sync budget instead of double-thinning verses below max_share.
-    if allow_action_performance and max_share < 1.0:
+    if allow_auto_run_break and excess > _SHARE_EPS:
         _break_long_runs(hooks_only=True)
 
     # Step 2: Thin excess sung shots. Thin empty-lyric vocal-tail shots ahead of lyric-bearing
@@ -2753,6 +2885,8 @@ def _thin_lipsync(
             for i, s in indexed_sung
             if s.type is ShotType.LIPSYNC
             and s is not last_sung
+            and not s.user_locked_type
+            and not _is_chorus_drop_position(shots, i)
             and (not _is_hook_section(s.section) or _is_empty_hook_tail(i, s))
         ]
 
@@ -2798,18 +2932,25 @@ def _thin_lipsync(
                 if block_id is not None:
                     block_on_camera[block_id] -= 1
                 broll_over_cap = (broll_dur + shot.duration) > (broll_cap + _SHARE_EPS)
+                is_frontal_tight = _is_frontal_tight_vocal_shot(shot)
+                explicit_broll_over_cap = max_broll_share is not None and broll_over_cap
                 use_performance = allow_perf_fallback and (
                     not can_broll
-                    or broll_over_cap
+                    or explicit_broll_over_cap
                     or (
-                        allow_action_performance
-                        and shot.intensity >= 0.55
-                        and converted_broll > converted_perf
+                        not is_frontal_tight
+                        and (
+                            broll_over_cap
+                            or (
+                                allow_action_performance
+                                and shot.intensity >= 0.55
+                                and converted_broll > converted_perf
+                            )
+                        )
                     )
                 )
                 if use_performance:
-                    shot.type = ShotType.PERFORMANCE
-                    shot.lock_mouth = True
+                    _confine_auto_performance_framing(shot)
                     converted_perf += 1
                 else:
                     shot.type = ShotType.BROLL
@@ -2817,8 +2958,9 @@ def _thin_lipsync(
                     converted_broll += 1
                 excess -= shot.duration
 
-    # Step 3: Break any remaining monotonous 4+ shot consecutive lip-sync runs across sections.
-    if allow_action_performance and max_share < 1.0:
+    # Step 3: Break any remaining monotonous 4+ shot consecutive lip-sync runs across sections
+    # only when still over the lip-sync budget and below the high-vocal-share bypass.
+    if allow_auto_run_break and excess > _SHARE_EPS:
         _break_long_runs(hooks_only=False)
 
     if excess > _SHARE_EPS:
@@ -7890,6 +8032,11 @@ def _ask_for_batch(
             extra_tail += " editorial_lock=true"
         if s.coverage_group:
             extra_tail += f" coverage_group={s.coverage_group} required_framing={s.framing.value}"
+        if s.type is ShotType.PERFORMANCE and s.lock_mouth and video_style is VideoStyle.LIPSYNC:
+            extra_tail += (
+                " lock_mouth=true (wide or non-frontal action framing; avoid frontal"
+                " close_up/medium_close)"
+            )
         if s.duration <= prompts.MIN_AUTO_FLF2V_SECONDS + 1e-6:
             extra_tail += " short_clip=true (<=1.5s: 1 instant beat, <=15 words, avoid wide)"
         allowed_sets = allowed_sets_for_section(manifest, s.section)
@@ -9263,6 +9410,19 @@ def _apply_creative(
     )
     if not shot.type.shows_singer:
         parsed_vis = FaceVisibilityMode.NONE
+    if (
+        shot.type is ShotType.PERFORMANCE
+        and shot.lock_mouth
+        and has_other_lipsync
+        and not shot.user_locked_type
+        and not shot.coverage_group
+        and chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and parsed_vis is FaceVisibilityMode.FRONTAL
+        and not shot.ots_shoulder
+        and parsed_angle not in (CameraAnglePreset.OVER_THE_SHOULDER, CameraAnglePreset.OVERHEAD)
+    ):
+        chosen_framing = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
+        parsed_vis = FaceVisibilityMode.THREE_QUARTER
     if shot.type is not ShotType.LIPSYNC and parsed_vis is FaceVisibilityMode.HANDS_DETAIL:
         # Match Tier-0 resolver clamp so manifest camera_move never fights hands_detail.
         parsed_move = CameraMove.STATIC
@@ -9359,6 +9519,14 @@ def _apply_creative(
             lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
             raw_still=raw_still_scene,
         )
+        if (
+            has_other_lipsync
+            and _is_guarded_frontal_locked_performance(shot)
+            and _is_frontal_tight_vocal_shot(shot)
+        ):
+            # Reconciler tightened wide -> medium_close for facial detail; keep non-frontal so
+            # mouth-locked performance does not revert to a frontal tight portrait.
+            update_shot_spec(shot, face_visibility=FaceVisibilityMode.THREE_QUARTER)
 
 
 def _unique_prop_states(states: list[PropStateReply]) -> list[PropState]:
@@ -9845,12 +10013,20 @@ def _apply_rule_based(
             motion_action="The singer performs the line to camera with natural head movement.",
         )
         return
+    perf_face_vis = FaceVisibilityMode.FRONTAL
+    if shot.lock_mouth:
+        if not shot.coverage_group and (
+            chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            or (shot.framing is Framing.WIDE and shot.duration >= 1.5)
+        ):
+            chosen_framing = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
+        perf_face_vis = FaceVisibilityMode.THREE_QUARTER
     update_shot_spec(
         shot,
         framing=chosen_framing,
         camera_angle=CameraAnglePreset.EYE_LEVEL,
         camera_move=CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN,
-        face_visibility=FaceVisibilityMode.FRONTAL,
+        face_visibility=perf_face_vis,
         mouth_state=MouthStateMode.CLOSED,
         still_scene=f"The singer moving to the music, {energy} mood, {shot.setting}.",
         motion_action="The singer moves naturally with the music.",
@@ -11011,6 +11187,7 @@ def _enforce_section_scale_progression(
 ) -> None:
     if bible.interpretation is None or not bible.interpretation.section_beats:
         return
+    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
     runs: list[tuple[str, list[Shot]]] = []
     for shot in shots:
         if not shot.section:
@@ -11048,6 +11225,12 @@ def _enforce_section_scale_progression(
                 and chosen is Framing.CLOSE_UP
             ):
                 chosen = Framing.MEDIUM_CLOSE
+            if (
+                has_lipsync
+                and _is_guarded_frontal_locked_performance(shot)
+                and chosen in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            ):
+                chosen = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
             if chosen is not shot.framing and not _is_non_overridable_staging(shot, chosen):
                 update_shot_spec(shot, framing=chosen)
 
@@ -11083,16 +11266,23 @@ def _enforce_framing_readability_and_cuts(
     """Repair unreadable <1.5s wide shots and consecutive same-framing jump cuts."""
     scale_order = [Framing.CLOSE_UP, Framing.MEDIUM_CLOSE, Framing.MEDIUM, Framing.WIDE]
     max_ls_idx = scale_order.index(lipsync_widest)
+    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
 
     # 1. Shots under 1.5s cannot read a wide frame; tighten them deterministically.
     for shot in shots:
         if shot.duration < 1.5 and shot.framing is Framing.WIDE:
-            target_idx = 2 if len(shot.characters) >= 2 else 1
+            guarded_locked_perf = has_lipsync and _is_guarded_frontal_locked_performance(shot)
+            target_idx = 2 if (len(shot.characters) >= 2 or guarded_locked_perf) else 1
             if shot.type is ShotType.LIPSYNC:
                 target_idx = min(target_idx, max_ls_idx)
             target = scale_order[target_idx]
             if not _is_non_overridable_staging(shot, target):
-                update_shot_spec(shot, framing=target)
+                if guarded_locked_perf:
+                    update_shot_spec(
+                        shot, framing=target, face_visibility=FaceVisibilityMode.THREE_QUARTER
+                    )
+                else:
+                    update_shot_spec(shot, framing=target)
 
     # 2. Break accidental consecutive same-framing jump cuts in the same setting:
     #    - Any run of >= 3 consecutive identical-framing shots in the same setting, OR
@@ -11131,6 +11321,8 @@ def _enforce_framing_readability_and_cuts(
         max_for_dur = 2 if curr.duration < 1.5 else 3
         allowed_max = min(max_ls_idx, max_for_dur) if curr.type is ShotType.LIPSYNC else max_for_dur
         allowed_min = 1 if len(curr.characters) >= 2 else 0
+        if has_lipsync and _is_guarded_frontal_locked_performance(curr):
+            allowed_min = max(allowed_min, 2)
         # Prefer stepping wider on tight PERFORMANCE shots so they breathe out into medium/wide;
         # otherwise step tighter on higher intensity and wider on lower intensity.
         if curr.type is ShotType.PERFORMANCE and cur_idx <= 1:
@@ -11152,7 +11344,6 @@ def _enforce_framing_readability_and_cuts(
     #    shot types and >=2.0s LLM-directed PERFORMANCE shots are boxed between tight shots (or
     #    >60% of >=2.0s PERFORMANCE shots stay stuck in close_up/medium_close), open eligible
     #    PERFORMANCE shots out to medium/wide so physical staging and scale carry the narrative.
-    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
     eligible_perf = [
         i
         for i, s in enumerate(shots)
@@ -11513,9 +11704,13 @@ def _apply_doc2_guards(
         if tagged_shots and not any(
             s.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) for s in tagged_shots
         ):
+            has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
             singer_tagged = [s for s in tagged_shots if s.type.shows_singer] or tagged_shots
             overridable_tagged = [
-                s for s in singer_tagged if not _is_non_overridable_staging(s, Framing.MEDIUM_CLOSE)
+                s
+                for s in singer_tagged
+                if not _is_non_overridable_staging(s, Framing.MEDIUM_CLOSE)
+                and not (has_lipsync and _is_guarded_frontal_locked_performance(s))
             ]
             if overridable_tagged:
                 hero_tight = max(
