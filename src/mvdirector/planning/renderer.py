@@ -732,6 +732,11 @@ def still_ref_role_description(
         return "the spatial spot plate for location lighting and placement"
     if role_name == "grade_ref_image":
         return "the color grade reference (match palette, contrast, and tonal look)"
+    if role_name == "lighting_anchor_image":
+        return (
+            "the preceding shot's approved still for lighting, color temperature, and "
+            "atmosphere continuity"
+        )
     if role_name.startswith("reference_image_") and role_name.endswith("_face"):
         idx_str = role_name.removeprefix("reference_image_").removesuffix("_face")
         slot_num = int(idx_str) - 1 if idx_str.isdigit() else -1
@@ -766,7 +771,9 @@ def still_ref_role_description(
     return None
 
 
-_ENV_REF_ROLES = frozenset({"set_image", "set_spot_image", "previous_frame"})
+_ENV_REF_ROLES = frozenset(
+    {"set_image", "set_spot_image", "previous_frame", "lighting_anchor_image"}
+)
 _CHAR_IMAGE_REF_PREFIXES = (
     "reference_image",
     "reference_face",
