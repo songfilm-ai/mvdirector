@@ -492,7 +492,9 @@ def is_advisory_check(check: CheckResult) -> bool:
         return True
     return (
         check.score is None
+        or isinstance(check.score, bool)
         or not math.isfinite(check.score)
+        or isinstance(check.weight, bool)
         or not math.isfinite(check.weight)
         or check.weight <= 0.0
     )

@@ -930,3 +930,157 @@ def test_advisory_lipsync_omits_fix_hint_and_never_leaks_into_prompt_rewrites(
     assert "sharpness: image is blurry" in llm.requests[0]
     assert "Render crisp focus across the primary subject." in llm.requests[0]
     assert "mouth movement does not follow the vocal" not in llm.requests[0]
+
+    # 4. Adversarial boundary: non-finite / negative / bool score & weight are treated as advisory,
+    #    and prompt-injection payloads on advisory checks never reach rewrite LLM or fallback.
+    for bad_check in (
+        CheckResult.model_construct(
+            name="soft_nan", status=CheckStatus.FAILED, hard=False, score=float("nan"), weight=1.0
+        ),
+        CheckResult.model_construct(
+            name="soft_neg_w", status=CheckStatus.FAILED, hard=False, score=0.4, weight=-1.0
+        ),
+        CheckResult.model_construct(
+            name="soft_bool_s", status=CheckStatus.FAILED, hard=False, score=True, weight=1.0
+        ),
+        CheckResult.model_construct(
+            name="soft_bool_w", status=CheckStatus.FAILED, hard=False, score=0.4, weight=True
+        ),
+    ):
+        assert is_advisory_check(bad_check) is True
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_broll_cutaway_still_failure_falls_back_to_performance_when_max_broll_share_set(
+    project: Project, tmp_path: Path, sample_png: bytes, max_concurrency: int
+) -> None:
+    """Cutaway-still exhaustion under max_broll_share!=None falls back to PERFORMANCE in seq/par."""
+    portrait = tmp_path / "portrait.png"
+    portrait.write_bytes(sample_png)
+
+    project.config.retry.max_attempts = 1
+    project.config.retry.lipsync_fallback = True
+    project.config.retry.lipsync_fallback_mode = "broll"
+    project.config.retry.keep_vision_passing_lipsync = False
+    project.config.retry.keep_still_on_video_fail = True
+    project.config.planning.max_broll_share = 0.5
+
+    s1 = _make_shot("s001", 0, 0.0, 3.0)
+    s1.video = AssetState(attempts_allowed=1)
+    s2 = _make_shot("s002", 1, 3.0, 6.0, shot_type=ShotType.PERFORMANCE)
+    s2.video = AssetState(attempts_allowed=1)
+    _seed_passed_still(project, s1, sample_png)
+    _seed_passed_still(project, s2, sample_png)
+    manifest = _make_manifest([s1, s2])
+    reference.lock_reference(project, manifest, portrait)
+    project.save_manifest(manifest)
+
+    mouth_fail = QCReport(
+        passed=False,
+        score=0.30,
+        checks=[
+            CheckResult(name="vision_spec", status=CheckStatus.FAILED, score=0.35, hard=True),
+            CheckResult(name="lipsync", status=CheckStatus.FAILED, score=0.10, hard=True),
+        ],
+    )
+    still_fail = QCReport(
+        passed=False,
+        score=0.20,
+        checks=[CheckResult(name="no_people", status=CheckStatus.FAILED, score=0.0, hard=True)],
+    )
+    pass_qc = QCReport(passed=True, score=0.92, checks=[])
+
+    class _TypeAwareVideoGate:
+        def evaluate(self, _path: Path, shot: Shot, *_a: Any, **_kw: Any) -> QCReport:
+            return mouth_fail.model_copy(deep=True) if shot.type is ShotType.LIPSYNC else pass_qc
+
+    fake = FakeComfy(png=sample_png, mp4=b"video")
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(
+            image=_ScriptedReportsGate([still_fail]),
+            video=_TypeAwareVideoGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=["s001"])
+
+    assert s1.type is ShotType.PERFORMANCE
+    assert s1.fallback_from is ShotType.LIPSYNC
+    assert s1.video.status is AssetStatus.PASSED
+
+
+def test_parallel_broll_fallback_cap_race_never_leaks_to_performance(
+    project: Project, tmp_path: Path, sample_png: bytes
+) -> None:
+    """Concurrent broll fallbacks under max_broll_share=None honor 2-cutaway cap without leak."""
+    portrait = tmp_path / "portrait.png"
+    portrait.write_bytes(sample_png)
+
+    project.config.retry.max_attempts = 1
+    project.config.retry.lipsync_fallback = True
+    project.config.retry.lipsync_fallback_mode = "broll"
+    project.config.retry.keep_vision_passing_lipsync = False
+    project.config.retry.keep_still_on_video_fail = True
+    project.config.planning.max_broll_share = None
+
+    shots = [_make_shot(f"s{i:03d}", i, i * 3.0, (i + 1) * 3.0) for i in range(6)]
+    for s in shots:
+        s.video = AssetState(attempts_allowed=1)
+        _seed_passed_still(project, s, sample_png)
+    manifest = _make_manifest(shots)
+    reference.lock_reference(project, manifest, portrait)
+    project.save_manifest(manifest)
+
+    mouth_fail = QCReport(
+        passed=False,
+        score=0.30,
+        checks=[
+            CheckResult(name="vision_spec", status=CheckStatus.FAILED, score=0.35, hard=True),
+            CheckResult(name="lipsync", status=CheckStatus.FAILED, score=0.10, hard=True),
+        ],
+    )
+    pass_qc = QCReport(passed=True, score=0.92, checks=[])
+
+    class _TypeAwareVideoGate:
+        def evaluate(self, _path: Path, shot: Shot, *_a: Any, **_kw: Any) -> QCReport:
+            return mouth_fail.model_copy(deep=True) if shot.type is ShotType.LIPSYNC else pass_qc
+
+    fake = FakeComfy(png=sample_png, mp4=b"video")
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(
+            image=_ScriptedReportsGate([pass_qc]),
+            video=_TypeAwareVideoGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(50),
+        max_concurrency=4,
+    )
+    runner.run([AssetKind.VIDEO])
+
+    run_len = 0
+    for s in shots:
+        assert s.type is not ShotType.PERFORMANCE
+        if s.type is ShotType.BROLL:
+            run_len += 1
+            assert run_len <= 2
+            assert s.video.status is AssetStatus.PASSED
+        else:
+            run_len = 0
+            assert s.type is ShotType.LIPSYNC
+            assert s.video.status is AssetStatus.EXHAUSTED
+            assert s.video.model_limit is not None
+            assert s.video.model_limit.category == "lipsync_tracking"
