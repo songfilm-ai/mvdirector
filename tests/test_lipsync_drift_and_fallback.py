@@ -9,7 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from mvdirector.comfy.client import ComfyClient
+from mvdirector.errors import ComfyJobError
 from mvdirector.generation import reference
 from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
 from mvdirector.models import (
@@ -17,6 +20,7 @@ from mvdirector.models import (
     AssetKind,
     AssetState,
     AssetStatus,
+    Attempt,
     AudioSlice,
     Character,
     CheckResult,
@@ -39,6 +43,7 @@ from mvdirector.retry import (
     RetryPolicy,
     classify_video_lipsync_failure,
     detect_model_limit,
+    is_advisory_check,
     is_background_drift_failure,
 )
 from tests.conftest import FakeComfy
@@ -339,7 +344,7 @@ def test_runner_retries_background_drift_and_never_demotes_lead_vocal_to_closed_
     assert s2.video.model_limit is not None
     assert s2.video.model_limit.category == "background_drift"
 
-    # 3. Lead-vocal lip-sync tracking failure prefers b-roll cutaway (not closed-mouth PERFORMANCE).
+    # 3. Under lipsync_fallback_mode='broll', lead-vocal lip-sync tracking failure prefers b-roll.
     mouth_qc = QCReport(
         passed=False,
         score=0.35,
@@ -348,6 +353,7 @@ def test_runner_retries_background_drift_and_never_demotes_lead_vocal_to_closed_
             CheckResult(name="lipsync", status=CheckStatus.FAILED, score=0.10, hard=True),
         ],
     )
+    project.config.retry.lipsync_fallback_mode = "broll"
     s3 = _make_shot("s001", 0, 0.0, 3.0)
     s3.video = AssetState(attempts_allowed=2)
     manifest3 = _make_manifest([s3])
@@ -474,3 +480,453 @@ def test_background_drift_retry_on_moving_shot_never_freezes_requested_travel() 
     )
     limit = detect_model_limit(shot.video)
     assert limit is not None and limit.category == "background_drift"
+
+
+# ------------------------------------------------------------------ SF-33 guardrails
+
+
+def _seed_passed_still(project: Project, shot: Shot, sample_png: bytes) -> None:
+    rel = f"assets/stills/{shot.id}_001.png"
+    dest = project.path(rel)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(sample_png)
+    shot.still = AssetState(
+        status=AssetStatus.PASSED,
+        selected_attempt=1,
+        attempts_allowed=2,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=shot.still_prompt,
+                path=rel,
+                qc=QCReport(passed=True, score=0.95, checks=[]),
+            )
+        ],
+    )
+
+
+class _FailingVideoComfy(ComfyClient):
+    """ComfyClient test double that fails video renders with scripted errors."""
+
+    def __init__(
+        self,
+        config: Any,
+        transport: Any,
+        *,
+        video_errors: list[str | None],
+    ) -> None:
+        import threading
+
+        super().__init__(config, transport=transport, sleep=lambda _: None)
+        self._video_errors = list(video_errors)
+        self._lock = threading.Lock()
+        self.video_calls = 0
+
+    def run(
+        self,
+        graph: dict[str, Any],
+        output: Any,
+        destination: Path,
+        **kwargs: Any,
+    ) -> Path:
+        if destination.suffix == ".mp4":
+            with self._lock:
+                idx = min(self.video_calls, len(self._video_errors) - 1)
+                err = self._video_errors[idx]
+                self.video_calls += 1
+            if err is not None:
+                raise ComfyJobError(err)
+        return super().run(graph, output, destination, **kwargs)
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+@pytest.mark.parametrize("fallback_mode", ["performance", "broll"])
+@pytest.mark.parametrize(
+    ("error_sequence", "max_attempts"),
+    [
+        (["HTTP 503 Service Unavailable: backend worker busy"], 2),
+        (["endpoint error A: invalid graph", "endpoint error B: worker reset"], 2),
+    ],
+)
+def test_infra_errors_never_trigger_lipsync_fallback_conversion(
+    project: Project,
+    tmp_path: Path,
+    sample_png: bytes,
+    max_concurrency: int,
+    fallback_mode: str,
+    error_sequence: list[str],
+    max_attempts: int,
+) -> None:
+    """Exhausting attempts via pure infra/endpoint errors never converts LIPSYNC shots (SF-33)."""
+    portrait = tmp_path / "portrait.png"
+    portrait.write_bytes(sample_png)
+
+    project.config.retry.max_attempts = max_attempts
+    project.config.retry.lipsync_fallback = True
+    project.config.retry.lipsync_fallback_mode = fallback_mode
+    project.config.retry.keep_vision_passing_lipsync = False
+    project.config.retry.keep_still_on_video_fail = True
+
+    shot = _make_shot("s001", 0, 0.0, 3.0)
+    shot.video = AssetState(attempts_allowed=max_attempts)
+    _seed_passed_still(project, shot, sample_png)
+    manifest = _make_manifest([shot])
+    reference.lock_reference(project, manifest, portrait)
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png, mp4=b"video")
+    comfy = _FailingVideoComfy(project.config.comfy, fake.transport(), video_errors=error_sequence)
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    pass_qc = QCReport(passed=True, score=0.92, checks=[])
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        QualityGates(
+            image=_ScriptedReportsGate([pass_qc]),
+            video=_ScriptedReportsGate([pass_qc]),
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=["s001"])
+
+    assert shot.type is ShotType.LIPSYNC
+    assert shot.fallback_from is None
+    assert shot.video.status is AssetStatus.EXHAUSTED
+    assert shot.video.selected_attempt is None
+    assert shot.video.suggested_rescue is None
+    assert all(a.error is not None and a.qc is None for a in shot.video.attempts)
+    assert runner._can_fall_back_from_lipsync(shot) is False
+    assert runner._fall_back_from_lipsync(shot, shot.video) is False
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_reviewer_reset_then_infra_errors_never_converts_using_stale_failed_clip(
+    project: Project, tmp_path: Path, sample_png: bytes, max_concurrency: int
+) -> None:
+    """After a reset cycle advances strategy_reset_through, pure infra errors must not convert."""
+    portrait = tmp_path / "portrait.png"
+    portrait.write_bytes(sample_png)
+
+    project.config.retry.max_attempts = 2
+    project.config.retry.lipsync_fallback = True
+    project.config.retry.lipsync_fallback_mode = "performance"
+    project.config.retry.keep_vision_passing_lipsync = False
+    project.config.retry.keep_still_on_video_fail = True
+
+    shot = _make_shot("s001", 0, 0.0, 3.0)
+    _seed_passed_still(project, shot, sample_png)
+    shot.video = AssetState(
+        attempts_allowed=3,
+        strategy_reset_through=1,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=shot.motion_prompt,
+                path="assets/videos/s001_001.mp4",
+                qc=QCReport(
+                    passed=False,
+                    score=0.25,
+                    checks=[CheckResult(name="lipsync", status=CheckStatus.FAILED, hard=True)],
+                ),
+            )
+        ],
+    )
+    manifest = _make_manifest([shot])
+    reference.lock_reference(project, manifest, portrait)
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png, mp4=b"video")
+    comfy = _FailingVideoComfy(
+        project.config.comfy,
+        fake.transport(),
+        video_errors=["HTTP 503 Service Unavailable: worker unreachable"],
+    )
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        QualityGates(
+            image=_ScriptedReportsGate([QCReport(passed=True, score=0.9, checks=[])]),
+            video=_ScriptedReportsGate([QCReport(passed=False, score=0.2, checks=[])]),
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=["s001"])
+
+    assert shot.type is ShotType.LIPSYNC
+    assert shot.fallback_from is None
+    assert shot.video.status is AssetStatus.EXHAUSTED
+    assert runner._can_fall_back_from_lipsync(shot) is False
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_evaluated_failed_clip_mixed_with_infra_error_still_triggers_fallback(
+    project: Project, tmp_path: Path, sample_png: bytes, max_concurrency: int
+) -> None:
+    """When at least one clip was produced & QC-failed in the current pass, fallback still runs."""
+    portrait = tmp_path / "portrait.png"
+    portrait.write_bytes(sample_png)
+
+    project.config.retry.max_attempts = 1
+    project.config.retry.lipsync_fallback = True
+    project.config.retry.lipsync_fallback_mode = "performance"
+    project.config.retry.keep_vision_passing_lipsync = False
+    project.config.retry.keep_still_on_video_fail = True
+
+    shot = _make_shot("s001", 0, 0.0, 3.0)
+    shot.video = AssetState(attempts_allowed=1)
+    _seed_passed_still(project, shot, sample_png)
+    manifest = _make_manifest([shot])
+    reference.lock_reference(project, manifest, portrait)
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png, mp4=b"video")
+    # Attempt 1: transient 503; Attempt 2: renders & fails QC (exhausts attempts_allowed=1);
+    # Attempt 3 (post-fallback PERFORMANCE pass): renders & passes QC.
+    comfy = _FailingVideoComfy(
+        project.config.comfy,
+        fake.transport(),
+        video_errors=["HTTP 503 Service Unavailable", None, None],
+    )
+    mouth_fail = QCReport(
+        passed=False,
+        score=0.30,
+        checks=[
+            CheckResult(name="vision_spec", status=CheckStatus.FAILED, score=0.40, hard=True),
+            CheckResult(name="lipsync", status=CheckStatus.FAILED, score=0.10, hard=True),
+        ],
+    )
+    pass_qc = QCReport(passed=True, score=0.92, checks=[])
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        QualityGates(
+            image=_ScriptedReportsGate([pass_qc]),
+            video=_ScriptedReportsGate([mouth_fail, pass_qc]),
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=["s001"])
+
+    assert shot.type is ShotType.PERFORMANCE
+    assert shot.fallback_from is ShotType.LIPSYNC
+    assert shot.video.status is AssetStatus.PASSED
+
+
+def test_advisory_lipsync_omits_fix_hint_and_never_leaks_into_prompt_rewrites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Advisory lipsync checks omit fix_hint and are excluded from retry prompt rewrites (SF-33)."""
+    import wave
+
+    import numpy as np
+
+    from mvdirector import media
+    from mvdirector.config import ProjectConfig, RetryConfig
+    from mvdirector.qc.lipsync import SyncMeasurement
+    from mvdirector.qc.video import VideoQC
+    from mvdirector.retry import _is_prompt_failure_check
+
+    # 1. Producer check: VideoQC._lipsync_checks omits fix_hint when advisory (blocking=False)
+    #    and attaches fix_hint when blocking=True.
+    audio_path = tmp_path / "vocal.wav"
+    t = np.linspace(0.0, 3.0, 48000, endpoint=False)
+    tone = (12000.0 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.int16)
+    with wave.open(str(audio_path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(tone.tobytes())
+
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(width=128, height=72, fps=24.0, duration=3.0, has_audio=True),
+    )
+    frames = [np.full((64, 64, 3), 80 + i, dtype=np.uint8) for i in range(72)]
+    monkeypatch.setattr(media, "extract_frames", lambda _p, _w: frames)
+
+    class _WeakScorer:
+        def score(self, *_a: Any, **_kw: Any) -> SyncMeasurement:
+            return SyncMeasurement(correlation=0.18, lag_frames=0, face_presence=1.0)
+
+    shot = _make_shot("s001", 0, 0.0, 3.0)
+    manifest = _make_manifest([shot])
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"mp4")
+
+    cfg_adv = ProjectConfig()
+    cfg_adv.video.width, cfg_adv.video.height = 128, 72
+    cfg_adv.qc.video.lipsync_blocking = False
+    rep_adv = VideoQC(
+        cfg_adv.qc, cfg_adv.video, None, None, None, lipsync_scorer=_WeakScorer()
+    ).evaluate(clip, shot, manifest, audio_path, None)
+    ls_adv = next(c for c in rep_adv.checks if c.name == "lipsync")
+    assert ls_adv.status is CheckStatus.FAILED
+    assert ls_adv.hard is False
+    assert ls_adv.score is None
+    assert ls_adv.detail  # diagnostic detail kept for review audit
+    assert ls_adv.fix_hint is None
+    assert is_advisory_check(ls_adv) is True
+    assert _is_prompt_failure_check(ls_adv) is False
+
+    cfg_blk = ProjectConfig()
+    cfg_blk.video.width, cfg_blk.video.height = 128, 72
+    cfg_blk.qc.video.lipsync_blocking = True
+    rep_blk = VideoQC(
+        cfg_blk.qc, cfg_blk.video, None, None, None, lipsync_scorer=_WeakScorer()
+    ).evaluate(clip, shot, manifest, audio_path, None)
+    ls_blk = next(c for c in rep_blk.checks if c.name == "lipsync")
+    assert ls_blk.status is CheckStatus.FAILED
+    assert ls_blk.hard is True
+    assert ls_blk.fix_hint is not None
+    assert is_advisory_check(ls_blk) is False
+
+    # 2. Consumer check: RetryPolicy._propose_retry_action excludes advisory checks (even with
+    #    synthetic detail + fix_hint) from both LLM prompts and deterministic fallback rewrites.
+    advisory_ls = CheckResult(
+        name="lipsync",
+        status=CheckStatus.FAILED,
+        hard=False,
+        score=None,
+        detail="mouth movement does not follow the vocal (correlation 0.18)",
+        fix_hint="Keep the face frontal with the mouth unobstructed and simplify camera motion.",
+    )
+    advisory_prop = CheckResult(
+        name="vision_prop_drift",
+        status=CheckStatus.FAILED,
+        hard=False,
+        weight=0.0,
+        score=None,
+        detail="Hero prop drift: pocket watch",
+        fix_hint="Match the pocket watch to its reference silhouette.",
+    )
+    real_defect = CheckResult(
+        name="vision_artifacts",
+        status=CheckStatus.FAILED,
+        hard=True,
+        score=0.35,
+        detail="warped fingers on left hand",
+        fix_hint="Keep both hands relaxed at the sides.",
+    )
+    mixed_report = QCReport(
+        passed=False,
+        score=0.40,
+        checks=[real_defect, advisory_ls, advisory_prop],
+    )
+
+    class _CapturingLLM:
+        def __init__(self) -> None:
+            self.requests: list[str] = []
+
+        def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            del system
+            self.requests.append(
+                "\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
+            return schema(motion_action="Natural steady posture with hands relaxed.")
+
+    llm = _CapturingLLM()
+    policy = RetryPolicy(
+        RetryConfig(strategies=[RetryStrategy.NEW_SEED, RetryStrategy.REWRITE_PROMPT]),
+        project_seed=42,
+        llm=llm,  # type: ignore[arg-type]
+    )
+    shot.video.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt=shot.motion_prompt,
+            qc=mixed_report,
+        )
+    ]
+    # Advisory lipsync must NOT jump Attempt 2 straight to REWRITE_PROMPT when real failure is
+    # vision_artifacts (not a prompt-failure check).
+    assert policy.preview_plan(shot, AssetKind.VIDEO).strategy is RetryStrategy.NEW_SEED
+
+    policy._propose_retry_action(shot, AssetKind.VIDEO, shot.video)
+    assert len(llm.requests) == 1
+    req = llm.requests[0]
+    assert "vision_artifacts: warped fingers on left hand" in req
+    assert "Keep both hands relaxed at the sides." in req
+    assert "mouth movement does not follow the vocal" not in req
+    assert "simplify camera motion" not in req
+    assert "Hero prop drift" not in req
+    assert "pocket watch" not in req
+
+    # Deterministic fallback (llm=None) also ignores advisory hints.
+    det_policy = RetryPolicy(
+        RetryConfig(strategies=[RetryStrategy.NEW_SEED, RetryStrategy.REWRITE_PROMPT]),
+        project_seed=42,
+        llm=None,
+    )
+    det_action = det_policy._propose_retry_action(shot, AssetKind.VIDEO, shot.video)
+    assert det_action.motion_action is not None
+    assert "hands relaxed" in det_action.motion_action.lower()
+    assert "simplify camera motion" not in det_action.motion_action.lower()
+    assert "pocket watch" not in det_action.motion_action.lower()
+
+    # 3. Positive boundaries:
+    #    (a) blocking lipsync (hard=True) alongside another hard defect flows into rewrite LLM;
+    #    (b) soft scored non-advisory failure (sharpness, weight=1.0, score=0.25) also flows in.
+    shot.video.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt=shot.motion_prompt,
+            qc=QCReport(passed=False, score=0.40, checks=[real_defect, ls_blk]),
+        )
+    ]
+    llm.requests.clear()
+    policy._propose_retry_action(shot, AssetKind.VIDEO, shot.video)
+    assert len(llm.requests) == 1
+    assert "vision_artifacts: warped fingers on left hand" in llm.requests[0]
+    assert "lipsync: mouth movement does not follow the vocal" in llm.requests[0]
+    assert (ls_blk.fix_hint or "") in llm.requests[0]
+
+    scored_blur = CheckResult(
+        name="sharpness",
+        status=CheckStatus.FAILED,
+        hard=False,
+        weight=1.0,
+        score=0.25,
+        detail="image is blurry",
+        fix_hint="Render crisp focus across the primary subject.",
+    )
+    shot.video.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt=shot.motion_prompt,
+            qc=QCReport(passed=False, score=0.45, checks=[scored_blur, advisory_ls]),
+        )
+    ]
+    llm.requests.clear()
+    policy._propose_retry_action(shot, AssetKind.VIDEO, shot.video)
+    assert len(llm.requests) == 1
+    assert "sharpness: image is blurry" in llm.requests[0]
+    assert "Render crisp focus across the primary subject." in llm.requests[0]
+    assert "mouth movement does not follow the vocal" not in llm.requests[0]

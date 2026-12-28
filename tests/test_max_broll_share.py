@@ -295,6 +295,7 @@ def test_runner_cutaway_rescue_and_fallback_respect_max_broll_share(tmp_path: An
     import threading
 
     from mvdirector.generation.runner import RunBudget
+    from mvdirector.models import Attempt, CheckResult, CheckStatus, QCReport, RetryStrategy
 
     cfg.planning.max_broll_share = 0.0
     cfg.retry.lipsync_fallback = True
@@ -307,6 +308,23 @@ def test_runner_cutaway_rescue_and_fallback_respect_max_broll_share(tmp_path: An
     runner._observer = None
     runner._persist_manifest = lambda _sid=None: None  # type: ignore[method-assign]
     runner._emit = lambda _ev: None  # type: ignore[method-assign]
+    # Without an evaluated failed clip in the current pass, fallback is refused.
+    assert runner._can_fall_back_from_lipsync(shots[0]) is False
+    assert runner._fall_back_from_lipsync(shots[0], shots[0].video) is False
+    shots[0].video.attempts.append(
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="vocal delivery",
+            path="assets/videos/s001_001.mp4",
+            qc=QCReport(
+                passed=False,
+                score=0.25,
+                checks=[CheckResult(name="lipsync", status=CheckStatus.FAILED, hard=True)],
+            ),
+        )
+    )
     assert runner._can_fall_back_from_lipsync(shots[0]) is True
     assert runner._fall_back_from_lipsync(shots[0], shots[0].video) is True
     assert shots[0].type is ShotType.PERFORMANCE
