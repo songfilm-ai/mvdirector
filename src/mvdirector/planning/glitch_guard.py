@@ -452,8 +452,8 @@ GLITCH_RULES: tuple[GlitchRule, ...] = (
         ),
         rewrite_guidance=(
             "Keep the singer facing the camera (frontal or gentle three-quarter angle) in a clear "
-            "open portrait; rest hands relaxed at the sides out of frame, and keep any handheld "
-            "props or microphones out of frame."
+            "open portrait; rest hands relaxed at the sides out of frame, and hold any "
+            "microphone or handheld prop low at chest height."
         ),
         lipsync_only=True,
     ),
