@@ -607,6 +607,71 @@ def test_infra_errors_never_trigger_lipsync_fallback_conversion(
 
 
 @pytest.mark.parametrize("max_concurrency", [1, 2])
+@pytest.mark.parametrize("lock_mode", ["reviewer_approved", "user_locked_type"])
+def test_creator_locked_infra_exhaustion_omits_spurious_suggested_rescue(
+    project: Project,
+    tmp_path: Path,
+    sample_png: bytes,
+    max_concurrency: int,
+    lock_mode: str,
+) -> None:
+    """Creator-locked infra exhaustions must not emit spurious conversion-blocked rescue hints."""
+    portrait = tmp_path / "portrait.png"
+    portrait.write_bytes(sample_png)
+
+    project.config.retry.max_attempts = 2
+    project.config.retry.lipsync_fallback = True
+    project.config.retry.lipsync_fallback_mode = "performance"
+    project.config.retry.keep_vision_passing_lipsync = False
+    project.config.retry.keep_still_on_video_fail = True
+
+    shot = _make_shot("s001", 0, 0.0, 3.0)
+    shot.video = AssetState(attempts_allowed=2)
+    _seed_passed_still(project, shot, sample_png)
+    if lock_mode == "reviewer_approved":
+        shot.still.reviewer_approved = True
+        shot.still.reviewer_approved_attempt = 1
+        shot.still.reviewer_approved_shot_type = ShotType.LIPSYNC
+    else:
+        shot.user_locked_type = True
+
+    manifest = _make_manifest([shot])
+    reference.lock_reference(project, manifest, portrait)
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png, mp4=b"video")
+    comfy = _FailingVideoComfy(
+        project.config.comfy,
+        fake.transport(),
+        video_errors=["HTTP 503 Service Unavailable: backend worker busy"],
+    )
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    pass_qc = QCReport(passed=True, score=0.92, checks=[])
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        QualityGates(
+            image=_ScriptedReportsGate([pass_qc]),
+            video=_ScriptedReportsGate([pass_qc]),
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=["s001"])
+
+    assert shot.type is ShotType.LIPSYNC
+    assert shot.fallback_from is None
+    assert shot.video.status is AssetStatus.EXHAUSTED
+    assert shot.video.suggested_rescue is None
+    assert shot.video.exhausted_reason is None
+    assert all(a.error is not None and a.qc is None for a in shot.video.attempts)
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
 def test_reviewer_reset_then_infra_errors_never_converts_using_stale_failed_clip(
     project: Project, tmp_path: Path, sample_png: bytes, max_concurrency: int
 ) -> None:
@@ -745,7 +810,7 @@ def test_advisory_lipsync_omits_fix_hint_and_never_leaks_into_prompt_rewrites(
     from mvdirector.config import ProjectConfig, RetryConfig
     from mvdirector.qc.lipsync import SyncMeasurement
     from mvdirector.qc.video import VideoQC
-    from mvdirector.retry import _is_prompt_failure_check
+    from mvdirector.retry import _is_prompt_failure_check, is_conditioning_or_structural_failure
 
     # 1. Producer check: VideoQC._lipsync_checks omits fix_hint when advisory (blocking=False)
     #    and attaches fix_hint when blocking=True.
@@ -948,6 +1013,34 @@ def test_advisory_lipsync_omits_fix_hint_and_never_leaks_into_prompt_rewrites(
         ),
     ):
         assert is_advisory_check(bad_check) is True
+
+    # Advisory checks carrying conditioning/structural wording or metrics must not preempt NEW_SEED.
+    advisory_conditioning = CheckResult(
+        name="vision_prop_drift",
+        status=CheckStatus.FAILED,
+        hard=False,
+        weight=0.0,
+        score=None,
+        detail="Duplicate hero prop contradicts plate geometry.",
+        fix_hint="Remove the duplicate hero prop.",
+        metrics={"conditioning_defect": 1.0},
+    )
+    advisory_cond_report = QCReport(
+        passed=False,
+        score=0.40,
+        checks=[real_defect, advisory_conditioning],
+    )
+    assert is_conditioning_or_structural_failure(advisory_cond_report, AssetKind.VIDEO) is False
+    shot.video.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt=shot.motion_prompt,
+            qc=advisory_cond_report,
+        )
+    ]
+    assert policy.preview_plan(shot, AssetKind.VIDEO).strategy is RetryStrategy.NEW_SEED
 
 
 @pytest.mark.parametrize("max_concurrency", [1, 2])
