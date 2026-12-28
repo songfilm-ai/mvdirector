@@ -18,7 +18,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 import httpx
 import numpy as np
@@ -153,6 +153,7 @@ class StillFaceReadiness:
     face_height_fraction: float = 0.0
 
 
+@runtime_checkable
 class StillFaceLandmarker(Protocol):
     """Protocol for single-image face landmark readiness inspection (mouth gap and head yaw)."""
 
