@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,8 @@ from PIL import Image, ImageOps
 from mvdirector.errors import ConfigError
 from mvdirector.generation.candidates import atomic_save_png
 from mvdirector.project import Project
+
+log = logging.getLogger(__name__)
 
 NEUTRAL_GREY_RGB: tuple[int, int, int] = (235, 235, 235)
 NEUTRAL_GREY_HEX: str = "#EBEBEB"
@@ -381,10 +384,15 @@ def resolve_conditioning_asset_path(project: Project, asset_path: Path) -> Path:
     validated = _validated_asset_and_cutout_paths(project.root, asset_path)
     if validated is None:
         return asset_path
-    _, cutout_path = validated
+    source_path, cutout_path = validated
     try:
-        if not cutout_path.is_symlink() and cutout_path.is_file():
-            return cutout_path
+        if cutout_path.is_symlink() or not cutout_path.is_file():
+            return asset_path
+        # A source replaced by any writer that did not call remove_derived_cutout (an API
+        # upload, a manual copy) must never be conditioned through its predecessor's cutout.
+        if cutout_path.stat().st_mtime_ns < source_path.stat().st_mtime_ns:
+            log.info("Ignoring stale derived cutout %s (older than its source)", cutout_path)
+            return asset_path
     except OSError:
         return asset_path
-    return asset_path
+    return cutout_path

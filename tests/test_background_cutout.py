@@ -506,3 +506,28 @@ def test_concurrent_derived_cutout_writes_and_null_byte_rejection(tmp_path: Path
             proj_dir / "assets" / "reference" / "bad\x00name.png",
             Image.new("RGB", (16, 16)),
         )
+
+
+def test_stale_cutout_is_ignored_after_source_replaced_out_of_band(tmp_path: Path) -> None:
+    """A source overwritten without remove_derived_cutout must not condition via the old cutout."""
+    import os
+
+    proj_dir = api.init_project(tmp_path / "stale_proj")
+    project = Project(proj_dir, ProjectConfig())
+    panel = proj_dir / "assets" / "reference" / "lead_base" / "lead_base_front.png"
+    panel.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (180, 50, 50)).save(panel)
+    saved = save_derived_cutout(proj_dir, panel, Image.new("RGBA", (64, 64), (180, 50, 50, 255)))
+    assert resolve_conditioning_asset_path(project, panel) == saved
+
+    # Another writer (an API upload, a manual copy) replaces the source after the cutout.
+    Image.new("RGB", (64, 64), (20, 90, 200)).save(panel)
+    cut_ns = saved.stat().st_mtime_ns
+    os.utime(panel, ns=(cut_ns + 1_000_000_000, cut_ns + 1_000_000_000))
+    assert resolve_conditioning_asset_path(project, panel) == panel
+
+    # Re-deriving the cutout after the new source makes it current again.
+    fresh = save_derived_cutout(proj_dir, panel, Image.new("RGBA", (64, 64), (20, 90, 200, 255)))
+    src_ns = panel.stat().st_mtime_ns
+    os.utime(fresh, ns=(src_ns + 1_000_000_000, src_ns + 1_000_000_000))
+    assert resolve_conditioning_asset_path(project, panel) == fresh
