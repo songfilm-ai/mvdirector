@@ -386,8 +386,12 @@ def test_shot_runner_prefers_derived_cutouts_and_lock_invalidates_stale(tmp_path
 
     prop_refs = runner._prop_paths(shot, for_qc=False)
     assert prop_refs == [("Vintage Guitar", prop_cutout)]
-    # QC lookup still sees the verbatim original prop plate.
+    # QC lookup and Vision QC extra references still see the verbatim original prop plate.
     assert runner._prop_paths(shot, for_qc=True) == [("Vintage Guitar", prop_plate)]
+    assert ("Prop: Vintage Guitar", prop_plate) in runner._extra_reference_images(
+        shot, prop_refs=prop_refs
+    )
+    assert ("Prop: Vintage Guitar", prop_plate) in runner._extra_reference_images(shot)
 
     still_refs = runner._collect_reference_paths(
         shot, template, None, require_primary_reference=True, prop_refs=prop_refs

@@ -7943,11 +7943,14 @@ class ShotRunner:
                     if sec_path.is_file():
                         label = sec_char.name or sec_id or "performer"
                         extras.append((f"Character: {label}", sec_path))
-        active_props = (
-            list(prop_refs)
-            if prop_refs is not None
-            else self._prop_paths(shot, suppress_retry_conflicts=True)
-        )
+        if prop_refs is not None:
+            qc_by_name = dict(self._prop_paths(shot, for_qc=True, suppress_retry_conflicts=False))
+            active_props = [
+                (prop_name, qc_by_name.get(prop_name, prop_path))
+                for prop_name, prop_path in prop_refs
+            ]
+        else:
+            active_props = self._prop_paths(shot, for_qc=True, suppress_retry_conflicts=True)
         for prop_name, prop_path in active_props:
             extras.append((f"Prop: {prop_name}", prop_path))
         referenced = {name for name, _ in active_props}
