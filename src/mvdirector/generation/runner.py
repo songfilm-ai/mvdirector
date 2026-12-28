@@ -55,6 +55,7 @@ from mvdirector.errors import (
 )
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
+from mvdirector.generation.cutout import resolve_conditioning_asset_path
 from mvdirector.generation.driving_retiming import retime_driving_video_for_shot
 from mvdirector.llm.base import CallTelemetry, collect_call_telemetry
 from mvdirector.models import (
@@ -3005,6 +3006,8 @@ class ShotRunner:
             path = self._project.path(prop.plate)
             if not path.is_file():
                 continue
+            if not for_qc:
+                path = resolve_conditioning_asset_path(self._project, path)
             terms = [
                 t
                 for t in dict.fromkeys(
@@ -5931,7 +5934,11 @@ class ShotRunner:
                     if require_primary_reference or candidate_front.is_file():
                         front_path = candidate_front
                         lead_ref_idx = len(refs)
-                        _append_ref("reference_image", "reference_image", front_path)
+                        _append_ref(
+                            "reference_image",
+                            "reference_image",
+                            resolve_conditioning_asset_path(self._project, front_path),
+                        )
 
             visible = list(visible_chars)
             if len(visible) > MAX_SIMULTANEOUS_MEMBERS:
@@ -5976,7 +5983,11 @@ class ShotRunner:
                             candidate = self._project.path(sec_panel)
                             if candidate.is_file():
                                 sec_path = candidate
-                                _append_ref(param, param, sec_path)
+                                _append_ref(
+                                    param,
+                                    param,
+                                    resolve_conditioning_asset_path(self._project, sec_path),
+                                )
                     secondary_bound.append((idx, sec_ref, sec_path))
 
             # --- Tier 2: Set plate ---
@@ -6053,7 +6064,11 @@ class ShotRunner:
                             front_path is not None and panel_path.resolve() == front_path.resolve()
                         )
                         if panel_path.is_file() and not same_as_primary:
-                            _append_face_ref(param, param, panel_path)
+                            _append_face_ref(
+                                param,
+                                param,
+                                resolve_conditioning_asset_path(self._project, panel_path),
+                            )
                             if name == "face":
                                 has_face_ref = True
 
@@ -6081,7 +6096,9 @@ class ShotRunner:
                             p_param, _, p_path = refs[lead_ref_idx]
                             refs[lead_ref_idx] = (p_param, "reference_face", p_path)
                         _append_face_ref(
-                            "reference_image_2", "reference_image", wardrobe_front_path
+                            "reference_image_2",
+                            "reference_image",
+                            resolve_conditioning_asset_path(self._project, wardrobe_front_path),
                         )
                 elif not has_face_ref:
                     face = reference.panel("face")
@@ -6091,7 +6108,11 @@ class ShotRunner:
                             front_path is not None and face_path.resolve() == front_path.resolve()
                         )
                         if not same_as_front and face_path.is_file():
-                            _append_face_ref("reference_image_2", "reference_face", face_path)
+                            _append_face_ref(
+                                "reference_image_2",
+                                "reference_face",
+                                resolve_conditioning_asset_path(self._project, face_path),
+                            )
 
             for idx, sec_ref, sec_path in secondary_bound:
                 face_param = f"reference_image_{idx}_face"
@@ -6113,7 +6134,11 @@ class ShotRunner:
                             sec_path is not None and sec_face_path.resolve() == sec_path.resolve()
                         )
                         if not same_as_primary and sec_face_path.is_file():
-                            _append_face_ref(face_param, face_param, sec_face_path)
+                            _append_face_ref(
+                                face_param,
+                                face_param,
+                                resolve_conditioning_asset_path(self._project, sec_face_path),
+                            )
         else:
             if not set_first:
                 _append_set_plate()
@@ -6268,7 +6293,11 @@ class ShotRunner:
                                 semantic_role = (
                                     "reference_image" if idx == 1 else f"reference_image_{idx}"
                                 )
-                                _append_ref(slot, semantic_role, cand)
+                                _append_ref(
+                                    slot,
+                                    semantic_role,
+                                    resolve_conditioning_asset_path(self._project, cand),
+                                )
                                 body_path = cand
                                 break
                 bound_char_bodies.append((idx, ref_set, body_path))
@@ -6313,7 +6342,11 @@ class ShotRunner:
                 face_path = self._project.path(face_rel)
                 same_as_body = body_path is not None and face_path.resolve() == body_path.resolve()
                 if face_path.is_file() and not same_as_body:
-                    _append_ref(face_param, face_param, face_path)
+                    _append_ref(
+                        face_param,
+                        face_param,
+                        resolve_conditioning_asset_path(self._project, face_path),
+                    )
 
         return template.order_reference_triples(refs), bound_prop_names
 
@@ -7919,11 +7952,14 @@ class ShotRunner:
                     if sec_path.is_file():
                         label = sec_char.name or sec_id or "performer"
                         extras.append((f"Character: {label}", sec_path))
-        active_props = (
-            list(prop_refs)
-            if prop_refs is not None
-            else self._prop_paths(shot, suppress_retry_conflicts=True)
-        )
+        if prop_refs is not None:
+            qc_by_name = dict(self._prop_paths(shot, for_qc=True, suppress_retry_conflicts=False))
+            active_props = [
+                (prop_name, qc_by_name.get(prop_name, prop_path))
+                for prop_name, prop_path in prop_refs
+            ]
+        else:
+            active_props = self._prop_paths(shot, for_qc=True, suppress_retry_conflicts=True)
         for prop_name, prop_path in active_props:
             extras.append((f"Prop: {prop_name}", prop_path))
         referenced = {name for name, _ in active_props}

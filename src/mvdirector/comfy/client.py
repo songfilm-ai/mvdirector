@@ -11,6 +11,7 @@ Polling ``/history`` is used instead of the websocket because it survives proxie
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import inspect
 import json
@@ -25,7 +26,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -536,6 +537,60 @@ def _json_dict(response: httpx.Response, label: str) -> dict[str, Any]:
     return data
 
 
+def node_input_names(object_info: Mapping[str, Any], class_type: str) -> frozenset[str]:
+    """Return declared required and optional input names for ``class_type`` in ``/object_info``."""
+    if not isinstance(object_info, Mapping) or not class_type:
+        return frozenset()
+    meta = object_info.get(class_type)
+    if not isinstance(meta, Mapping):
+        return frozenset()
+    spec_groups = meta.get("input")
+    if not isinstance(spec_groups, Mapping):
+        return frozenset()
+    names: set[str] = set()
+    for grp in ("required", "optional"):
+        section = spec_groups.get(grp)
+        if isinstance(section, Mapping):
+            names.update(str(k) for k in section)
+    return frozenset(names)
+
+
+def node_accepts_input(object_info: Mapping[str, Any], class_type: str, input_name: str) -> bool:
+    """Return ``True`` when ``class_type`` in ``object_info`` declares ``input_name``."""
+    return bool(input_name) and input_name in node_input_names(object_info, class_type)
+
+
+def prune_unsupported_node_inputs(
+    graph: Mapping[str, Any],
+    object_info: Mapping[str, Any],
+    *,
+    optional_inputs: Mapping[str, Sequence[str]],
+) -> dict[str, Any]:
+    """Return a copy of ``graph`` stripping optional node inputs absent from ``object_info``.
+
+    Allows workflows targeting newer ComfyUI versions to stay compatible with older workers
+    without hard-coding version numbers or model-specific logic.
+    """
+    pruned: dict[str, Any] = copy.deepcopy(dict(graph))
+    for node in pruned.values():
+        if not isinstance(node, dict):
+            continue
+        ctype = str(node.get("class_type", ""))
+        candidates = optional_inputs.get(ctype)
+        if not candidates:
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        supported = node_input_names(object_info, ctype)
+        if not supported:
+            continue
+        for field_name in candidates:
+            if field_name in inputs and field_name not in supported:
+                del inputs[field_name]
+    return pruned
+
+
 _REAL_TIME_SLEEP = time.sleep
 
 
@@ -682,6 +737,17 @@ class ComfyClient:
         else:
             endpoint = "/object_info"
         return _json_dict(self._request("GET", endpoint), f"GET {endpoint}")
+
+    def node_supports_input(
+        self,
+        class_type: str,
+        input_name: str,
+        *,
+        object_info: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Return ``True`` when ``/object_info`` declares ``input_name`` on ``class_type``."""
+        info = self.object_info(class_type) if object_info is None else object_info
+        return node_accepts_input(info, class_type, input_name)
 
     def validate_graph_live(
         self,
