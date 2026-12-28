@@ -840,6 +840,16 @@ def render_device_transition_frames(
     return out
 
 
+def _cut_frame_index(cut_sec: float, window_start: float, fps: float, frame_count: int) -> int:
+    """Index of the first incoming frame in a decoded window, from the real cut time.
+
+    The window is centred on the cut only when it was not clamped (by t=0 or a previous
+    transition), so the split must come from ``cut_sec``, not ``frame_count // 2``.
+    """
+    idx = int(round((cut_sec - window_start) * fps))
+    return max(1, min(frame_count - 1, idx))
+
+
 def apply_timeline_device_transitions(
     input_video: Path, output_video: Path, timeline: Timeline
 ) -> Path:
@@ -853,7 +863,7 @@ def apply_timeline_device_transitions(
         dur = max(0.12, min(4.0, float(tr.duration_seconds) or 0.5))
         st = max(0.0, float(clip.start) - dur * 0.5)
         inten = _num((tr.params or {}).get("intensity"), 0.85, 0.1, 1.0)
-        specs.append((st, st + dur, tr.kind, inten, tr.params or {}))
+        specs.append((st, st + dur, tr.kind, inten, tr.params or {}, float(clip.start)))
         if len(specs) >= _MAX_TR:
             break
     if not specs or duration <= 0.05:
@@ -865,9 +875,11 @@ def apply_timeline_device_transitions(
         inputs = [*_FILE_IN, _safe_path(input_video)]
         graph: list[str] = []
         cur, idx_in, prev_en = "0:v", 1, 0.0
-        for idx, (rst, ren, kind, inten, params) in enumerate(sorted(specs, key=lambda x: x[0])):
+        for idx, (rst, ren, kind, inten, params, cut) in enumerate(
+            sorted(specs, key=lambda x: x[0])
+        ):
             st, en = max(prev_en, min(duration - 0.08, rst)), min(duration, ren)
-            if en - st < 0.08:
+            if en - st < 0.08 or not st < cut < en:
                 continue
             prev_en, sdur = en, en - st
             mf = min(_MAX_TR_FRAMES, max(2, int(round(sdur * ffps))))
@@ -883,7 +895,7 @@ def apply_timeline_device_transitions(
             if cnt < 2:
                 continue
             seg = np.frombuffer(dec.stdout[: cnt * fb], dtype=np.uint8).reshape((cnt, fh, fw, 3))
-            mid = max(1, cnt // 2)
+            mid = _cut_frame_index(cut, st, ffps, cnt)
             out_a = np.concatenate([seg[:mid], np.repeat(seg[mid - 1 : mid], cnt - mid, axis=0)])
             inc_b = np.concatenate([np.repeat(seg[mid : mid + 1], mid, axis=0), seg[mid:]])
             tr_p = {**params, "start_sec": st, "end_sec": en}

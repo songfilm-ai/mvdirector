@@ -636,3 +636,18 @@ def test_overlay_eval_preserves_declarative_clock_span_and_empty_input_guards(
     empty_b = np.empty((0, 32, 32, 3), dtype=np.uint8)
     res = render_device_transition_frames(out_a, empty_b, kind="grid_tile_flip")
     assert res.shape == out_a.shape and np.array_equal(res, out_a)
+
+
+def test_device_transition_split_follows_real_cut_when_window_is_clamped() -> None:
+    from mvdirector.framing_post import _cut_frame_index
+
+    # Unclamped window centred on the cut: split in the middle.
+    assert _cut_frame_index(10.0, 9.75, 24.0, 12) == 6
+    # Cut at 0.1 s with a 0.5 s transition: window clamped to start at 0.0.
+    # The incoming clip begins ~2 frames in, not at frame 6.
+    assert _cut_frame_index(0.1, 0.0, 24.0, 12) == 2
+    # Window pushed right by a previous transition: the cut is early in the window.
+    assert _cut_frame_index(5.0, 4.95, 24.0, 12) == 1
+    # Always leaves at least one outgoing and one incoming frame.
+    assert _cut_frame_index(9.0, 9.0, 24.0, 12) == 1
+    assert _cut_frame_index(20.0, 9.0, 24.0, 12) == 11
