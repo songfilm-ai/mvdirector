@@ -1121,6 +1121,136 @@ def _apply_upscaled_sources(
     return resolved
 
 
+def _last_vocal_end_seconds(analysis: Analysis) -> float:
+    """Latest finite vocal/lyric/word timestamp in ``analysis`` (0.0 if instrumental)."""
+    word_spans = analysis.cut_features.word_spans if analysis.cut_features is not None else ()
+    vocal_ends = [
+        float(sp.end)
+        for sp in (*analysis.vocal_windows, *analysis.vocal_turns, *word_spans)
+        if math.isfinite(sp.start) and math.isfinite(sp.end) and sp.end > sp.start
+    ] + [
+        float(ln.end)
+        for ln in analysis.lyric_lines
+        if ln.start is not None
+        and ln.end is not None
+        and math.isfinite(ln.start)
+        and math.isfinite(ln.end)
+        and ln.end > ln.start
+        and ln.text.strip()
+    ]
+    return max(vocal_ends, default=0.0)
+
+
+def resolve_hit_aligned_end_seconds(
+    analysis: Analysis | None,
+    planned_duration: float,
+    *,
+    min_trim_seconds: float = 0.5,
+    vocal_tail_clearance: float = 0.35,
+) -> float | None:
+    """Resolve a hit-aligned ending timestamp for songs with a decaying non-vocal outro tail."""
+    if (
+        analysis is None
+        or analysis.cut_features is None
+        or analysis.cut_features.tail_start is None
+        or not math.isfinite(planned_duration)
+        or planned_duration <= 0.5
+    ):
+        return None
+    tail_start = float(analysis.cut_features.tail_start)
+    if not math.isfinite(tail_start) or tail_start <= 0.0 or tail_start >= planned_duration:
+        return None
+
+    last_vocal = _last_vocal_end_seconds(analysis)
+    min_safe = (last_vocal + max(0.0, vocal_tail_clearance)) if last_vocal > 0.0 else 0.0
+    if min_safe >= planned_duration - min_trim_seconds + 1e-6:
+        return None
+
+    cf = analysis.cut_features
+    floor_t = max(tail_start - 0.1, min_safe)
+    beats = [
+        (idx, float(b))
+        for idx, b in enumerate(analysis.beats)
+        if math.isfinite(b) and floor_t <= float(b) < planned_duration
+    ]
+    cadences = [float(c) for c in cf.cadences if math.isfinite(c)]
+    strong = [
+        b
+        for idx, b in beats
+        if (
+            idx < len(cf.beat_strength)
+            and math.isfinite(cf.beat_strength[idx])
+            and cf.beat_strength[idx] >= 0.35
+        )
+        or (
+            idx < len(cf.beat_crash)
+            and math.isfinite(cf.beat_crash[idx])
+            and cf.beat_crash[idx] >= 0.35
+        )
+        or any(abs(b - c) <= 0.15 for c in cadences)
+    ]
+    if strong:
+        target = max(strong)
+    else:
+        tail_beats = [b for _, b in beats if b >= max(tail_start, min_safe) - 1e-3]
+        target = tail_beats[0] if tail_beats else max(tail_start, min_safe)
+
+    target = max(target, min_safe)
+    if target < 0.5 or (planned_duration - target) < min_trim_seconds - 1e-6:
+        return None
+    return round(target, 4)
+
+
+def _apply_hit_aligned_ending(
+    active_plans: Sequence[ClipPlan],
+    analysis: Analysis | None,
+    timeline_rate: Fraction,
+    *,
+    enabled: bool = True,
+) -> tuple[list[ClipPlan], int]:
+    """Trim trailing dead outro frames to land cleanly on the song's final musical hit."""
+    plans = list(active_plans)
+    total_frames = sum(p.frames for p in plans)
+    if not enabled or not plans or analysis is None or total_frames <= 1:
+        return plans, 0
+    planned_dur = float(Fraction(total_frames, 1) / timeline_rate)
+    target_end = resolve_hit_aligned_end_seconds(analysis, planned_dur)
+    if target_end is None:
+        return plans, 0
+    target_frames = seconds_to_frames(target_end, timeline_rate)
+    if target_frames <= 0 or target_frames >= total_frames:
+        return plans, 0
+
+    min_tail_frames = max(2, round(0.25 * float(timeline_rate)))
+    last_vocal = _last_vocal_end_seconds(analysis)
+    min_safe = (last_vocal + 0.35) if last_vocal > 0.0 else 0.0
+    trimmed: list[ClipPlan] = []
+    remaining = target_frames
+    for plan in plans:
+        if remaining <= 0:
+            break
+        if plan.frames <= remaining:
+            trimmed.append(plan)
+            remaining -= plan.frames
+        else:
+            if trimmed and remaining < min_tail_frames:
+                prev_dur = float(Fraction(sum(p.frames for p in trimmed), 1) / timeline_rate)
+                if prev_dur >= max(0.5, min_safe):
+                    break
+            trimmed.append(replace(plan, frames=remaining))
+            break
+    trimmed_frames = total_frames - sum(p.frames for p in trimmed)
+    if not trimmed or trimmed_frames <= 0:
+        return plans, 0
+    log.info(
+        "Hit-aligned ending trimmed %d trailing outro frame(s) (%.2fs -> %.2fs)",
+        trimmed_frames,
+        planned_dur,
+        float(Fraction(sum(p.frames for p in trimmed), 1) / timeline_rate),
+    )
+    return trimmed, trimmed_frames
+
+
 def _apply_mix_tail_extension(
     active_plans: Sequence[ClipPlan],
     mix: Path | None,
@@ -1353,7 +1483,14 @@ def plan_upscale_windows(
         candidate_mix = project.input_path(project.config.inputs.mix, "mix")
         if candidate_mix.is_file():
             mix_path = candidate_mix
-    active_plans, _, _ = _apply_mix_tail_extension(active_plans, mix_path, timeline_rate)
+    active_plans, hit_trimmed_frames = _apply_hit_aligned_ending(
+        active_plans,
+        analysis,
+        timeline_rate,
+        enabled=video_cfg.hit_aligned_ending,
+    )
+    if hit_trimmed_frames == 0:
+        active_plans, _, _ = _apply_mix_tail_extension(active_plans, mix_path, timeline_rate)
     overlaps = _compute_xfade_overlaps(
         active_plans,
         video_cfg,
@@ -2769,11 +2906,27 @@ def _measure_true_peak_dbtp(audio_path: Path, *, ffmpeg_threads: int | None = No
     return val if math.isfinite(val) else None
 
 
+def _audio_trim_fade_filter(trim_end_seconds: float | None) -> str | None:
+    """Build a click-free ``atrim`` + micro-``afade`` audio filter for hit-aligned ending cuts."""
+    if (
+        trim_end_seconds is None
+        or isinstance(trim_end_seconds, bool)
+        or not math.isfinite(trim_end_seconds)
+        or trim_end_seconds <= 0.05
+    ):
+        return None
+    end_s = float(trim_end_seconds)
+    fade_d = min(0.08, max(0.02, end_s * 0.2))
+    fade_st = max(0.0, end_s - fade_d)
+    return f"atrim=0:{end_s:.6f},afade=t=out:st={fade_st:.6f}:d={fade_d:.6f}"
+
+
 def _encode_aac_from_source(
     source_audio: Path,
     dst_m4a: Path,
     *,
     gain_db: float | None = None,
+    trim_end_seconds: float | None = None,
     ffmpeg_threads: int | None = None,
 ) -> Path:
     """Encode original PCM/master audio directly to AAC 320k with optional fixed linear gain."""
@@ -2795,8 +2948,13 @@ def _encode_aac_from_source(
         "-map_metadata",
         "-1",
     ]
+    af_parts: list[str] = []
     if gain_db is not None and math.isfinite(gain_db) and gain_db < 0.0:
-        cmd.extend(["-af", f"volume={gain_db:.3f}dB"])
+        af_parts.append(f"volume={gain_db:.3f}dB")
+    if trim_af := _audio_trim_fade_filter(trim_end_seconds):
+        af_parts.append(trim_af)
+    if af_parts:
+        cmd.extend(["-af", ",".join(af_parts)])
     cmd.extend([*thread_args, "-c:a", "aac", "-b:a", "320k", str(dst_m4a.resolve())])
     media.run(cmd)
     return dst_m4a
@@ -2808,6 +2966,7 @@ def _encode_guarded_aac(
     *,
     max_true_peak_dbtp: float = _TRUE_PEAK_CEILING_DBTP,
     target_dbtp: float = _TRUE_PEAK_TARGET_DBTP,
+    trim_end_seconds: float | None = None,
     ffmpeg_threads: int | None = None,
 ) -> Path:
     """Encode ``mux_audio`` to AAC 320k and keep post-encode true peak <= ``max_true_peak_dbtp``.
@@ -2817,19 +2976,28 @@ def _encode_guarded_aac(
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     thread_kw = {"ffmpeg_threads": ffmpeg_threads} if ffmpeg_threads is not None else {}
-    pass0 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass0.m4a", **thread_kw)
+
+    def _encode(dst: Path, *, gain_db: float | None = None) -> Path:
+        if trim_end_seconds is not None:
+            return _encode_aac_from_source(
+                mux_audio,
+                dst,
+                gain_db=gain_db,
+                trim_end_seconds=trim_end_seconds,
+                **thread_kw,
+            )
+        if gain_db is not None:
+            return _encode_aac_from_source(mux_audio, dst, gain_db=gain_db, **thread_kw)
+        return _encode_aac_from_source(mux_audio, dst, **thread_kw)
+
+    pass0 = _encode(work_dir / "mix_aac_pass0.m4a")
     tp0 = _measure_true_peak_dbtp(pass0, **thread_kw)
     if tp0 is None or tp0 <= max_true_peak_dbtp:
         return pass0
 
     # Pass 1 trim directly from original PCM source: -(tp0 - target_dbtp), e.g. +0.2 -> -1.4 dB
     gain1 = min(-0.1, -(tp0 - target_dbtp))
-    pass1 = _encode_aac_from_source(
-        mux_audio,
-        work_dir / "mix_aac_pass1.m4a",
-        gain_db=gain1,
-        **thread_kw,
-    )
+    pass1 = _encode(work_dir / "mix_aac_pass1.m4a", gain_db=gain1)
     tp1 = _measure_true_peak_dbtp(pass1, **thread_kw)
     if tp1 is None or tp1 <= max_true_peak_dbtp:
         if tp1 is None:
@@ -2850,12 +3018,7 @@ def _encode_guarded_aac(
     # Pass 2 bounded corrective trim (still from original PCM source)
     extra_trim = max(_TRUE_PEAK_PASS2_MIN_TRIM_DB, tp1 - target_dbtp)
     gain2 = gain1 - extra_trim
-    pass2 = _encode_aac_from_source(
-        mux_audio,
-        work_dir / "mix_aac_pass2.m4a",
-        gain_db=gain2,
-        **thread_kw,
-    )
+    pass2 = _encode(work_dir / "mix_aac_pass2.m4a", gain_db=gain2)
     tp2 = _measure_true_peak_dbtp(pass2, **thread_kw)
     if tp2 is not None and tp2 > max_true_peak_dbtp:
         log.warning(
@@ -2897,6 +3060,7 @@ class ResolvedAssemblyPlan:
     mix_path: Path | None
     analysis: Analysis | None
     assembly_tempo: float | None = None
+    hit_trimmed_frames: int = 0
 
 
 def resolve_assembly_plan(
@@ -2971,9 +3135,28 @@ def resolve_assembly_plan(
     active_plans = [p for p in plans if p.frames > 0]
     if not active_plans:
         raise MVDError("No shots with frames to assemble.")
-    active_plans, extra_tail_frames, mix_duration = _apply_mix_tail_extension(
-        active_plans, mix, timeline_rate
+    active_plans, hit_trimmed_frames = _apply_hit_aligned_ending(
+        active_plans,
+        resolved_analysis,
+        timeline_rate,
+        enabled=video_cfg.hit_aligned_ending,
     )
+    if hit_trimmed_frames > 0:
+        extra_tail_frames = 0
+        mix_duration = None
+        if mix is not None:
+            with suppress(MVDError, OSError, AttributeError):
+                mix_info = media.probe(mix) if mix.is_file() and mix.stat().st_size >= 64 else None
+                if (
+                    mix_info is not None
+                    and mix_info.duration > 0.0
+                    and math.isfinite(mix_info.duration)
+                ):
+                    mix_duration = mix_info.duration
+    else:
+        active_plans, extra_tail_frames, mix_duration = _apply_mix_tail_extension(
+            active_plans, mix, timeline_rate
+        )
     if not draft:
         active_plans = _apply_upscaled_sources(active_plans, project, manifest, timeline_rate)
     overlaps = _compute_xfade_overlaps(
@@ -2994,6 +3177,7 @@ def resolve_assembly_plan(
         mix_path=mix,
         analysis=resolved_analysis,
         assembly_tempo=assembly_tempo,
+        hit_trimmed_frames=hit_trimmed_frames,
     )
 
 
@@ -3504,7 +3688,8 @@ def assemble(
         os.close(fd_out)
         out_part = Path(out_tmp)
         final_video_dur = float(Fraction(sum(p.frames for p in active_plans), 1) / timeline_rate)
-        use_shortest = not (
+        hit_trimmed = resolved.hit_trimmed_frames > 0
+        use_shortest = hit_trimmed or not (
             extra_tail_frames > 0
             or (mix_duration is not None and abs(final_video_dur - mix_duration) <= 0.25)
         )
@@ -3512,8 +3697,15 @@ def assemble(
             audio_input = mux_audio
             audio_codec_args = ["-c:a", "aac", "-b:a", "320k"]
             if video_cfg.audio_true_peak_guard:
-                audio_input = _encode_guarded_aac(mux_audio, work, **thread_kw)
+                audio_input = _encode_guarded_aac(
+                    mux_audio,
+                    work,
+                    trim_end_seconds=final_video_dur if hit_trimmed else None,
+                    **thread_kw,
+                )
                 audio_codec_args = ["-c:a", "copy"]
+            elif hit_trimmed and (trim_af := _audio_trim_fade_filter(final_video_dur)):
+                audio_codec_args = ["-af", trim_af, "-c:a", "aac", "-b:a", "320k"]
             mux_cmd = [
                 "ffmpeg",
                 "-y",

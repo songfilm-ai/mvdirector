@@ -144,6 +144,34 @@ _LIPSYNC_FRAMINGS = [Framing.CLOSE_UP, Framing.MEDIUM_CLOSE]
 # Most cutaways in a row before the singer has to come back.
 _MAX_CUTAWAY_RUN = 2
 _SHARE_EPS = 1e-9
+# Viewer-retention pacing deadlines & cutaway caps (non-VISUAL character-led videos).
+OPENING_FACE_DEADLINE_SECONDS = 5.0
+OPENING_VOCAL_DEADLINE_SECONDS = 10.0
+PRE_CHORUS_CUTAWAY_MAX_SECONDS = 2.5
+_PRE_CHORUS_CUTAWAY_MIN_SECONDS = 1.5
+_PRE_CHORUS_FALLBACK_MAX_SECONDS = 30.0
+_PRE_CHORUS_FALLBACK_SHARE = 0.35
+_FACELESS_OPENING_PHRASES: frozenset[str] = frozenset(
+    {
+        "title card",
+        "opening title",
+        "text overlay",
+        "abstract pattern",
+        "abstract shapes",
+        "abstract void",
+        "abstract glow",
+        "abstract light",
+        "abstract texture",
+        "abstract wave",
+        "abstract waves",
+        "empty void",
+        "empty screen",
+        "empty black",
+        "empty darkness",
+        "solid black",
+        "fade from black",
+    }
+)
 # Shot scale for shots with no singing to frame, by pace: the closer the lens, the faster it feels.
 _PACE_FRAMING = {"calm": Framing.WIDE, "moderate": Framing.MEDIUM, "high": Framing.MEDIUM_CLOSE}
 _PACE_MOTION = {
@@ -1694,6 +1722,12 @@ def direct_manifest_shots(
             manifest.shots,
             allow_action_performance=allow_action_perf,
         )
+        vocal_onset = _first_vocal_onset_seconds(analysis, manifest.shots)
+        protect_opening_before = (
+            OPENING_VOCAL_DEADLINE_SECONDS
+            if (vocal_onset is not None and vocal_onset < OPENING_VOCAL_DEADLINE_SECONDS)
+            else None
+        )
         _thin_lipsync(
             manifest.shots,
             effective_max_share,
@@ -1703,6 +1737,7 @@ def direct_manifest_shots(
             allow_action_performance=allow_action_perf,
             verse_min_share=verse_min_share,
             max_broll_share=config.planning.max_broll_share,
+            protect_opening_before=protect_opening_before,
         )
     if config.video.multi_take_coverage:
         before_cov = len(manifest.shots)
@@ -2737,6 +2772,7 @@ def _thin_lipsync(
     allow_action_performance: bool = False,
     verse_min_share: float = 0.0,
     max_broll_share: float | None = None,
+    protect_opening_before: float | None = None,
 ) -> None:
     """Turn excess sung shots into cutaways or narrative action until singing fits ``max_share``.
 
@@ -2757,6 +2793,20 @@ def _thin_lipsync(
         return
 
     last_sung = indexed_sung[-1][1]
+    protected_opening: Shot | None = None
+    if protect_opening_before is not None and protect_opening_before > 0.0 and max_share > 0.0:
+        opening_sung = [s for _, s in indexed_sung if s.start < protect_opening_before - 1e-6]
+        if opening_sung:
+            lyric_opening = [s for s in opening_sung if (s.lyrics or "").strip()]
+            pool = lyric_opening or opening_sung
+            protected_opening = min(
+                pool,
+                key=lambda s: (
+                    0 if s.start < OPENING_FACE_DEADLINE_SECONDS else 1,
+                    s.start,
+                    s.index,
+                ),
+            )
     # In a duet every singer keeps at least half of their sung shots on camera, so one singer's
     # verse is never turned into cutaways wholesale. A solo song has no such floor, and untagged
     # or shared sections (singer is None) are never treated as a singer.
@@ -2841,6 +2891,7 @@ def _thin_lipsync(
                     )
                     if (
                         cand is not last_sung
+                        and cand is not protected_opening
                         and not cand.user_locked_type
                         and not violates_singer
                         and not violates_block
@@ -2887,6 +2938,7 @@ def _thin_lipsync(
             for i, s in indexed_sung
             if s.type is ShotType.LIPSYNC
             and s is not last_sung
+            and s is not protected_opening
             and not s.user_locked_type
             and not _is_chorus_drop_position(shots, i)
             and (not _is_hook_section(s.section) or _is_empty_hook_tail(i, s))
@@ -4925,6 +4977,591 @@ def _shorten_overlong_static_inserts(
             s.index = idx
         manifest.shots = new_shots
     return adjusted
+
+
+def _first_vocal_onset_seconds(
+    analysis: Analysis | None,
+    shots: Sequence[Shot] = (),
+) -> float | None:
+    """Earliest genuine vocal onset (seconds), or ``None`` for instrumental tracks."""
+    if analysis is None:
+        starts = [
+            float(s.start)
+            for s in shots
+            if (s.type is ShotType.LIPSYNC or (s.lyrics or "").strip()) and math.isfinite(s.start)
+        ]
+        return min(starts) if starts else None
+
+    def _valid_span_starts(spans: Sequence[Any], min_dur: float = 0.0) -> list[float]:
+        return [
+            float(sp.start)
+            for sp in spans
+            if math.isfinite(sp.start) and math.isfinite(sp.end) and sp.end - sp.start > min_dur
+        ]
+
+    wins = _valid_span_starts(analysis.vocal_windows, 0.149) or _valid_span_starts(
+        analysis.vocal_windows
+    )
+    turns = _valid_span_starts(analysis.vocal_turns)
+    timed_lines = [
+        (float(ln.start), float(ln.end), ln.timing_source)
+        for ln in analysis.lyric_lines
+        if ln.start is not None
+        and ln.end is not None
+        and math.isfinite(ln.start)
+        and math.isfinite(ln.end)
+        and ln.end > ln.start
+        and ln.text.strip()
+    ]
+    aligned = [
+        st
+        for st, en, src in timed_lines
+        if src in ("aligned", "manual")
+        and (
+            not analysis.vocal_windows or _span_overlap_total(analysis.vocal_windows, st, en) > 0.0
+        )
+    ]
+    candidates = [*wins, *turns, *aligned] or [st for st, _, _ in timed_lines]
+    return min(candidates) if candidates else None
+
+
+def _extract_section_entry(sec: object) -> tuple[float | None, str | None]:
+    """Extract ``(start_sec, label)`` from a dict, tuple, or object section entry."""
+    if isinstance(sec, Mapping):
+        raw_st, raw_lbl = (
+            sec.get("start"),
+            sec.get("label") or sec.get("name") or sec.get("section"),
+        )
+    elif isinstance(sec, (tuple, list)) and len(sec) >= 2:
+        raw_st, raw_lbl = (sec[0], sec[1]) if isinstance(sec[0], (int, float)) else (sec[1], sec[0])
+    else:
+        raw_st = getattr(sec, "start", None)
+        raw_lbl = (
+            getattr(sec, "label", None)
+            or getattr(sec, "name", None)
+            or getattr(sec, "section", None)
+        )
+    st = (
+        float(raw_st)
+        if isinstance(raw_st, (int, float))
+        and not isinstance(raw_st, bool)
+        and math.isfinite(raw_st)
+        else None
+    )
+    return st, (raw_lbl if isinstance(raw_lbl, str) and raw_lbl.strip() else None)
+
+
+def _first_chorus_start_seconds(
+    analysis: Analysis | None,
+    shots: Sequence[Shot] = (),
+) -> float | None:
+    """Earliest chorus/hook start time (seconds), with a clean fallback when no chorus exists."""
+    chorus_times: list[float] = []
+    if analysis is not None:
+        raw_sections = getattr(analysis, "sections", None)
+        if isinstance(raw_sections, Sequence) and not isinstance(raw_sections, (str, bytes)):
+            for sec in raw_sections:
+                st, lbl = _extract_section_entry(sec)
+                if st is not None and st >= 0.0 and lbl and is_hook_section(lbl):
+                    chorus_times.append(st)
+        chorus_times.extend(
+            float(t)
+            for t, lbl in section_timeline(analysis)
+            if math.isfinite(t) and t >= 0.0 and is_hook_section(lbl)
+        )
+    chorus_times.extend(
+        float(s.start)
+        for s in shots
+        if s.start >= 0.0 and math.isfinite(s.start) and is_hook_section(s.section)
+    )
+    if chorus_times:
+        return min(chorus_times)
+
+    duration = (
+        float(analysis.duration)
+        if (analysis is not None and math.isfinite(analysis.duration) and analysis.duration > 0.0)
+        else max((float(s.end) for s in shots if math.isfinite(s.end)), default=0.0)
+    )
+    if duration <= 0.0:
+        return None
+    first_lift = (
+        analysis.cues.first_lift if (analysis is not None and analysis.cues is not None) else None
+    )
+    if (
+        first_lift is not None
+        and math.isfinite(first_lift)
+        and 0.0 < first_lift <= min(45.0, duration * 0.6)
+    ):
+        return float(first_lift)
+    return round(min(_PRE_CHORUS_FALLBACK_MAX_SECONDS, duration * _PRE_CHORUS_FALLBACK_SHARE), 3)
+
+
+_NON_VISIBLE_FACE_MODES = frozenset(
+    {
+        FaceVisibilityMode.NONE,
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.HANDS_DETAIL,
+    }
+)
+
+
+def _has_faceless_opening_text(text: str | None) -> bool:
+    """True when ``text`` describes a faceless title-card, abstract, or black-frame opening."""
+    tokens = _alnum_tokens(text)
+    if not tokens:
+        return False
+    normalized = f" {' '.join(tokens)} "
+    return any(f" {phrase} " in normalized for phrase in _FACELESS_OPENING_PHRASES)
+
+
+def _shot_shows_visible_face(shot: Shot) -> bool:
+    """True when ``shot`` presents a readable artist/character face on camera."""
+    if not shot.type.shows_singer:
+        return False
+    if shot.spec is not None:
+        if shot.spec.face_visibility in _NON_VISIBLE_FACE_MODES:
+            return False
+        scene = f"{shot.spec.still_scene} {shot.still_prompt}".strip()
+        return not (_has_faceless_opening_text(scene) or prompts.is_face_obscured_prompt(scene))
+    prompt = (shot.still_prompt or "").strip()
+    if not prompt:
+        return True
+    if prompts.is_face_obscured_prompt(prompt) or _has_faceless_opening_text(prompt):
+        return False
+    return parse_face_visibility(prompt) not in _NON_VISIBLE_FACE_MODES
+
+
+def _ensure_shot_character_binding(
+    shot: Shot, manifest: Manifest, *, singers: Sequence[str] | None = None
+) -> None:
+    """Ensure a character-led shot has valid primary character, characters, and wardrobe."""
+    if not manifest.characters:
+        if not shot.wardrobe and manifest.character.wardrobe_ids:
+            shot.wardrobe = manifest.character.wardrobe_ids[0]
+        shot.singers = []
+        return
+    resolved = [cid for cid in (singers or ()) if cid in manifest.characters]
+    primary = (
+        resolved[0]
+        if resolved
+        else (
+            shot.character
+            if shot.character in manifest.characters
+            else manifest.primary_character_id()
+        )
+    )
+    if primary is not None:
+        shot.character = primary
+        shot.characters = list(dict.fromkeys([primary, *resolved, *shot.characters]))
+        if not shot.wardrobe and manifest.characters[primary].wardrobe_ids:
+            shot.wardrobe = manifest.characters[primary].wardrobe_ids[0]
+        if shot.wardrobe and primary not in shot.character_wardrobes:
+            shot.character_wardrobes[primary] = shot.wardrobe
+        for cid in shot.characters:
+            if (
+                cid not in shot.character_wardrobes
+                and cid in manifest.characters
+                and (w_ids := manifest.characters[cid].wardrobe_ids)
+            ):
+                shot.character_wardrobes[cid] = w_ids[0]
+    shot.singers = (
+        (resolved or ([primary] if primary else [])) if shot.type is ShotType.LIPSYNC else []
+    )
+
+
+def _promote_broll_to_character_shot(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    target_type: ShotType,
+    framing: Framing,
+    face_visibility: FaceVisibilityMode,
+    singers: Sequence[str] | None = None,
+) -> None:
+    """Convert a character-free cutaway into a character-led ``PERFORMANCE`` or ``LIPSYNC``."""
+    is_ls = target_type is ShotType.LIPSYNC
+    shot.type = target_type
+    shot.lock_mouth = (not is_ls) and bool((shot.lyrics or "").strip())
+    shot.requires_audio_input = is_ls
+    shot.setting = shot.setting or (
+        manifest.visual_bible.settings[0].name if manifest.visual_bible.settings else "stage"
+    )
+    _ensure_shot_character_binding(shot, manifest, singers=singers)
+    pace = pace_label(shot.intensity)
+    energy = "high-energy" if pace == "high" else "restrained"
+    subject = (
+        (manifest.characters[shot.character].name or "").strip()
+        if (shot.character and shot.character in manifest.characters)
+        else (manifest.character.name or "").strip()
+    ) or "The lead performer"
+    update_shot_spec(
+        shot,
+        framing=framing,
+        camera_angle=CameraAnglePreset.EYE_LEVEL,
+        camera_move=CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN,
+        face_visibility=face_visibility,
+        mouth_state=MouthStateMode.SINGING if is_ls else MouthStateMode.CLOSED,
+        still_scene=(
+            f"{subject} singing directly toward camera, {energy} presence, {shot.setting}."
+            if is_ls
+            else f"{subject} framed clearly in {shot.setting}, {energy} focus and presence."
+        ),
+        motion_action=(
+            f"{subject} delivers the vocal line with expressive eye contact and natural poise."
+            if is_ls
+            else f"{subject} shifts posture with expressive eyes and natural movement in rhythm."
+        ),
+        diegetic_text=None,
+    )
+
+
+def _cap_pre_chorus_cutaways(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis | None,
+    *,
+    created_ids: set[str] | None = None,
+) -> int:
+    """Cap pre-first-chorus B-roll cutaways to ``<= PRE_CHORUS_CUTAWAY_MAX_SECONDS`` (2.5s)."""
+    if config.planning.video_style is VideoStyle.VISUAL or not manifest.shots:
+        return 0
+    first_chorus_t = _first_chorus_start_seconds(analysis, manifest.shots)
+    if first_chorus_t is None or first_chorus_t <= 0.0:
+        return 0
+
+    video_cfg = config.video
+    song_dur = (
+        float(analysis.duration)
+        if (analysis is not None and analysis.duration > 0.0)
+        else float(manifest.duration)
+    )
+    max_clip = max(PRE_CHORUS_CUTAWAY_MAX_SECONDS, float(video_cfg.max_clip_seconds))
+    min_tail = 1.5
+    timed_lyrics = bool(analysis and any(ln.start is not None for ln in analysis.lyric_lines))
+    existing_ids = {s.id for s in manifest.shots}
+    new_shots: list[Shot] = []
+    adjusted = 0
+    shots = list(manifest.shots)
+
+    def _can_absorb(nb: Shot | None, cur: Shot, need: float, is_next: bool) -> bool:
+        if (
+            nb is None
+            or nb.type is not ShotType.PERFORMANCE
+            or (nb.coverage_group or "").strip()
+            or nb.continuity is ContinuityMode.CONTINUE
+            or _palate_media_locked(nb)
+            or (nb.section or "").casefold() != (cur.section or "").casefold()
+        ):
+            return False
+        gap = abs(cur.end - nb.start) if is_next else abs(nb.end - cur.start)
+        return gap <= 0.05 and (nb.duration + need) <= max_clip + 1e-3
+
+    for i, shot in enumerate(shots):
+        next_cont = i + 1 < len(shots) and shots[i + 1].continuity is ContinuityMode.CONTINUE
+        if (
+            shot.type is not ShotType.BROLL
+            or shot.start >= first_chorus_t - 1e-6
+            or shot.duration <= PRE_CHORUS_CUTAWAY_MAX_SECONDS + 1e-3
+            or shot.user_locked_type
+            or (shot.coverage_group or "").strip()
+            or shot.continuity is ContinuityMode.CONTINUE
+            or next_cont
+            or _palate_media_locked(shot)
+        ):
+            new_shots.append(shot)
+            continue
+
+        prev_s = new_shots[-1] if new_shots else None
+        next_s = shots[i + 1] if i + 1 < len(shots) else None
+        excess = shot.duration - PRE_CHORUS_CUTAWAY_MAX_SECONDS
+        can_next, can_prev = (
+            _can_absorb(next_s, shot, excess, True),
+            _can_absorb(prev_s, shot, excess, False),
+        )
+        absorbed = False
+        if (
+            can_next
+            and next_s is not None
+            and (not can_prev or (prev_s and next_s.duration <= prev_s.duration))
+        ):
+            lo = max(shot.start + _PRE_CHORUS_CUTAWAY_MIN_SECONDS, next_s.end - max_clip)
+            hi = min(shot.start + PRE_CHORUS_CUTAWAY_MAX_SECONDS, next_s.end - min_tail)
+            if lo <= hi + 1e-3:
+                cut = _pick_best_interior_beat(
+                    lo, hi, analysis, target=shot.start + PRE_CHORUS_CUTAWAY_MAX_SECONDS
+                )
+                _recompute_shot_timing(shot, shot.start, cut, video_cfg, song_dur)
+                _recompute_shot_timing(next_s, cut, next_s.end, video_cfg, song_dur)
+                absorbed = True
+        elif can_prev and prev_s is not None:
+            lo = max(shot.end - PRE_CHORUS_CUTAWAY_MAX_SECONDS, prev_s.start + min_tail)
+            hi = min(shot.end - _PRE_CHORUS_CUTAWAY_MIN_SECONDS, prev_s.start + max_clip)
+            if lo <= hi + 1e-3:
+                cut = _pick_best_interior_beat(
+                    lo, hi, analysis, target=shot.end - PRE_CHORUS_CUTAWAY_MAX_SECONDS
+                )
+                _recompute_shot_timing(prev_s, prev_s.start, cut, video_cfg, song_dur)
+                _recompute_shot_timing(shot, cut, shot.end, video_cfg, song_dur)
+                absorbed = True
+        if absorbed:
+            adjusted += 1
+            new_shots.append(shot)
+            continue
+
+        lo = shot.start + _PRE_CHORUS_CUTAWAY_MIN_SECONDS
+        hi = min(shot.start + PRE_CHORUS_CUTAWAY_MAX_SECONDS, shot.end - min_tail)
+        if lo <= hi + 1e-3:
+            cut = _pick_best_interior_beat(
+                lo, hi, analysis, target=min(hi, shot.start + PRE_CHORUS_CUTAWAY_MAX_SECONDS)
+            )
+            base_id = shot.id[:48]
+            tail_id, suffix = f"{base_id}_pc", 2
+            while tail_id in existing_ids:
+                tail_id, suffix = f"{base_id}_pc{suffix}", suffix + 1
+            tail_id = validate_safe_id(tail_id, "shot id")
+            existing_ids.add(tail_id)
+            orig_end, orig_lyrics = shot.end, shot.lyrics
+            _recompute_shot_timing(shot, shot.start, cut, video_cfg, song_dur)
+            tail_lyrics = (
+                _overlapping_lyrics(analysis, cut, orig_end, fallback="")
+                if (timed_lyrics and analysis is not None)
+                else ""
+            )
+            if timed_lyrics and analysis is not None:
+                shot.lyrics = _overlapping_lyrics(
+                    analysis, shot.start, shot.end, fallback=orig_lyrics
+                )
+            tail_shot = shot.model_copy(
+                deep=True,
+                update={
+                    "id": tail_id,
+                    "index": shot.index + 1,
+                    "lyrics": tail_lyrics,
+                    "continuity": ContinuityMode.CUT,
+                    "spec": ShotSpec(),
+                    "props": [],
+                    "prop_states": {},
+                    "allow_cuts": False,
+                    "coverage_group": None,
+                    "coverage_cut_times": [],
+                    "audio_slice": AudioSlice(
+                        path=f"assets/audio_slices/{tail_id}.wav",
+                        start=round(cut, 3),
+                        end=round(orig_end, 3),
+                        head_handle=0.0,
+                    ),
+                    "still": AssetState(
+                        attempts_allowed=config.attempt_budget(cut, kind=AssetKind.STILL)
+                    ),
+                    "video": AssetState(
+                        attempts_allowed=config.attempt_budget(cut, kind=AssetKind.VIDEO)
+                    ),
+                },
+            )
+            _recompute_shot_timing(tail_shot, cut, orig_end, video_cfg, song_dur)
+            _promote_broll_to_character_shot(
+                tail_shot,
+                manifest,
+                target_type=ShotType.PERFORMANCE,
+                framing=Framing.MEDIUM_CLOSE,
+                face_visibility=FaceVisibilityMode.THREE_QUARTER,
+            )
+            if created_ids is not None:
+                created_ids.add(tail_id)
+            new_shots.extend([shot, tail_shot])
+            adjusted += 1
+            continue
+
+        _promote_broll_to_character_shot(
+            shot,
+            manifest,
+            target_type=ShotType.PERFORMANCE,
+            framing=Framing.MEDIUM,
+            face_visibility=FaceVisibilityMode.THREE_QUARTER,
+        )
+        adjusted += 1
+        new_shots.append(shot)
+
+    if adjusted:
+        for idx, s in enumerate(new_shots):
+            s.index = idx
+        manifest.shots = new_shots
+    return adjusted
+
+
+def _enforce_viewer_retention_pacing(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis | None,
+    *,
+    voice_map: dict[str, str] | None = None,
+    solo_vocals: bool = False,
+    created_ids: set[str] | None = None,
+) -> None:
+    """Enforce viewer-retention opening & pre-chorus pacing on character-led videos."""
+    if config.planning.video_style is VideoStyle.VISUAL or not manifest.shots:
+        return
+
+    _cap_pre_chorus_cutaways(manifest, config, analysis, created_ids=created_ids)
+    allows_ls = config.planning.video_style is VideoStyle.LIPSYNC and (
+        config.planning.max_lipsync_share is None or config.planning.max_lipsync_share > 0.0
+    )
+
+    # 1. Artist/character face visible by 0:05.
+    opening_5s = [s for s in manifest.shots if s.start < OPENING_FACE_DEADLINE_SECONDS - 1e-6]
+    if opening_5s and not any(_shot_shows_visible_face(s) for s in opening_5s):
+        eligible = [s for s in opening_5s if not s.user_locked_type or s.type.shows_singer]
+        target = next((s for s in eligible if s.type.shows_singer), None) or (
+            eligible[0] if eligible else None
+        )
+        if target is None:
+            pass
+        elif target.type is ShotType.BROLL:
+            wants_ls = allows_ls and (
+                _shot_overlaps_vocals(target, analysis, min_overlap=0.25)
+                or bool((target.lyrics or "").strip())
+            )
+            singers = (
+                _resolve_shot_singers(
+                    target, analysis, manifest.characters, voice_map, solo_vocals=solo_vocals
+                )
+                if wants_ls and manifest.characters
+                else []
+            )
+            _promote_broll_to_character_shot(
+                target,
+                manifest,
+                target_type=ShotType.LIPSYNC if wants_ls else ShotType.PERFORMANCE,
+                framing=config.planning.lipsync_widest_framing
+                if wants_ls
+                else Framing.MEDIUM_CLOSE,
+                face_visibility=FaceVisibilityMode.FRONTAL
+                if wants_ls
+                else FaceVisibilityMode.THREE_QUARTER,
+                singers=singers,
+            )
+        else:
+            orig_fv = target.spec.face_visibility if target.spec is not None else None
+            is_detail = orig_fv is FaceVisibilityMode.HANDS_DETAIL
+            _ensure_shot_character_binding(target, manifest)
+            scene = (
+                target.spec.still_scene
+                if (target.spec and target.spec.still_scene)
+                else target.still_prompt
+            )
+            patch: dict[str, Any] = {
+                "framing": Framing.MEDIUM_CLOSE
+                if (target.framing is Framing.WIDE or is_detail)
+                else target.framing,
+                "face_visibility": (
+                    FaceVisibilityMode.FRONTAL
+                    if target.type is ShotType.LIPSYNC
+                    else FaceVisibilityMode.THREE_QUARTER
+                ),
+                "diegetic_text": None,
+            }
+            if (
+                not scene.strip()
+                or orig_fv in _NON_VISIBLE_FACE_MODES
+                or _has_faceless_opening_text(scene)
+                or prompts.is_face_obscured_prompt(scene)
+                or parse_face_visibility(scene) in _NON_VISIBLE_FACE_MODES
+            ):
+                subject = (
+                    (manifest.characters[target.character].name or "").strip()
+                    if (target.character and target.character in manifest.characters)
+                    else (manifest.character.name or "").strip()
+                ) or "The lead performer"
+                patch["still_scene"] = (
+                    f"{subject} clearly visible in {target.setting or 'the scene'}, "
+                    "expressive face catching the key light."
+                )
+            update_shot_spec(target, **patch)
+        if target is not None:
+            log.info(
+                "%s: enforced visible artist face within first %.1fs",
+                target.id,
+                OPENING_FACE_DEADLINE_SECONDS,
+            )
+
+    # 2. Active singing/vocal presence by 0:10 whenever vocals start before 0:10.
+    if not allows_ls:
+        return
+    vocal_onset = _first_vocal_onset_seconds(analysis, manifest.shots)
+    if vocal_onset is None or vocal_onset >= OPENING_VOCAL_DEADLINE_SECONDS - 1e-6:
+        return
+    opening_10s = [s for s in manifest.shots if s.start < OPENING_VOCAL_DEADLINE_SECONDS - 1e-6]
+    if not opening_10s or any(s.type is ShotType.LIPSYNC for s in opening_10s):
+        return
+    vocal_cands = [
+        s
+        for s in opening_10s
+        if not s.user_locked_type
+        and (_shot_overlaps_vocals(s, analysis, min_overlap=0.25) or bool((s.lyrics or "").strip()))
+    ]
+    if not vocal_cands:
+        return
+    chosen = min(
+        vocal_cands,
+        key=lambda s: (
+            0 if s.type.shows_singer else 1,
+            0 if s.end > vocal_onset + 0.1 else 1,
+            s.start,
+            s.index,
+        ),
+    )
+    singers = (
+        _resolve_shot_singers(
+            chosen, analysis, manifest.characters, voice_map, solo_vocals=solo_vocals
+        )
+        if manifest.characters
+        else []
+    )
+    widest = config.planning.lipsync_widest_framing
+    target_framing = (
+        chosen.framing
+        if _TIGHT_TO_WIDE.index(chosen.framing) <= _TIGHT_TO_WIDE.index(widest)
+        else widest
+    )
+    if len(singers) >= 2 and target_framing is Framing.CLOSE_UP:
+        target_framing = Framing.MEDIUM_CLOSE
+    if chosen.type is ShotType.BROLL:
+        _promote_broll_to_character_shot(
+            chosen,
+            manifest,
+            target_type=ShotType.LIPSYNC,
+            framing=target_framing,
+            face_visibility=FaceVisibilityMode.FRONTAL,
+            singers=singers,
+        )
+    else:
+        was_visible = _shot_shows_visible_face(chosen)
+        chosen.type, chosen.lock_mouth, chosen.requires_audio_input = ShotType.LIPSYNC, False, True
+        _ensure_shot_character_binding(chosen, manifest, singers=singers)
+        ls_patch: dict[str, Any] = {
+            "framing": target_framing,
+            "face_visibility": FaceVisibilityMode.FRONTAL,
+            "mouth_state": MouthStateMode.SINGING,
+        }
+        if not was_visible:
+            subject = (
+                (manifest.characters[chosen.character].name or "").strip()
+                if (chosen.character and chosen.character in manifest.characters)
+                else (manifest.character.name or "").strip()
+            ) or "The lead performer"
+            ls_patch["still_scene"] = (
+                f"{subject} singing directly toward camera in {chosen.setting or 'the scene'}."
+            )
+            ls_patch["diegetic_text"] = None
+        update_shot_spec(chosen, **ls_patch)
+    log.info(
+        "%s: enforced active singing by %.1fs (vocal onset=%.2fs)",
+        chosen.id,
+        OPENING_VOCAL_DEADLINE_SECONDS,
+        vocal_onset,
+    )
 
 
 class _Wardrobe:
@@ -7741,6 +8378,14 @@ def _direct_shots(
         ) from unavailable_exc
     split_companion_ids: set[str] = set()
     _shorten_overlong_static_inserts(manifest, config, analysis, created_ids=split_companion_ids)
+    _enforce_viewer_retention_pacing(
+        manifest,
+        config,
+        analysis,
+        voice_map=voice_map,
+        solo_vocals=effective_solo_vocals,
+        created_ids=split_companion_ids,
+    )
     _apply_doc2_guards(
         manifest,
         config,
@@ -8606,12 +9251,46 @@ def _ask_for_batch(
                 "establishing b-roll."
             )
         else:
+            vocal_onset = _first_vocal_onset_seconds(analysis, manifest.shots)
+            vocal_rule = (
+                " Show active on-camera singing (type=lipsync, face_visibility=frontal) by 0:10 "
+                f"(vocals begin at {_clock(vocal_onset)})."
+                if (
+                    video_style is VideoStyle.LIPSYNC
+                    and vocal_onset is not None
+                    and vocal_onset < OPENING_VOCAL_DEADLINE_SECONDS
+                )
+                else ""
+            )
             lines.append(
                 f"OPENING HOOK PRIORITY (first {opening_seconds:g}s, shots marked opening=true): "
                 "Establish the character and world immediately with a striking visual hook. "
-                "Prefer close_up or medium_close framing of the lead (or the strongest visual "
-                "motif), and avoid plain slow establishing b-roll."
+                "Show the artist/lead character's face clearly (face_visibility=frontal or "
+                "three_quarter, close_up or medium_close) within the first 0:05; NEVER open with "
+                f"faceless abstract/text cards or lingering empty establishing b-roll.{vocal_rule}"
             )
+    if video_style is not VideoStyle.VISUAL:
+        first_chorus_t = _first_chorus_start_seconds(analysis, manifest.shots)
+        if first_chorus_t is not None and any(s.start < first_chorus_t for s in batch):
+            lines.append(
+                f"PRE-CHORUS CUTAWAY PACING (before {_clock(first_chorus_t)}): Keep any "
+                f"character-free b-roll cutaways short and punchy "
+                f"(<= {PRE_CHORUS_CUTAWAY_MAX_SECONDS:g}s) "
+                "so viewer focus stays anchored to the performer before the first chorus."
+            )
+    is_final_batch = bool(manifest.shots and batch and batch[-1].id == manifest.shots[-1].id)
+    has_outro_tail = (
+        analysis is not None
+        and analysis.cut_features is not None
+        and analysis.cut_features.tail_start is not None
+        and any(s.end > analysis.cut_features.tail_start for s in batch)
+    )
+    if is_final_batch or has_outro_tail:
+        lines.append(
+            "HIT-ALIGNED ENDING RETENTION (final shot / outro): Maintain active visual motion "
+            "right into a crisp cut on the song's final musical hit or downbeat — never linger "
+            "on static atmospheric outro holds."
+        )
     if allow_multicut:
         lines.append(
             "MONTAGE MODE ENABLED: For high-energy spans (>= 4s), you may set allow_cuts=true and "
@@ -11531,10 +12210,12 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
             has_anticipation_cue = True
         if cf.tail_start is not None and shot.end > cf.tail_start:
             _add(
-                "outro_tail: lingering atmospheric hold",
-                motion_hint="Lingering atmospheric camera hold across the outro tail.",
+                "outro_tail: hit-aligned final beat cut (no static outro hold)",
+                motion_hint=(
+                    "Active visual motion through the final musical hit for a crisp "
+                    "hit-aligned cut."
+                ),
             )
-            hold_no_anticipation = True
 
     # 3. Step 1 Blind Gut fatigue zones & emotional gravity anchors
     if analysis.blind_gut is not None:

@@ -1154,7 +1154,7 @@ class CutFeatures(StrictModel):
         default=None,
         ge=0.0,
         allow_inf_nan=False,
-        description="Start of the outro's final decaying energy tail, held as one uncut shot.",
+        description="Start of the outro's final decaying energy tail.",
     )
     word_spans: list[TimeSpan] = Field(
         default_factory=list,
