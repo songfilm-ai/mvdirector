@@ -22,7 +22,13 @@ from mvdirector import assemble, media
 from mvdirector.comfy.profiles import ResolvedProfile
 from mvdirector.comfy.router import ProfileRouter
 from mvdirector.comfy.workflow import WorkflowTemplate
-from mvdirector.config import ProjectConfig, RetryConfig, VideoConfig
+from mvdirector.config import (
+    ProjectConfig,
+    RetryConfig,
+    RoutingConfig,
+    RoutingRuleConfig,
+    VideoConfig,
+)
 from mvdirector.generation.runner import RunBudget, ShotRunner
 from mvdirector.models import (
     AssetKind,
@@ -51,16 +57,10 @@ from mvdirector.models import (
 )
 from mvdirector.planning import prompt_lint, prompts
 from mvdirector.project import Project
+from mvdirector.qc import vision
 from mvdirector.qc.faces import Face
 from mvdirector.qc.factory import QualityGates
 from mvdirector.qc.image import check_end_frame_framing_parity
-from mvdirector.qc.vision import (
-    _BLIND_AUDITOR_SYSTEM,
-    _BLIND_OBSERVER_SYSTEM,
-    _FORENSIC_TELLS_RUBRIC,
-    _HAND_CROP_BATCH_SYSTEM,
-    _SYSTEM,
-)
 from mvdirector.retry import (
     RetryAction,
     RetryPolicy,
@@ -83,31 +83,17 @@ def _shot(
     duration: float = 3.0,
     **kw: Any,
 ) -> Shot:
-    return Shot(
-        id=shot_id,
-        index=index,
-        start=index * duration,
-        end=(index + 1) * duration,
-        type=shot_type,
-        framing=framing,
-        setting="Quiet Room",
-        still_prompt=still,
-        motion_prompt=motion,
-        spec=ShotSpec(
-            framing=framing,
-            camera_move=camera_move,
-            still_scene=still,
-            motion_action=motion,
-        ),
-        audio_slice=AudioSlice(
-            path="inputs/song.wav",
-            start=index * duration,
-            end=(index + 1) * duration,
-            head_handle=0.0,
-        ),
-        num_frames=int(duration * 24),
-        **kw,
+    spec = ShotSpec(
+        framing=framing, camera_move=camera_move, still_scene=still, motion_action=motion
     )
+    sl = AudioSlice(
+        path="inputs/song.wav", start=index * duration, end=(index + 1) * duration, head_handle=0.0
+    )
+    return Shot(
+        id=shot_id, index=index, start=index * duration, end=(index + 1) * duration,
+        type=shot_type, framing=framing, setting="Quiet Room", still_prompt=still,
+        motion_prompt=motion, spec=spec, audio_slice=sl, num_frames=int(duration * 24), **kw,
+    )  # fmt: skip
 
 
 def _manifest(shots: list[Shot], *, props: list[PropDesign] | None = None) -> Manifest:
@@ -217,6 +203,13 @@ def test_static_pin_per_song_cap_and_retry_override_modality() -> None:
     assert evaluate_flf2v_static_pin(shots[1], manifest, max_share=0.20)[0] is True
     ok3, reason3 = evaluate_flf2v_static_pin(shots[2], manifest, max_share=0.20)
     assert ok3 is False and "cap" in reason3.lower()
+
+    # Drift candidate (flf2v_static_pin=False) counts later pending explicit static-pin shots,
+    # and releases the slot once that explicit shot has PASSED unpinned.
+    m5 = _manifest([_shot(f"d{i}", index=i - 1, flf2v_static_pin=(i == 5)) for i in range(1, 6)])
+    assert evaluate_flf2v_static_pin(m5.shots[0], m5, max_share=0.20)[0] is False
+    m5.shots[4].video.status = AssetStatus.PASSED
+    assert evaluate_flf2v_static_pin(m5.shots[0], m5, max_share=0.20)[0] is True
 
     # Modality enforcement: flf2v_static_pin is VIDEO-only.
     ov = RetryOverride(flf2v_static_pin=True)
@@ -442,23 +435,31 @@ def test_runner_e2e_flf2v_static_pin_on_drift_and_guardrails(
     assert not (s3.video.retry_override and s3.video.retry_override.flf2v_static_pin)
     assert all("flf2v_static_pin" not in a.params for a in s3.video.attempts)
 
-    # Cap-exceeded explicit flf2v_static_pin and I2V-only projects route cleanly to i2v without
-    # crashing, while pre-assigned shot_video_profiles is bypassed when a static pin IS active.
+    # Cap-exceeded explicit flf2v_static_pin, explicit routing.rules (requires_first_last=True),
+    # I2V-only projects, and pre-assigned shot_video_profiles bypass.
     s5.flf2v_static_pin = True
     runner._shot_video_profiles = {pinned.id: router.profiles["i2v"]}
     assert runner._resolve_profile(pinned, AssetKind.VIDEO).profile_id == "flf2v"  # type: ignore[union-attr]
     assert runner._resolve_profile(s5, AssetKind.VIDEO).profile_id == "i2v"  # type: ignore[union-attr]
+    rule_router = ProfileRouter(
+        profiles=router.profiles,
+        routing=RoutingConfig(
+            rules=[
+                RoutingRuleConfig(modality="video", requires_first_last=True, profile="flf2v"),
+                RoutingRuleConfig(modality="video", requires_first_last=False, profile="i2v"),
+            ]
+        ),
+    )
+    assert (
+        rule_router.resolve(pinned, AssetKind.VIDEO, static_pin_active=True).profile_id == "flf2v"
+    )
+    assert rule_router.resolve(s5, AssetKind.VIDEO, static_pin_active=False).profile_id == "i2v"
+    assert rule_router.resolve(s5, AssetKind.VIDEO).profile_id == "flf2v"
     i2v_only = ProfileRouter(profiles={"i2v": router.profiles["i2v"]})
     r_i2v = ShotRunner(
-        project,
-        manifest,
-        comfy,  # type: ignore[arg-type]
-        gates,
-        RetryPolicy(project.config.retry, 7, llm=None),
-        {"i2v": templates["i2v"]},
-        RunBudget(5),
-        router=i2v_only,
-    )
+        project, manifest, comfy, gates, RetryPolicy(project.config.retry, 7, llm=None),
+        {"i2v": templates["i2v"]}, RunBudget(5), router=i2v_only,
+    )  # fmt: skip
     assert r_i2v._resolve_profile(s5, AssetKind.VIDEO).profile_id == "i2v"  # type: ignore[union-attr]
 
 
@@ -642,10 +643,15 @@ def test_runner_maybe_generate_end_frame_enforces_framing_parity(tmp_path: Path)
 def test_complex_timing_and_prop_motion_escalates_to_redesign_after_two_failures() -> None:
     s_pour = _shot(motion="She pours wine over him while he pushes a stacked tower of crates.")
     assert is_complex_timing_or_prop_motion(s_pour)[0] is True
-    s_calm = _shot(motion="She turns her gaze gently toward the rain-streaked window.")
-    assert is_complex_timing_or_prop_motion(s_calm)[0] is False
-    s_neg = _shot(motion="They sit apart without pouring or spilling anything.")
-    assert is_complex_timing_or_prop_motion(s_neg)[0] is False
+    for calm in (
+        "She turns her gaze gently toward the rain-streaked window.",
+        "They sit apart without pouring or spilling anything.",
+        "She places her hand over her heart while breathing softly.",
+        "She lifts her hands over her head in warm spotlight.",
+        "He takes his hand off the railing slowly.",
+        "Her hand hovers over the piano keys.",
+    ):
+        assert is_complex_timing_or_prop_motion(_shot(motion=calm))[0] is False, calm
 
     # Multi-actor physical contact also triggers complex timing escalation, and fresh MotionFacts
     # on a shot do not break detection.
@@ -705,10 +711,11 @@ def test_complex_timing_and_prop_motion_escalates_to_redesign_after_two_failures
     assert info.category == "complex_timing_or_prop_manipulation"
     assert "Change the shot, not the seed" in info.explanation
 
-    # Deterministic fallback (llm=None) also preserves redesign escalation metadata.
+    # Deterministic fallback (llm=None) + max_identical_prompt_attempts=None still escalates.
     s_pour2 = _shot(motion="He pushes a stacked tower of crates while pouring coffee.")
     s_pour2.video.attempts = list(s_pour.video.attempts)
-    plan_nollm = RetryPolicy(RetryConfig(strategies=ladder), project_seed=5, llm=None).prepare(
+    cfg_no_id = RetryConfig(strategies=ladder, max_identical_prompt_attempts=None)
+    plan_nollm = RetryPolicy(cfg_no_id, project_seed=5, llm=None).prepare(
         s_pour2, AssetKind.VIDEO, manifest=_manifest([s_pour2])
     )
     assert plan_nollm.propose_cut_redesign is True
@@ -730,12 +737,20 @@ def test_facing_motion_direction_conflict_and_singular_prop_pluralization() -> N
     for still, motion in (
         ("Vintage sedan facing screen-left.", "Car accelerates forward toward screen-left."),
         ("Vintage sedan facing screen-left.", "Car reverses slowly to screen-right."),
-        ("Performer facing left by a window.", "Camera tracks from left to right softly."),
+        ("Performer facing left by a window.", "Camera pans slowly from left to right."),
+        ("Performer facing left by a window.", "Camera glides smoothly from left to right."),
+        ("Performer facing left by a window.", "She tilts her head to the right."),
+        ("Soloist facing directly toward the camera.", "She leans her head away from the camera."),
+        (
+            "Performer facing left by a window.",
+            "Sunlight sweeps from left to right across the room.",
+        ),
+        ("Performer facing left by a window.", "Shadows move from left to right across the wall."),
         ("Duet: lead facing right and partner facing left across table.", "Lead steps right."),
         ("Performer facing camera straight-on.", "She steps backward away from the camera."),
         ("Standing on the left side of the doorway.", "She walks right into the hall."),
     ):
-        assert prompts.find_facing_motion_direction_conflict(still, motion) is None, still
+        assert prompts.find_facing_motion_direction_conflict(still, motion) is None, motion
 
     # Singular hero prop pluralization: positive cases.
     hits = prompts.find_singular_prop_pluralization(
@@ -752,30 +767,37 @@ def test_facing_motion_direction_conflict_and_singular_prop_pluralization() -> N
     )
     assert ("teacup", "teacups") in held_hits
 
-    # Negative boundaries: plural props, verb homographs, negations, singular mentions.
-    assert (
-        prompts.find_singular_prop_pluralization(
-            "She wears leather gloves and holds a pocket watch.",
+    # Negative boundaries: plural props, verb homographs, conjunction/comma splits, eyewear.
+    for motion, prop_names in (
+        (
             "She watches the rain while adjusting her leather gloves and red shoes.",
-            singular_prop_names=["pocket watch", "leather gloves", "red shoes"],
-        )
-        == []
-    )
-    assert (
-        prompts.find_singular_prop_pluralization(
-            "Guard near gate.",
+            ["pocket watch", "leather gloves", "red shoes"],
+        ),
+        (
             "The tall guard watches the rain while the silver bell rings; no extra guitars appear.",
-            singular_prop_names=["pocket watch", "gold ring", "acoustic guitar"],
+            ["pocket watch", "gold ring", "acoustic guitar"],
+        ),
+        (
+            "She holds still and watches the rain; lifts her head, watches the rain.",
+            ["pocket watch"],
+        ),
+        ("She adjusts her glasses and pushes up his glasses softly.", ["wine glass"]),
+    ):
+        assert (
+            prompts.find_singular_prop_pluralization(
+                "Scene.", motion, singular_prop_names=prop_names
+            )
+            == []
         )
-        == []
-    )
-    assert (
-        "pocket watch",
-        "watches",
-    ) in prompts.find_singular_prop_pluralization(
+    assert ("pocket watch", "watches") in prompts.find_singular_prop_pluralization(
         "Collector holds a pocket watch.",
-        "He gathers the pocket watches into a drawer.",
+        "He gathers the pocket watches.",
         singular_prop_names=["pocket watch"],
+    )
+    assert ("wine glass", "glasses") in prompts.find_singular_prop_pluralization(
+        "Host holds a wine glass.",
+        "She raises the wine glasses.",
+        singular_prop_names=["wine glass"],
     )
 
     # Wired into mvdirector prompt_lint.lint_shot_prompts.
@@ -801,11 +823,17 @@ def test_facing_motion_direction_conflict_and_singular_prop_pluralization() -> N
 
 
 def test_forensic_cyclic_spinner_and_hand_anatomy_rubrics() -> None:
-    for surface in (_FORENSIC_TELLS_RUBRIC, _SYSTEM, _BLIND_OBSERVER_SYSTEM, _BLIND_AUDITOR_SYSTEM):
+    surfaces = (
+        vision._FORENSIC_TELLS_RUBRIC,
+        vision._SYSTEM,
+        vision._BLIND_OBSERVER_SYSTEM,
+        vision._BLIND_AUDITOR_SYSTEM,
+    )
+    for surface in surfaces:
         low = surface.lower()
         assert "cyclic" in low or "rotational" in low
         assert "propellers" in low and "clock hands" in low
-    hand_low = _HAND_CROP_BATCH_SYSTEM.lower()
+    hand_low = vision._HAND_CROP_BATCH_SYSTEM.lower()
     assert "bread-roll" in hand_low
     assert "palm-vs-back chirality" in hand_low
     assert "knuckles" in hand_low and "nails" in hand_low

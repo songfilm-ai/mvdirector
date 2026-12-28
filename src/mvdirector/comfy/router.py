@@ -431,6 +431,7 @@ class ProfileRouter:
         effective_requires_audio: bool | None = None,
         strict_optional_caps: bool = True,
         allow_audio_only: bool = True,
+        static_pin_active: bool | None = None,
     ) -> bool:
         """True if ``profile`` meets ``shot``'s modality, audio, and optional input needs."""
         req_audio = (
@@ -454,7 +455,7 @@ class ProfileRouter:
         required_inputs: list[str] = []
         if strict_optional_caps:
             if kind is AssetKind.VIDEO:
-                if shot.requires_first_last_frame or bool((shot.end_frame_path or "").strip()):
+                if self._shot_requires_flf(shot, static_pin_active=static_pin_active):
                     required_inputs.append("first_last_frame")
                 if bool((shot.driving_video or "").strip()):
                     required_inputs.append("driving_video")
@@ -490,6 +491,7 @@ class ProfileRouter:
         effective_requires_audio: bool,
         is_duet: bool,
         style_tags_context: str,
+        static_pin_active: bool | None = None,
     ) -> bool:
         if rule.modality is not None and rule.modality != _kind_modality(kind):
             return False
@@ -523,7 +525,7 @@ class ProfileRouter:
         if rule.requires_audio is not None and effective_requires_audio != rule.requires_audio:
             return False
         if rule.requires_first_last is not None:
-            has_flf = shot.requires_first_last_frame or bool((shot.end_frame_path or "").strip())
+            has_flf = self._shot_requires_flf(shot, static_pin_active=static_pin_active)
             if has_flf != rule.requires_first_last:
                 return False
         if rule.is_duet is not None and is_duet != rule.is_duet:
@@ -540,6 +542,7 @@ class ProfileRouter:
         effective_requires_audio: bool,
         strict_optional_caps: bool = False,
         allow_audio_only: bool = True,
+        static_pin_active: bool | None = None,
     ) -> ResolvedProfile | None:
         profile = self._profiles.get(slot_name)
         if profile is None or slot_name in excluded:
@@ -555,6 +558,7 @@ class ProfileRouter:
             effective_requires_audio=effective_requires_audio,
             strict_optional_caps=strict_optional_caps,
             allow_audio_only=allow_audio_only,
+            static_pin_active=static_pin_active,
         ):
             return None
         return profile
@@ -620,14 +624,23 @@ class ProfileRouter:
         return is_locked_off_non_locomotion_shot(shot)
 
     @classmethod
-    def _shot_has_end_guide(cls, shot: Shot, *, static_pin_active: bool | None = None) -> bool:
-        pin_ok = (
+    def _pin_ok(cls, shot: Shot, static_pin_active: bool | None) -> bool:
+        return (
             cls._shot_has_static_pin(shot) if static_pin_active is None else bool(static_pin_active)
         )
+
+    @classmethod
+    def _shot_requires_flf(cls, shot: Shot, *, static_pin_active: bool | None = None) -> bool:
+        end_ok = bool((shot.end_frame_path or "").strip())
+        return shot.requires_first_last_frame or end_ok or cls._pin_ok(shot, static_pin_active)
+
+    @classmethod
+    def _shot_has_end_guide(cls, shot: Shot, *, static_pin_active: bool | None = None) -> bool:
+        zoom_ok = shot.camera_path_zoom is not None and not shot.type.shows_singer
         return (
             bool((shot.end_frame_path or "").strip())
-            or (shot.camera_path_zoom is not None and not shot.type.shows_singer)
-            or pin_ok
+            or zoom_ok
+            or cls._pin_ok(shot, static_pin_active)
         )
 
     def _resolve_legacy(
@@ -967,6 +980,7 @@ class ProfileRouter:
                 effective_requires_audio=req_audio,
                 is_duet=is_duet,
                 style_tags_context=style_tags_context,
+                static_pin_active=static_pin_active,
             ):
                 continue
             cand = self._usable_slot(
@@ -977,6 +991,7 @@ class ProfileRouter:
                 effective_requires_audio=req_audio,
                 strict_optional_caps=True,
                 allow_audio_only=(req_audio or rule.requires_audio is False),
+                static_pin_active=static_pin_active,
             )
             if cand is not None:
                 return cand

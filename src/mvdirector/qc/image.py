@@ -1299,24 +1299,20 @@ def check_end_frame_framing_parity(
 ) -> CheckResult:
     """Deterministic framing, layout, palette, and scale-parity guard for FLF2V end-frames."""
 
-    def _mk(
-        st: CheckStatus, score: float, detail: str, m: dict[str, float] | None = None
-    ) -> CheckResult:
-        hint = "Keep Frame 1 camera distance, framing, and set layout." if detail else None
+    def _mk(st: CheckStatus, sc: float, msg: str, m: dict[str, float] | None = None) -> CheckResult:
+        hint = "Keep Frame 1 camera distance, framing, and set layout." if msg else None
         return CheckResult(
             name="end_frame_framing_parity", status=st, hard=hard,
-            score=score, detail=detail, fix_hint=hint, metrics=m or {},
+            score=sc, detail=msg, fix_hint=hint, metrics=m or {},
         )  # fmt: skip
 
     s_rgb, e_rgb = _to_uint8_rgb_array(start_image), _to_uint8_rgb_array(end_image)
     if s_rgb is None or e_rgb is None:
         return _mk(CheckStatus.FAILED, 0.0, "start or synthesized end-frame image is degenerate")
-    s_ar = int(s_rgb.shape[1]) / max(int(s_rgb.shape[0]), 1)
-    e_ar = int(e_rgb.shape[1]) / max(int(e_rgb.shape[0]), 1)
+    s_ar, e_ar = s_rgb.shape[1] / max(s_rgb.shape[0], 1), e_rgb.shape[1] / max(e_rgb.shape[0], 1)
     ar_diff = abs(e_ar - s_ar) / max(s_ar, 1e-6)
     sz = (_PARITY_GRID_W, _PARITY_GRID_H)
-    a = np.asarray(Image.fromarray(s_rgb).resize(sz), dtype=np.float32)
-    b = np.asarray(Image.fromarray(e_rgb).resize(sz), dtype=np.float32)
+    a, b = (np.asarray(Image.fromarray(im).resize(sz), dtype=np.float32) for im in (s_rgb, e_rgb))
 
     pal_terms = []
     for ch in range(3):
@@ -1326,7 +1322,6 @@ def check_end_frame_framing_parity(
     palette_sim = float(np.mean(pal_terms))
     diff_tiles = np.abs(a - b).reshape(6, 12, 8, 16, 3).mean(axis=(1, 3, 4))
     bg_tile_sim = float(np.percentile(1.0 - diff_tiles / 255.0, 65.0 if locomotion else 50.0))
-
     bh, bw = max(1, round(_PARITY_GRID_H * 0.18)), max(1, round(_PARITY_GRID_W * 0.18))
     bmask = np.zeros((_PARITY_GRID_H, _PARITY_GRID_W), dtype=bool)
     bmask[:bh, :] = bmask[-bh:, :] = bmask[:, :bw] = bmask[:, -bw:] = True
@@ -1338,7 +1333,6 @@ def check_end_frame_framing_parity(
         af, bf = a_b.reshape(-1) - float(np.mean(a_b)), b_b.reshape(-1) - float(np.mean(b_b))
         denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
         border_corr = float(np.dot(af, bf) / denom) if denom > 1e-6 else None
-
     scale_ratio: float | None = None
     scale_src = "none"
     if face_analyzer is not None:
@@ -1358,7 +1352,6 @@ def check_end_frame_framing_parity(
                 fgs.append(float(rows[-1] - rows[0] + 1) / float(arr.shape[0]))
         if len(fgs) == 2 and min(fgs) > 0.0:
             scale_ratio, scale_src = max(fgs) / min(fgs), "foreground_bbox"
-
     eff_scale = locomotion_max_scale_ratio if locomotion else max_scale_ratio
     eff_bg, eff_corr, eff_pal = (0.65, 0.35, 0.50) if locomotion else (0.72, 0.45, 0.55)
     fails: list[str] = []
@@ -1372,7 +1365,6 @@ def check_end_frame_framing_parity(
         fails.append(f"background layout {bg_tile_sim:.2f} below {eff_bg:.2f}")
     if border_corr is not None and border_corr < eff_corr and border_sim < 0.90:
         fails.append(f"border framing correlation {border_corr:.2f} below {eff_corr:.2f}")
-
     metrics: dict[str, float] = {
         "aspect_diff": round(ar_diff, 4), "palette_similarity": round(palette_sim, 4),
         "bg_tile_similarity": round(bg_tile_sim, 4), "border_similarity": round(border_sim, 4),
@@ -1386,5 +1378,5 @@ def check_end_frame_framing_parity(
         metrics["subject_scale_ratio"] = round(scale_ratio, 4)
         terms.append(max(0.0, min(1.0, 1.0 / max(1.0, scale_ratio))))
     overall = round(float(np.mean(terms)), 4)
-    st = CheckStatus.FAILED if fails else CheckStatus.PASSED
-    return _mk(st, min(overall, 0.45) if fails else overall, "; ".join(fails), metrics)
+    st, sc = (CheckStatus.FAILED, min(overall, 0.45)) if fails else (CheckStatus.PASSED, overall)
+    return _mk(st, sc, "; ".join(fails), metrics)

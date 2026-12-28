@@ -31,6 +31,7 @@ from mvdirector.models import (
     BOTH_VOICES,
     AssetKind,
     AssetState,
+    AssetStatus,
     Attempt,
     CameraMove,
     CheckResult,
@@ -110,9 +111,8 @@ _STRUCTURAL_RESTART_NOTE = (
 _CUT_REDESIGN_DIRECTIVE = (
     "Change the shot, not the seed: complex multi-actor timing or fine-motor prop manipulation "
     "rarely resolves through extra seeds. Simplify motion_action to one calm single-beat action, "
-    "or propose a before/after cut redesign (show the before-moment here and cut to the "
-    "completed aftermath in a separate shot, or use restart_still to stage the aftermath in "
-    "Frame 1)."
+    "or propose a before/after cut redesign (show the before-moment here and cut to the aftermath "
+    "in a separate shot, or use restart_still to stage the aftermath in Frame 1)."
 )
 _CUT_REDESIGN_SUGGESTION = (
     "Change the shot, not the seed: simplify the motion to one calm continuous beat or split "
@@ -366,9 +366,7 @@ _MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
         ("try_alternate_angle", "simplify_constraint", "try_different_model"),
     ),
     "complex_timing_or_prop_manipulation": (
-        "Change the shot, not the seed: complex multi-actor timing or fine-motor prop "
-        "manipulation failed repeatedly. Simplify the motion to one calm continuous beat or "
-        "split into a before/after cut redesign.",
+        _CUT_REDESIGN_SUGGESTION,
         ("simplify_constraint", "try_alternate_angle", "try_different_model"),
     ),
 }
@@ -465,12 +463,19 @@ _CAMERA_STATIC_MISSED_RE = re.compile(
 )
 _COMPLEX_MULTI_ACTOR_TIMING_RE = re.compile(
     r"\b(?:(?:pour|spill|splash|dump|throw|toss)(?:s|es|ing)?\s+[^.;,\n]{0,36}\b(?:on|onto|over|at)\s+(?:him|her|them|his|their|each\s+other|the\s+other|someone)"
-    r"|hand(?:s|ing)?\s+(?:[^.;,\n]{1,24}\s+)?(?:over|off)\b|hand[\s-]+to[\s-]+hand\b"
+    r"|hand(?:s|ing)?\s+(?:(?:over|off)\b|(?:it|them|(?:a|an|the)\s+[a-z]+)\s+(?:over|off)\b)|hand[\s-]+to[\s-]+hand\b"
     r"|pass(?:es|ing)?\s+[^.;,\n]{0,28}\b(?:to|between)\s+(?:him|her|them|each\s+other|another)"
     r"|multi[\s-]+hand\s+(?:handoff|exchange|pass)"
     r"|(?:shov(?:e|es|ing)|push(?:es|ing)?|slap(?:s|ping)?|punch(?:es|ing)?|catch(?:es|ing)?|wrestl(?:e|es|ing))\s+(?:him|her|them|each\s+other|one\s+another))\b",
     re.I,
 )
+_HAND_NOUN_PREFIXES = frozenset({
+    "a", "the", "my", "his", "her", "their", "its", "one", "both", "left", "right", "own", "bare",
+    "open", "free", "clenched", "two", "holds", "hold", "holding", "places", "place", "placing",
+    "lifts", "lift", "lifting", "raises", "raise", "raising", "takes", "take", "taking", "keeps",
+    "keep", "keeping", "puts", "put", "putting", "rests", "rest", "resting", "lays", "lay",
+    "laying", "waves", "wave", "waving",
+})  # fmt: skip
 _COMPLEX_FINE_MOTOR_PROP_RE = re.compile(
     r"\b(?:(?:push|toppl|knock\s+over|balanc|unstack|stack)(?:s|es|ing)?\s+(?:over\s+)?(?:a\s+|the\s+)?(?:stack(?:ed)?|pile|tower|dominoes|crates?|boxes?|books?|cups?|glasses?|chairs?|blocks?)"
     r"|(?:pour|spill)(?:s|ing)?\s+(?:the\s+|a\s+)?(?:wine|water|coffee|tea|liquid|paint|ink|drink|champagne|juice|milk|oil)\b"
@@ -489,14 +494,14 @@ def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
             continue
         if c.name in ("camera_stability", "framing_drift"):
             return True
-        if c.name in ("vision_spec", "vision_artifacts", "temporal"):
-            text = f"{c.detail or ''} {c.fix_hint or ''}".strip()
-            if (
-                text
-                and not _CAMERA_STATIC_MISSED_RE.search(text)
-                and _CAMERA_FRAMING_DRIFT_RE.search(text)
-            ):
-                return True
+        text = f"{c.detail or ''} {c.fix_hint or ''}".strip()
+        if (
+            c.name in ("vision_spec", "vision_artifacts", "temporal")
+            and text
+            and not _CAMERA_STATIC_MISSED_RE.search(text)
+            and _CAMERA_FRAMING_DRIFT_RE.search(text)
+        ):
+            return True
     return False
 
 
@@ -514,11 +519,8 @@ def evaluate_flf2v_static_pin(
     """Check all mandatory guardrails for FLF2V same-frame static camera pinning."""
     if shot.type is ShotType.LIPSYNC or shot.requires_audio_input:
         return False, "never pin active lip-sync or audio-driven shots"
-    if (
-        (shot.end_frame_path or "").strip()
-        or (shot.driving_video or "").strip()
-        or shot.camera_path_zoom is not None
-    ):
+    has_guide = bool((shot.end_frame_path or "").strip() or (shot.driving_video or "").strip())
+    if has_guide or shot.camera_path_zoom is not None:
         return False, "shot already specifies an end frame, driving video, or zoom guide"
     if not prompts.is_locked_off_non_locomotion_shot(shot):
         return False, "never pin locomotion or dynamic-camera shots"
@@ -536,10 +538,14 @@ def evaluate_flf2v_static_pin(
     if not _active(shot):
         for s in manifest.shots:
             if s.id == shot.id:
-                break
+                if shot.flf2v_static_pin:
+                    break
+                continue
+            elig = (
+                s.flf2v_static_pin and not _active(s) and s.video.status is not AssetStatus.PASSED
+            )
             if (
-                s.flf2v_static_pin
-                and not _active(s)
+                elig
                 and not (s.end_frame_path or "").strip()
                 and prompts.is_locked_off_non_locomotion_shot(s)
             ):
@@ -549,10 +555,16 @@ def evaluate_flf2v_static_pin(
     return True, "ok"
 
 
-def _has_unnegated_match(pattern: re.Pattern[str], text: str) -> bool:
+def _has_unnegated_match(
+    pattern: re.Pattern[str], text: str, *, reject_hand_noun: bool = False
+) -> bool:
     for m in pattern.finditer(text):
         pre = re.split(r"[.!?;:\n]", text[max(0, m.start() - 32) : m.start()])[-1].lower()
-        if not any(w in _COMPLEX_NEGATION_WORDS for w in re.findall(r"[a-z]+", pre)[-3:]):
+        ws = re.findall(r"[a-z]+", pre)
+        if any(w in _COMPLEX_NEGATION_WORDS for w in ws[-3:]):
+            continue
+        is_hand = reject_hand_noun and m.group(0).lower().startswith(("hand ", "hands "))
+        if not (is_hand and ws and ws[-1] in _HAND_NOUN_PREFIXES):
             return True
     return False
 
@@ -564,7 +576,7 @@ def is_complex_timing_or_prop_motion(
     text = motion_text if motion_text is not None else prompts._effective_motion_text(shot)
     if not text:
         return False, None
-    if _has_unnegated_match(_COMPLEX_MULTI_ACTOR_TIMING_RE, text):
+    if _has_unnegated_match(_COMPLEX_MULTI_ACTOR_TIMING_RE, text, reject_hand_noun=True):
         return True, "multi_actor_timing"
     if _has_unnegated_match(_COMPLEX_FINE_MOTOR_PROP_RE, text):
         return True, "complex_prop_manipulation"
@@ -1432,7 +1444,6 @@ class RetryPolicy:
         identical_limit = self._config.max_identical_prompt_attempts
         if (
             kind is AssetKind.VIDEO
-            and identical_limit is not None
             and strategy
             in (RetryStrategy.NEW_SEED, RetryStrategy.REWRITE_PROMPT, RetryStrategy.ADJUST_PARAMS)
             and pending is None
@@ -1452,19 +1463,20 @@ class RetryPolicy:
         ):
             identical_run = _identical_failed_prompt_run(cycle_prior)
             complex_motion, complex_kind = is_complex_timing_or_prop_motion(shot)
-            failed_video_tries = sum(
+            failed_tries = sum(
                 1
                 for a in cycle_prior
-                if a.error is None
-                and a.qc is not None
+                if not a.error
+                and a.qc
                 and not a.qc.passed
                 and not _only_vision_unverified_failures(a)
             )
-            if identical_run >= identical_limit or (complex_motion and failed_video_tries >= 2):
+            identical_hit = identical_limit is not None and identical_run >= identical_limit
+            if identical_hit or (complex_motion and failed_tries >= 2):
                 log.info(
                     "%s video: escalating after %d failed attempt(s) (%s) to structural simplify",
                     shot.id,
-                    max(identical_run, failed_video_tries),
+                    max(identical_run, failed_tries),
                     complex_kind or "identical_prompt",
                 )
                 return AttemptPlan(
@@ -1559,8 +1571,7 @@ class RetryPolicy:
                 structural_simplify=plan.structural_simplify,
                 propose_cut_redesign=plan.propose_cut_redesign,
             )
-            structural = plan.structural_simplify
-            propose_redesign = plan.propose_cut_redesign
+            structural, redesign = plan.structural_simplify, plan.propose_cut_redesign
             redesign_note = plan.redesign_suggestion
             plan = self._apply_retry_action(
                 shot,
@@ -1601,7 +1612,7 @@ class RetryPolicy:
                 plan = replace(
                     plan,
                     structural_simplify=True,
-                    propose_cut_redesign=propose_redesign,
+                    propose_cut_redesign=redesign,
                     redesign_suggestion=redesign_note,
                 )
             state.director_note = None

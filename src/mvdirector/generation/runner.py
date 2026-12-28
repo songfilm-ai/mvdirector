@@ -4302,14 +4302,14 @@ class ShotRunner:
 
     def _is_static_pin_active(self, shot: Shot) -> bool:
         """True when same-frame FLF2V static camera pinning is requested AND passes all guards."""
-        ov = shot.video.retry_override
-        if not (
-            (shot.flf2v_static_pin or (ov and ov.flf2v_static_pin))
-            and self._can_flf2v_static_pin(shot)
-        ):
+        if not self._can_flf2v_static_pin(shot):
             return False
         cap = self._project.config.video.flf2v_static_pin_max_share
-        return evaluate_flf2v_static_pin(shot, self._manifest, max_share=cap)[0]
+        with self._manifest_lock:
+            ov = shot.video.retry_override
+            if not (shot.flf2v_static_pin or (ov and ov.flf2v_static_pin)):
+                return False
+            return evaluate_flf2v_static_pin(shot, self._manifest, max_share=cap)[0]
 
     def _maybe_activate_static_pin_on_drift(self, shot: Shot, state: AssetState) -> bool:
         """Opt-in retry hook: self-pin ``end_image = start_image`` after camera/framing drift."""
@@ -6501,13 +6501,13 @@ class ShotRunner:
                 and still.path is not None
                 and self._project.path(still.path).is_file()
             )
-            has_static_pin = (
+            has_pin = bool(
                 self._is_static_pin_active(shot)
-                and still is not None
-                and still.path is not None
+                and still
+                and still.path
                 and self._project.path(still.path).is_file()
             )
-            if not (has_end_file or has_zoom_guide or has_static_pin):
+            if not (has_end_file or has_zoom_guide or has_pin):
                 return "end_image"
         return None
 
@@ -8500,25 +8500,25 @@ class ShotRunner:
         ]
         if not evaluated:
             return None
-        if shot.type is ShotType.LIPSYNC:
-            failure_kind = classify_video_lipsync_failure(evaluated[-1].qc)
-            if failure_kind == "background_drift":
-                return model_limit_info("background_drift")
-            if failure_kind in ("lipsync_tracking", "mixed") and (
-                self._is_lead_vocal_lipsync_shot(shot)
-                or self._project.config.retry.lipsync_fallback_mode == "broll"
-            ):
-                return model_limit_info("lipsync_tracking")
-        orig_motion = (shot.spec.motion_action if shot.spec else "") or shot.motion_prompt
-        if (
-            len(evaluated) >= 2
-            and all(a.qc is not None and not a.qc.passed for a in evaluated[-2:])
-            and (
-                is_complex_timing_or_prop_motion(shot)[0]
-                or is_complex_timing_or_prop_motion(shot, motion_text=orig_motion)[0]
-            )
+        if shot.type is not ShotType.LIPSYNC:
+            return self._infer_complex_motion_limit(shot, evaluated)
+        failure_kind = classify_video_lipsync_failure(evaluated[-1].qc)
+        if failure_kind == "background_drift":
+            return model_limit_info("background_drift")
+        if failure_kind in ("lipsync_tracking", "mixed") and (
+            self._is_lead_vocal_lipsync_shot(shot)
+            or self._project.config.retry.lipsync_fallback_mode == "broll"
         ):
-            return model_limit_info("complex_timing_or_prop_manipulation")
+            return model_limit_info("lipsync_tracking")
+        return self._infer_complex_motion_limit(shot, evaluated)
+
+    @staticmethod
+    def _infer_complex_motion_limit(shot: Shot, evaluated: list[Attempt]) -> ModelLimitInfo | None:
+        orig = (shot.spec.motion_action if shot.spec else "") or shot.motion_prompt
+        if len(evaluated) >= 2 and all(a.qc and not a.qc.passed for a in evaluated[-2:]):
+            hit = is_complex_timing_or_prop_motion(shot)[0]
+            if hit or is_complex_timing_or_prop_motion(shot, motion_text=orig)[0]:
+                return model_limit_info("complex_timing_or_prop_manipulation")
         return None
 
     def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:
