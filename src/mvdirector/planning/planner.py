@@ -94,6 +94,7 @@ from mvdirector.models import (
     normalize_exclusions,
     sanitize_prompt_text,
     section_listed,
+    shot_prose_fingerprint,
     update_shot_spec,
     validate_safe_id,
 )
@@ -6213,6 +6214,148 @@ def _section_is_explicit_tag(label: str | None) -> bool:
     return explicit
 
 
+_FULL_CAST_ENSEMBLE_PHRASES = frozenset(
+    {
+        "all",
+        "all voices",
+        "all vocals",
+        "all singers",
+        "all members",
+        "everyone",
+        "ensemble",
+        "together",
+        "unison",
+        "in unison",
+        "full band",
+        "full cast",
+        "choir",
+        "group",
+        "trio",
+        "quartet",
+        "todos",
+        "tous",
+        "juntos",
+        "zusammen",
+        "insieme",
+        "вместе",
+        "хор",
+        "全員",
+        "みんなで",
+        "合唱",
+        "함께",
+        "같이",
+        "떼창",
+    }
+)
+_FINALE_SECTION_TOKENS = frozenset(
+    {
+        "finale",
+        "final",
+        "last",
+        "closing",
+        "climax",
+        "grand",
+        "最終",
+        "ラスト",
+        "마지막",
+    }
+)
+_SOLO_VERSE_SECTION_TOKENS = frozenset(
+    {
+        "verse",
+        "pre",
+        "prechorus",
+        "rap",
+        "strophe",
+        "couplet",
+        "verso",
+        "куплет",
+        "벌스",
+        "절",
+        "aメロ",
+        "bメロ",
+    }
+)
+_SAFE_LISTENER_STAGING_PHRASES = (
+    "over-the-shoulder",
+    "over the shoulder",
+    "over_the_shoulder",
+    "from behind",
+    "back turned",
+    "back of",
+    "rear view",
+    "in profile",
+    "side profile",
+    "soft profile",
+    "facing away",
+    "turned away",
+    "silhouette",
+    "out of focus in the background",
+    "blurred in the background",
+    "soft-focus background",
+    "listening silently",
+)
+
+
+def _alnum_tokens(text: str | None) -> list[str]:
+    if not text:
+        return []
+    return "".join(ch if ch.isalnum() else " " for ch in text.casefold()).split()
+
+
+def _is_full_cast_ensemble_cue(section: str | None) -> bool:
+    """True when ``section`` explicitly cues full-cast/unison singing (not a 2-person duet)."""
+    if not section or section_singers(section) is not None:
+        return False
+    cue, _ = section_cue(section)
+    head = cue.split(",", 1)[0].strip()
+    norm = " ".join(_alnum_tokens(head))
+    if norm in _FULL_CAST_ENSEMBLE_PHRASES:
+        return True
+    if any(tok in _FULL_CAST_ENSEMBLE_PHRASES for tok in norm.split()):
+        return True
+    return _is_unison_finale_section(section)
+
+
+def _is_unison_finale_section(section: str | None) -> bool:
+    """True when ``section`` is a finale/final-chorus header with an ensemble/unison vocal cue."""
+    if not section or section_singers(section) is not None:
+        return False
+    tokens = _alnum_tokens(section)
+    if not tokens:
+        return False
+    if any(tok in _FINALE_SECTION_TOKENS for tok in tokens):
+        return True
+    return "outro" in tokens and _is_hook_section(section)
+
+
+def _is_solo_verse_section(section: str | None) -> bool:
+    """True when ``section`` labels a verse/pre-chorus/rap section (excluding hooks/finales)."""
+    if not section or _is_hook_section(section):
+        return False
+    head = section.split(":", 1)[0]
+    tokens = _alnum_tokens(head)
+    return any(tok in _SOLO_VERSE_SECTION_TOKENS for tok in tokens)
+
+
+def _has_safe_silent_listener_staging(shot: Shot) -> bool:
+    """True when a silent co-star in ``shot`` is already framed away from frontal lip-sync bleed."""
+    if shot.ots_shoulder:
+        return True
+    if shot.spec is not None and shot.spec.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER:
+        return True
+    angle = (shot.camera_angle or "").casefold()
+    if any(tok in angle for tok in ("over-the-shoulder", "over the shoulder", "over_the_shoulder")):
+        return True
+    scene = (
+        shot.spec.still_scene
+        if shot.spec is not None and shot.spec.still_scene
+        else shot.still_prompt
+    )
+    scene_low = (scene or "").casefold()
+    return any(phrase in scene_low for phrase in _SAFE_LISTENER_STAGING_PHRASES)
+
+
 def _section_singers_for_shot(
     shot: Shot,
     characters: dict[str, Character],
@@ -6223,6 +6366,8 @@ def _section_singers_for_shot(
         return []
     cues = section_singers(shot.section)
     if cues is None:
+        if _is_full_cast_ensemble_cue(shot.section):
+            return list(characters.keys())[:MAX_SIMULTANEOUS_MEMBERS]
         return _duet_character_ids(characters, voice_map)
     named = _section_named_singers(shot.section, characters)
     if named:
@@ -6233,6 +6378,15 @@ def _section_singers_for_shot(
         if cid and cid not in resolved:
             resolved.append(cid)
     return resolved
+
+
+def resolve_section_vocalists(
+    shot: Shot,
+    characters: dict[str, Character],
+    voice_map: dict[str, str] | None = None,
+) -> list[str]:
+    """Deterministically resolve section-header vocalists for ``shot`` (capped at cast limit)."""
+    return _section_singers_for_shot(shot, characters, voice_map)[:MAX_SIMULTANEOUS_MEMBERS]
 
 
 def _shot_voice_dominance(shot: Shot, analysis: Analysis) -> tuple[str | None, float, float]:
@@ -6309,6 +6463,278 @@ def _resolve_shot_singers(
         if len(sec_singers) == 1 and share >= 0.85:
             return [acoustic_char]
     return sec_singers
+
+
+def resolve_shot_singers(
+    shot: Shot,
+    analysis: Analysis | None,
+    characters: dict[str, Character],
+    voice_map: dict[str, str] | None = None,
+    *,
+    solo_vocals: bool = False,
+) -> list[str]:
+    """Public deterministic vocalist resolver combining section headers and vocal turns."""
+    return _resolve_shot_singers(
+        shot,
+        analysis,
+        characters,
+        voice_map,
+        solo_vocals=solo_vocals,
+    )[:MAX_SIMULTANEOUS_MEMBERS]
+
+
+def _manifest_active_cast_ids(manifest: Manifest) -> list[str]:
+    """Ordered canonical cast ids active across ``manifest`` (capped at cast limit)."""
+    if not manifest.characters:
+        return []
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for shot in manifest.shots:
+        for raw_cid in (
+            *shot.singers,
+            *shot.characters,
+            *([shot.character] if shot.character else []),
+        ):
+            cid = manifest.resolve_character_id(raw_cid)
+            if cid and cid not in seen:
+                seen.add(cid)
+                ordered.append(cid)
+    for cid in manifest.characters:
+        if cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered[:MAX_SIMULTANEOUS_MEMBERS]
+
+
+def validate_manifest_vocalists(
+    manifest: Manifest,
+    *,
+    analysis: Analysis | None = None,
+    voice_map: dict[str, str] | None = None,
+    solo_vocals: bool = False,
+) -> list[str]:
+    """Deterministically sync ``shot.singers``, solo-verse framing, and unison finale lineups.
+
+    Enforces four invariants after planning without requiring an LLM:
+    1. Non-``LIPSYNC`` shots carry ``singers=[]``.
+    2. Solo-section ``LIPSYNC`` shots bind ``shot.singers``, ``shot.character``, and leading
+       ``shot.characters`` to the declared vocalist; solo-verse multi-character shots without
+       back/profile-listener staging are steered to single-performer or side-profile-listener
+       framing to avoid multi-face lip-sync spillover.
+    3. Unison/ensemble ``LIPSYNC`` shots (and unison finales with full active cast) expand
+       ``shot.singers`` and ``shot.characters`` to include every declared active vocalist (widening
+       ``close_up`` to ``medium_close`` when 2+ singers appear).
+    4. User-locked shots (``user_locked_type``), user-owned raw prompts, and unlabeled/instrumental
+       sections are respected without fabricating section attribution.
+    """
+    notes: list[str] = []
+    if not manifest.characters:
+        for shot in manifest.shots:
+            if shot.type is not ShotType.LIPSYNC and shot.singers:
+                shot.singers = []
+                notes.append(f"{shot.id}: cleared stale singers on {shot.type.value}")
+        return notes
+
+    if len(manifest.characters) == 1:
+        sole_id = next(iter(manifest.characters))
+        for shot in manifest.shots:
+            if shot.type is not ShotType.LIPSYNC:
+                if shot.singers:
+                    shot.singers = []
+                    notes.append(f"{shot.id}: cleared stale singers on {shot.type.value}")
+                continue
+            if shot.singers != [sole_id]:
+                shot.singers = [sole_id]
+                notes.append(f"{shot.id}: bound single-cast lipsync singers to [{sole_id}]")
+        return notes
+
+    active_cast = _manifest_active_cast_ids(manifest)
+    for shot in manifest.shots:
+        if shot.type is not ShotType.LIPSYNC:
+            if shot.singers:
+                shot.singers = []
+                notes.append(f"{shot.id}: cleared stale singers on {shot.type.value}")
+            continue
+
+        # Canonicalize any existing characters/singers against the manifest roster.
+        canon_chars: list[str] = []
+        for raw_cid in shot.characters:
+            cid = manifest.resolve_character_id(raw_cid)
+            if cid and cid not in canon_chars:
+                canon_chars.append(cid)
+        if not canon_chars and shot.character:
+            lead = manifest.resolve_character_id(shot.character)
+            if lead:
+                canon_chars = [lead]
+        canon_singers: list[str] = []
+        for raw_cid in shot.singers:
+            cid = manifest.resolve_character_id(raw_cid)
+            if cid and cid not in canon_singers:
+                canon_singers.append(cid)
+
+        resolved = resolve_shot_singers(
+            shot,
+            analysis,
+            manifest.characters,
+            voice_map,
+            solo_vocals=solo_vocals,
+        )
+        is_finale_unison = _is_unison_finale_section(shot.section) and (
+            len(resolved) >= 2 or section_singers(shot.section) is None
+        )
+        if is_finale_unison:
+            target_ensemble: list[str] = []
+            for cid in (*resolved, *active_cast):
+                if cid in manifest.characters and cid not in target_ensemble:
+                    target_ensemble.append(cid)
+            resolved = target_ensemble[:MAX_SIMULTANEOUS_MEMBERS]
+
+        # Respect creator-locked shot types: never drop locked cast or overwrite valid explicit
+        # singers, only sanitize unknown IDs and populate empty singers deterministically.
+        if shot.user_locked_type:
+            shot.characters = canon_chars[:MAX_SIMULTANEOUS_MEMBERS]
+            allowed_locked = set(shot.characters)
+            valid_locked_singers = [
+                cid for cid in canon_singers if not allowed_locked or cid in allowed_locked
+            ]
+            if valid_locked_singers:
+                shot.singers = valid_locked_singers[:MAX_SIMULTANEOUS_MEMBERS]
+            elif resolved:
+                in_frame = [cid for cid in resolved if not allowed_locked or cid in allowed_locked]
+                shot.singers = (
+                    in_frame
+                    if in_frame
+                    else ([shot.characters[0]] if shot.characters else resolved[:1])
+                )
+            elif shot.characters:
+                lead = manifest.resolve_character_id(shot.character)
+                shot.singers = [lead] if lead and lead in allowed_locked else [shot.characters[0]]
+            continue
+
+        # Unlabeled or instrumental section with no declared/acoustic vocalist: preserve cast
+        # without fabricating section attribution, only keeping singers consistent with cast.
+        if not resolved:
+            shot.characters = canon_chars[:MAX_SIMULTANEOUS_MEMBERS]
+            allowed = set(shot.characters)
+            filtered_singers = [cid for cid in canon_singers if not allowed or cid in allowed]
+            if filtered_singers:
+                shot.singers = filtered_singers[:MAX_SIMULTANEOUS_MEMBERS]
+            elif shot.characters:
+                if len(shot.characters) >= 2 and _TOGETHER_PROMPT_RE.search(
+                    f"{shot.still_prompt} {shot.motion_prompt}"
+                ):
+                    shot.singers = list(shot.characters[:MAX_SIMULTANEOUS_MEMBERS])
+                else:
+                    lead = manifest.resolve_character_id(shot.character)
+                    shot.singers = [lead] if lead and lead in allowed else [shot.characters[0]]
+            continue
+
+        # Solo declared vocalist.
+        if len(resolved) == 1:
+            vocalist = resolved[0]
+            next_chars = [vocalist, *(cid for cid in canon_chars if cid != vocalist)][
+                :MAX_SIMULTANEOUS_MEMBERS
+            ]
+            if shot.framing is Framing.CLOSE_UP and len(next_chars) > 1:
+                next_chars = [vocalist]
+                notes.append(f"{shot.id}: clamped solo close_up cast to [{vocalist}]")
+            elif (
+                len(next_chars) > 1
+                and _is_solo_verse_section(shot.section)
+                and not _has_safe_silent_listener_staging(shot)
+            ):
+                scene_text = (
+                    shot.spec.still_scene
+                    if shot.spec is not None and shot.spec.still_scene
+                    else shot.still_prompt
+                )
+                mentioned = set(
+                    _characters_in_text(
+                        _strip_negated_cast_phrases(scene_text or ""),
+                        manifest.characters,
+                    )
+                )
+                named_listeners = [cid for cid in next_chars[1:] if cid in mentioned]
+                is_user_raw = bool(
+                    shot.raw_override is not None and shot.raw_override.bypass_structured_render
+                )
+                if not named_listeners or is_user_raw:
+                    next_chars = [vocalist]
+                    notes.append(
+                        f"{shot.id}: steered solo-verse lipsync to single-performer [{vocalist}]"
+                    )
+                else:
+                    next_chars = [vocalist, *named_listeners][:MAX_SIMULTANEOUS_MEMBERS]
+                    listener_names = prompts.join_names(
+                        [manifest.characters[cid].name or cid for cid in named_listeners]
+                    )
+                    vocalist_name = manifest.characters[vocalist].name or vocalist
+                    base_scene = (scene_text or "").strip()
+                    sep = " " if base_scene.endswith((".", "!", "?")) else ". "
+                    updated_scene = (
+                        f"{base_scene}{sep}{listener_names} turned in soft side profile "
+                        f"listening silently while {vocalist_name} faces the camera."
+                        if base_scene
+                        else (
+                            f"{vocalist_name} faces the camera singing with {listener_names} "
+                            "turned in soft side profile listening silently."
+                        )
+                    )
+                    spec_kwargs: dict[str, Any] = {"still_scene": updated_scene}
+                    if shot.spec is not None and shot.spec.motion_facts is not None:
+                        spec_kwargs["motion_facts"] = shot.spec.motion_facts.model_copy(
+                            update={
+                                "prose_hash": shot_prose_fingerprint(
+                                    updated_scene, shot.spec.motion_action
+                                )
+                            }
+                        )
+                    update_shot_spec(shot, **spec_kwargs)
+                    notes.append(
+                        f"{shot.id}: steered solo-verse listener(s) {named_listeners} to "
+                        "side-profile staging"
+                    )
+
+            if shot.singers != [vocalist]:
+                notes.append(
+                    f"{shot.id}: bound solo vocalist singers {shot.singers} -> [{vocalist}]"
+                )
+            shot.singers = [vocalist]
+            shot.character = vocalist
+            shot.characters = next_chars
+            if shot.character_wardrobes:
+                kept_set = set(next_chars)
+                shot.character_wardrobes = {
+                    cid: w for cid, w in shot.character_wardrobes.items() if cid in kept_set
+                }
+            continue
+
+        # Unison / ensemble declared vocalists (2+ singers, including unison finales).
+        target_singers = resolved[:MAX_SIMULTANEOUS_MEMBERS]
+        lead_id = manifest.resolve_character_id(shot.character) if shot.character else None
+        if lead_id not in target_singers:
+            lead_id = target_singers[0]
+        ordered_singers = [lead_id, *(cid for cid in target_singers if cid != lead_id)]
+        next_chars = [
+            *ordered_singers,
+            *(cid for cid in canon_chars if cid not in ordered_singers),
+        ][:MAX_SIMULTANEOUS_MEMBERS]
+        if shot.singers != ordered_singers or shot.characters != next_chars:
+            notes.append(
+                f"{shot.id}: synced unison lineup singers={ordered_singers} cast={next_chars}"
+            )
+        shot.singers = ordered_singers
+        shot.character = lead_id
+        shot.characters = next_chars
+        if shot.character_wardrobes:
+            for cid in next_chars:
+                if cid not in shot.character_wardrobes and manifest.characters[cid].wardrobe:
+                    shot.character_wardrobes[cid] = manifest.characters[cid].wardrobe[0].id
+        if shot.framing is Framing.CLOSE_UP and len(next_chars) >= 2:
+            update_shot_spec(shot, framing=Framing.MEDIUM_CLOSE)
+            notes.append(f"{shot.id}: widened unison closeup to medium_close")
+
+    return notes
 
 
 def _shot_singer_hint(
@@ -7210,6 +7636,18 @@ def _direct_shots(
             len(prop_stats.tightened_to_detail),
             ", ".join(prop_stats.tightened_to_detail) or "-",
         )
+    vocalist_notes = validate_manifest_vocalists(
+        manifest,
+        analysis=analysis,
+        voice_map=voice_map,
+        solo_vocals=effective_solo_vocals,
+    )
+    if vocalist_notes:
+        log.info(
+            "Post-plan vocalist validator applied %d adjustment(s): %s",
+            len(vocalist_notes),
+            "; ".join(vocalist_notes[:6]),
+        )
     repair_manifest_prompts(
         manifest,
         config=config,
@@ -7862,9 +8300,20 @@ def _ask_for_batch(
             )
             if len(resolved_singers) >= 2:
                 joined = ", ".join(repr(cid) for cid in resolved_singers)
-                singer_hint = f"vocal='together' singers=[{joined}] "
+                finale_note = (
+                    " unison_finale=true (include full active cast on camera)"
+                    if _is_unison_finale_section(s.section)
+                    else ""
+                )
+                singer_hint = f"vocal='together' singers=[{joined}]{finale_note} "
             elif len(resolved_singers) == 1:
-                singer_hint = f"vocal='solo' singer={resolved_singers[0]!r} "
+                solo_guard = (
+                    " (solo verse: prefer single-performer framing, or place any silent "
+                    "listener turned in soft side profile so only the vocalist faces camera)"
+                    if s.type is ShotType.LIPSYNC and _is_solo_verse_section(s.section)
+                    else ""
+                )
+                singer_hint = f"vocal='solo' singer={resolved_singers[0]!r}{solo_guard} "
             elif not solo_vocals:
                 sec_chars = _characters_in_text(s.section, manifest.characters)
                 if sec_chars:
