@@ -45,6 +45,7 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "composited_surface",
     "refs",
     "character",
+    "expression",
     "props",
     "setting",
     "lighting",
@@ -1440,6 +1441,7 @@ _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "preservation": "governed",
     "refs": "refs",
     "character": "identity",
+    "expression": "flavor",
     "props": "identity",
     "scene": "action",
     "setting": "setting",
@@ -1784,6 +1786,9 @@ def render_still_prompt_with_report(
         ),
         "composited_surface": composited_surface_clause(resolved.composited_surface, video=False),
         "character": character_clause,
+        "expression": _render_singing_still_expression_clause(
+            resolved, bound_references=bound_references
+        ),
         "props": props_clause,
         "setting": setting_clause,
         "lighting": lighting_clause,
@@ -1884,6 +1889,38 @@ def _hands_reported_out_of_tight_vocal_frame(resolved: ResolvedShotIntent) -> bo
         and resolved.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
         and resolved.face_visibility not in _HIDDEN_VOCAL_FACE_VISIBILITIES
     )
+
+
+def _render_singing_still_expression_clause(
+    resolved: ResolvedShotIntent,
+    *,
+    bound_references: Sequence[str] | None = None,
+) -> str:
+    """Compact upper-face + poised staging for expressive Frame-1 lip-sync stills.
+
+    Drives brows and eyes according to vocal delivery regime/intensity while keeping
+    the mouth relaxed and poised (avoiding wide-open jaw cues) so vocal-onset and
+    silent-lead-in clips preserve lip-sync alignment.
+    """
+    if (
+        resolved.shot_type is not ShotType.LIPSYNC
+        or resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES
+        or resolved.is_face_obscured
+        or resolved.mouth_state is MouthStateMode.CLOSED
+        or resolved.is_tight_insert
+        or resolved.is_distant_subject
+        or resolved.is_uninhabited_broll
+        or "repair_source" in (bound_references or ())
+    ):
+        return ""
+    vd = resolved.vocal_dynamics
+    intensity = vd.intensity if vd is not None else resolved.shot_intensity
+    regime = vd.delivery_regime if vd is not None else "normal"
+    if regime == "belt" or (regime == "normal" and intensity >= 0.72):
+        return "Lifted brows, alert expressive eyes, poise."
+    if regime == "whisper" or (regime == "normal" and intensity < 0.32):
+        return "Softened brows, intimate gaze, gentle poise."
+    return "Engaged expressive eyes, subtle brow lift."
 
 
 def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
