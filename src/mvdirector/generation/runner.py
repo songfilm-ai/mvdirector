@@ -23,9 +23,10 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
@@ -110,6 +111,7 @@ from mvdirector.planning.resolver import (
     effective_shot_still_scene,
     resolve_shot_intent,
 )
+from mvdirector.planning.section_lock import _section_key
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.planning.telemetry import (
     PromptEventSink,
@@ -144,7 +146,7 @@ from mvdirector.retry import (
     model_limit_info,
     select_escalation_profile,
 )
-from mvdirector.store import atomic_write
+from mvdirector.store import atomic_write, path_is_file
 
 log = logging.getLogger(__name__)
 
@@ -3228,6 +3230,95 @@ class ShotRunner:
                 return path
         return None
 
+    def _preceding_lighting_anchor_for(
+        self,
+        shot: Shot,
+        template: WorkflowTemplate,
+        *,
+        used_targets: set[tuple[str, str]] | None = None,
+        existing_paths: Collection[Path] | None = None,
+    ) -> tuple[str, str, Path] | None:
+        """Return ``(slot_param, "lighting_anchor_image", path)`` from the nearest prior shot.
+
+        Active only when ``planning.section_continuity_lock`` is enabled, keeping lighting,
+        color temperature, and atmosphere consistent across cuts within one section run.
+        """
+        if not self._project.config.planning.section_continuity_lock:
+            return None
+        if shot.is_flashback or shot.continuity is ContinuityMode.CONTINUE:
+            return None
+        if shot.still.retry_override and shot.still.retry_override.drop_plate:
+            return None
+        anchors_enforced = self._project.config.routing.enforce_approved_anchors or bool(
+            shot.anchor_asset_ids
+        )
+        if anchors_enforced and shot.anchor_asset_ids:
+            return None
+
+        cur_section = _section_key(shot)
+        if not cur_section:
+            return None
+        shots = self._manifest.shots
+        pos = next((i for i, item in enumerate(shots) if item.id == shot.id), None)
+        if pos is None or pos <= 0:
+            return None
+
+        cur_setting = unicodedata.normalize("NFKC", shot.setting or "").strip().casefold()
+        dedup_paths: set[Path] = set()
+        if existing_paths:
+            for existing in existing_paths:
+                with suppress(OSError, RuntimeError, ValueError):
+                    dedup_paths.add(existing.resolve())
+
+        anchor_path: Path | None = None
+        for prev in reversed(shots[:pos]):
+            if prev.is_flashback:
+                continue
+            if _section_key(prev) != cur_section:
+                break
+            prev_setting = unicodedata.normalize("NFKC", prev.setting or "").strip().casefold()
+            if prev_setting != cur_setting:
+                continue
+            if prev.still.status is not AssetStatus.PASSED and not prev.still.is_reviewer_approved:
+                continue
+            attempt = (
+                prev.still.selected
+                if (prev.still.selected is not None and prev.still.selected.path)
+                else (prev.still.best_attempt() or prev.still.active_attempt())
+            )
+            if attempt is None or not attempt.path:
+                continue
+            try:
+                candidate = self._project.path(attempt.path)
+            except ConfigError as exc:
+                log.warning(
+                    "%s: skipping unsafe preceding lighting anchor path %r from %s: %s",
+                    shot.id,
+                    attempt.path,
+                    prev.id,
+                    exc,
+                )
+                continue
+            if not path_is_file(candidate):
+                continue
+            if candidate.resolve() in dedup_paths:
+                return None
+            anchor_path = candidate
+            break
+
+        if anchor_path is None:
+            return None
+
+        candidate_slots = (
+            "lighting_anchor_image",
+            "grade_ref_image",
+            *(f"reference_image_{idx}" for idx in range(2, 11)),
+        )
+        for slot in candidate_slots:
+            if self._has_distinct_ref_target(template, slot, used_targets=used_targets):
+                return (slot, "lighting_anchor_image", anchor_path)
+        return None
+
     def _driving_video_for(self, shot: Shot, template: WorkflowTemplate) -> Path | None:
         if not shot.driving_video or not template.accepts("driving_video"):
             return None
@@ -5235,7 +5326,18 @@ class ShotRunner:
                         *still_refs,
                         ("set_spot_image", "set_spot_image", still_spot_plate),
                     ]
-                    still_targets.update(self._targets_for_params(still_tpl, ("set_spot_image",)))
+                    spot_targets = self._targets_for_params(still_tpl, ("set_spot_image",))
+                    still_targets.update(spot_targets)
+                    still_all_targets.update(spot_targets)
+                lighting_anchor = self._preceding_lighting_anchor_for(
+                    shot,
+                    still_tpl,
+                    used_targets=still_all_targets,
+                    existing_paths=[path for _, _, path in still_refs],
+                )
+                if lighting_anchor is not None:
+                    still_refs = [*still_refs, lighting_anchor]
+                    still_targets.update(self._targets_for_params(still_tpl, (lighting_anchor[0],)))
                 # Align prompt role order with the workflow graph's compacted autogrow
                 # ``images.image*`` slot indices so Picture 1..N never scrambles on 2-3 char
                 # shots with set plates or props.
