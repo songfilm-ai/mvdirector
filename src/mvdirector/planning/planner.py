@@ -2673,10 +2673,16 @@ def _is_chorus_drop_position(shots: Sequence[Shot], pos: int) -> bool:
 
 def _is_non_frontal_shot(shot: Shot) -> bool:
     """True when ``shot`` is staged away from a frontal camera-facing portrait."""
-    if shot.spec is not None:
-        return shot.spec.face_visibility in _NON_FRONTAL_FACE_VISIBILITIES
     if shot.ots_shoulder:
         return True
+    if shot.spec is not None:
+        if shot.spec.camera_angle in (
+            CameraAnglePreset.OVER_THE_SHOULDER,
+            CameraAnglePreset.OVERHEAD,
+        ):
+            return True
+        if shot.spec.face_visibility is not None:
+            return shot.spec.face_visibility in _NON_FRONTAL_FACE_VISIBILITIES
     angle = (shot.camera_angle or "").strip().casefold()
     if angle:
         tokens = "".join(ch if ch.isalnum() else " " for ch in angle).split()
@@ -2687,10 +2693,25 @@ def _is_non_frontal_shot(shot: Shot) -> bool:
 
 def _is_frontal_tight_vocal_shot(shot: Shot) -> bool:
     """True when ``shot`` is framed as a frontal ``close_up`` or ``medium_close`` vocal shot."""
-    framing = shot.spec.framing if shot.spec is not None else shot.framing
+    framing = (
+        shot.spec.framing
+        if shot.spec is not None and shot.spec.framing is not None
+        else shot.framing
+    )
     if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
         return False
     return not _is_non_frontal_shot(shot)
+
+
+def _is_guarded_frontal_locked_performance(shot: Shot) -> bool:
+    """True for an automatic mouth-locked frontal ``PERFORMANCE`` shot kept out of tight framing."""
+    return (
+        shot.type is ShotType.PERFORMANCE
+        and shot.lock_mouth
+        and not shot.user_locked_type
+        and not shot.coverage_group
+        and not _is_non_frontal_shot(shot)
+    )
 
 
 def _confine_auto_performance_framing(shot: Shot) -> None:
@@ -2702,8 +2723,7 @@ def _confine_auto_performance_framing(shot: Shot) -> None:
     spec_updates: dict[str, Any] = {"mouth_state": MouthStateMode.CLOSED}
     if not non_frontal:
         spec_updates["framing"] = target_framing
-        if shot.spec is None or shot.spec.face_visibility is FaceVisibilityMode.FRONTAL:
-            spec_updates["face_visibility"] = FaceVisibilityMode.THREE_QUARTER
+        spec_updates["face_visibility"] = FaceVisibilityMode.THREE_QUARTER
     update_shot_spec(shot, **spec_updates)
 
 
@@ -9498,6 +9518,14 @@ def _apply_creative(
             lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
             raw_still=raw_still_scene,
         )
+        if (
+            has_other_lipsync
+            and _is_guarded_frontal_locked_performance(shot)
+            and _is_frontal_tight_vocal_shot(shot)
+        ):
+            # Reconciler tightened wide -> medium_close for facial detail; keep non-frontal so
+            # mouth-locked performance does not revert to a frontal tight portrait.
+            update_shot_spec(shot, face_visibility=FaceVisibilityMode.THREE_QUARTER)
 
 
 def _unique_prop_states(states: list[PropStateReply]) -> list[PropState]:
@@ -9986,8 +10014,9 @@ def _apply_rule_based(
         return
     perf_face_vis = FaceVisibilityMode.FRONTAL
     if shot.lock_mouth:
-        if chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) or (
-            shot.framing is Framing.WIDE and shot.duration >= 1.5
+        if not shot.coverage_group and (
+            chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            or (shot.framing is Framing.WIDE and shot.duration >= 1.5)
         ):
             chosen_framing = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
         perf_face_vis = FaceVisibilityMode.THREE_QUARTER
@@ -11157,6 +11186,7 @@ def _enforce_section_scale_progression(
 ) -> None:
     if bible.interpretation is None or not bible.interpretation.section_beats:
         return
+    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
     runs: list[tuple[str, list[Shot]]] = []
     for shot in shots:
         if not shot.section:
@@ -11194,6 +11224,12 @@ def _enforce_section_scale_progression(
                 and chosen is Framing.CLOSE_UP
             ):
                 chosen = Framing.MEDIUM_CLOSE
+            if (
+                has_lipsync
+                and _is_guarded_frontal_locked_performance(shot)
+                and chosen in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            ):
+                chosen = Framing.WIDE if shot.duration >= 1.5 else Framing.MEDIUM
             if chosen is not shot.framing and not _is_non_overridable_staging(shot, chosen):
                 update_shot_spec(shot, framing=chosen)
 
@@ -11229,27 +11265,23 @@ def _enforce_framing_readability_and_cuts(
     """Repair unreadable <1.5s wide shots and consecutive same-framing jump cuts."""
     scale_order = [Framing.CLOSE_UP, Framing.MEDIUM_CLOSE, Framing.MEDIUM, Framing.WIDE]
     max_ls_idx = scale_order.index(lipsync_widest)
+    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
 
     # 1. Shots under 1.5s cannot read a wide frame; tighten them deterministically.
     for shot in shots:
         if shot.duration < 1.5 and shot.framing is Framing.WIDE:
-            target_idx = (
-                2
-                if (
-                    len(shot.characters) >= 2
-                    or (
-                        shot.type is ShotType.PERFORMANCE
-                        and shot.lock_mouth
-                        and not _is_non_frontal_shot(shot)
-                    )
-                )
-                else 1
-            )
+            guarded_locked_perf = has_lipsync and _is_guarded_frontal_locked_performance(shot)
+            target_idx = 2 if (len(shot.characters) >= 2 or guarded_locked_perf) else 1
             if shot.type is ShotType.LIPSYNC:
                 target_idx = min(target_idx, max_ls_idx)
             target = scale_order[target_idx]
             if not _is_non_overridable_staging(shot, target):
-                update_shot_spec(shot, framing=target)
+                if guarded_locked_perf:
+                    update_shot_spec(
+                        shot, framing=target, face_visibility=FaceVisibilityMode.THREE_QUARTER
+                    )
+                else:
+                    update_shot_spec(shot, framing=target)
 
     # 2. Break accidental consecutive same-framing jump cuts in the same setting:
     #    - Any run of >= 3 consecutive identical-framing shots in the same setting, OR
@@ -11288,6 +11320,8 @@ def _enforce_framing_readability_and_cuts(
         max_for_dur = 2 if curr.duration < 1.5 else 3
         allowed_max = min(max_ls_idx, max_for_dur) if curr.type is ShotType.LIPSYNC else max_for_dur
         allowed_min = 1 if len(curr.characters) >= 2 else 0
+        if has_lipsync and _is_guarded_frontal_locked_performance(curr):
+            allowed_min = max(allowed_min, 2)
         # Prefer stepping wider on tight PERFORMANCE shots so they breathe out into medium/wide;
         # otherwise step tighter on higher intensity and wider on lower intensity.
         if curr.type is ShotType.PERFORMANCE and cur_idx <= 1:
@@ -11309,7 +11343,6 @@ def _enforce_framing_readability_and_cuts(
     #    shot types and >=2.0s LLM-directed PERFORMANCE shots are boxed between tight shots (or
     #    >60% of >=2.0s PERFORMANCE shots stay stuck in close_up/medium_close), open eligible
     #    PERFORMANCE shots out to medium/wide so physical staging and scale carry the narrative.
-    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
     eligible_perf = [
         i
         for i, s in enumerate(shots)
@@ -11670,9 +11703,13 @@ def _apply_doc2_guards(
         if tagged_shots and not any(
             s.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) for s in tagged_shots
         ):
+            has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
             singer_tagged = [s for s in tagged_shots if s.type.shows_singer] or tagged_shots
             overridable_tagged = [
-                s for s in singer_tagged if not _is_non_overridable_staging(s, Framing.MEDIUM_CLOSE)
+                s
+                for s in singer_tagged
+                if not _is_non_overridable_staging(s, Framing.MEDIUM_CLOSE)
+                and not (has_lipsync and _is_guarded_frontal_locked_performance(s))
             ]
             if overridable_tagged:
                 hero_tight = max(
