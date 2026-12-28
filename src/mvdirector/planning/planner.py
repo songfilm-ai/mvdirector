@@ -6590,43 +6590,59 @@ def validate_manifest_vocalists(
             resolved = target_ensemble[:MAX_SIMULTANEOUS_MEMBERS]
 
         # Respect creator-locked shot types: never drop locked cast or overwrite valid explicit
-        # singers, only sanitize unknown IDs and populate empty singers deterministically.
+        # singers, only sanitize unknown IDs and populate empty singers within locked cast.
         if shot.user_locked_type:
-            shot.characters = canon_chars[:MAX_SIMULTANEOUS_MEMBERS]
-            allowed_locked = set(shot.characters)
-            valid_locked_singers = [
-                cid for cid in canon_singers if not allowed_locked or cid in allowed_locked
-            ]
+            next_locked_chars = canon_chars[:MAX_SIMULTANEOUS_MEMBERS]
+            allowed_locked = set(next_locked_chars)
+            valid_locked_singers = [cid for cid in canon_singers if cid in allowed_locked]
             if valid_locked_singers:
-                shot.singers = valid_locked_singers[:MAX_SIMULTANEOUS_MEMBERS]
+                next_locked_singers = valid_locked_singers[:MAX_SIMULTANEOUS_MEMBERS]
+            elif not next_locked_chars:
+                next_locked_singers = []
             elif resolved:
-                in_frame = [cid for cid in resolved if not allowed_locked or cid in allowed_locked]
-                shot.singers = (
-                    in_frame
-                    if in_frame
-                    else ([shot.characters[0]] if shot.characters else resolved[:1])
-                )
-            elif shot.characters:
+                in_frame = [cid for cid in resolved if cid in allowed_locked]
+                next_locked_singers = in_frame if in_frame else [next_locked_chars[0]]
+            else:
                 lead = manifest.resolve_character_id(shot.character)
-                shot.singers = [lead] if lead and lead in allowed_locked else [shot.characters[0]]
+                next_locked_singers = (
+                    [lead] if lead and lead in allowed_locked else [next_locked_chars[0]]
+                )
+            if shot.characters != next_locked_chars or shot.singers != next_locked_singers:
+                notes.append(
+                    f"{shot.id}: sanitized user-locked cast={next_locked_chars} "
+                    f"singers={next_locked_singers}"
+                )
+            shot.characters = next_locked_chars
+            shot.singers = next_locked_singers
             continue
 
         # Unlabeled or instrumental section with no declared/acoustic vocalist: preserve cast
         # without fabricating section attribution, only keeping singers consistent with cast.
         if not resolved:
-            shot.characters = canon_chars[:MAX_SIMULTANEOUS_MEMBERS]
-            allowed = set(shot.characters)
-            filtered_singers = [cid for cid in canon_singers if not allowed or cid in allowed]
+            next_unlabeled_chars = canon_chars[:MAX_SIMULTANEOUS_MEMBERS]
+            allowed = set(next_unlabeled_chars)
+            filtered_singers = [cid for cid in canon_singers if cid in allowed]
             if filtered_singers:
-                shot.singers = filtered_singers[:MAX_SIMULTANEOUS_MEMBERS]
-            elif shot.characters:
-                if len(shot.characters) >= 2 and _TOGETHER_PROMPT_RE.search(
+                next_unlabeled_singers = filtered_singers[:MAX_SIMULTANEOUS_MEMBERS]
+            elif next_unlabeled_chars:
+                if len(next_unlabeled_chars) >= 2 and _TOGETHER_PROMPT_RE.search(
                     f"{shot.still_prompt} {shot.motion_prompt}"
                 ):
-                    shot.singers = list(shot.characters[:MAX_SIMULTANEOUS_MEMBERS])
+                    next_unlabeled_singers = list(next_unlabeled_chars)
                 else:
                     lead = manifest.resolve_character_id(shot.character)
-                    shot.singers = [lead] if lead and lead in allowed else [shot.characters[0]]
+                    next_unlabeled_singers = (
+                        [lead] if lead and lead in allowed else [next_unlabeled_chars[0]]
+                    )
+            else:
+                next_unlabeled_singers = []
+            if shot.characters != next_unlabeled_chars or shot.singers != next_unlabeled_singers:
+                notes.append(
+                    f"{shot.id}: synced unlabeled singers={next_unlabeled_singers} "
+                    f"cast={next_unlabeled_chars}"
+                )
+            shot.characters = next_unlabeled_chars
+            shot.singers = next_unlabeled_singers
             continue
 
         # Solo declared vocalist.

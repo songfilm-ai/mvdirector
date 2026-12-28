@@ -444,3 +444,65 @@ def test_resolve_section_vocalists_and_post_plan_validator_enforce_solo_and_unis
     assert sh2.singers == ["aria", "bram", "claire"]
     assert sh2.characters == ["aria", "bram", "claire"]
     assert sh2.framing is Framing.MEDIUM_CLOSE
+
+    # 4. Boundary: user_locked_type with empty cast never leaks unknown/phantom singers, and
+    #    unison finale with diarized solo voice_1 still expands to full active cast (capped at 8).
+    locked_empty = Shot(
+        id="s_lock_empty",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Verse 1: Aria",
+        character=None,
+        characters=[],
+        singers=["unknown_id"],
+        user_locked_type=True,
+        audio_slice=AudioSlice(path="a.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+    )
+    diar_solo_finale = Shot(
+        id="s_fin_diar",
+        index=1,
+        start=4.0,
+        end=8.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Final Chorus: Unison",
+        character="aria",
+        characters=["aria"],
+        singers=["aria"],
+        audio_slice=AudioSlice(path="a.wav", start=4.0, end=8.0, head_handle=0.0),
+        num_frames=97,
+    )
+    m_bound = Manifest(
+        title="Boundaries",
+        duration=8.0,
+        fps=24,
+        characters=trio_cast,
+        shots=[locked_empty, diar_solo_finale],
+    )
+    diar_v1 = Analysis(
+        duration=8.0,
+        tempo_bpm=120.0,
+        beats=[],
+        bars=[],
+        bar_intensity=[],
+        vocal_windows=[],
+        vocal_turns=[VocalTurn(start=4.0, end=8.0, voice="voice_1", median_f0_hz=200.0)],
+    )
+    bound_notes = validate_manifest_vocalists(
+        m_bound, analysis=diar_v1, voice_map={"voice_1": "aria", "voice_2": "bram"}
+    )
+    assert bound_notes
+    assert locked_empty.characters == []
+    assert locked_empty.singers == []
+    assert diar_solo_finale.singers == ["aria", "bram", "claire"]
+    assert diar_solo_finale.characters == ["aria", "bram", "claire"]
+    assert (
+        validate_manifest_vocalists(
+            m_bound, analysis=diar_v1, voice_map={"voice_1": "aria", "voice_2": "bram"}
+        )
+        == []
+    )
