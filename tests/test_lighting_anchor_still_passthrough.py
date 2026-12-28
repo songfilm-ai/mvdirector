@@ -898,3 +898,37 @@ def test_lighting_anchor_skips_corrupted_paths_and_flashback_section_transitions
         "lighting_anchor_image",
         project.path("assets/stills/s001_a01.png"),
     )
+
+
+def test_lighting_anchor_empty_setting_does_not_match_named_setting(tmp_path: Path) -> None:
+    project, lead_rel, plate_rel = _setup_project(tmp_path, section_continuity_lock=True)
+    prev_rel = "assets/stills/s001_a01.png"
+    prev_path = project.path(prev_rel)
+    prev_path.parent.mkdir(parents=True, exist_ok=True)
+    prev_path.write_bytes(b"s001-still")
+
+    s_named = _make_shot(
+        "s001",
+        0,
+        section="Verse 1",
+        setting="Harbor Hall",
+        still_state=AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="p",
+                    path=prev_rel,
+                )
+            ],
+        ),
+    )
+    s_unset_setting = _make_shot("s002", 1, section="Verse 1", setting="")
+    manifest = _make_manifest([s_named, s_unset_setting], lead_rel, plate_rel)
+    tpl = _make_autogrow_still_template(include_lighting_anchor=True)
+    runner, _ = _make_runner(project, manifest, tpl)
+
+    assert runner._preceding_lighting_anchor_for(s_unset_setting, tpl) is None

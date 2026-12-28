@@ -3273,10 +3273,9 @@ class ShotRunner:
                 continue
             if _section_key(prev) != cur_section:
                 break
-            if cur_setting:
-                prev_setting = unicodedata.normalize("NFKC", prev.setting or "").strip().casefold()
-                if prev_setting != cur_setting:
-                    continue
+            prev_setting = unicodedata.normalize("NFKC", prev.setting or "").strip().casefold()
+            if prev_setting != cur_setting:
+                continue
             if prev.still.status is not AssetStatus.PASSED and not prev.still.is_reviewer_approved:
                 continue
             attempt = (
