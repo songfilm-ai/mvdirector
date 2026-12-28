@@ -298,7 +298,7 @@ _SHEET_FULL_BODY_RE = re.compile(
 )
 _SHEET_HANDS_FREE_CLOSEUP_RE = re.compile(
     r"\b(?:hands[- ]free|(?:arms|hands)\s+(?:relaxed|resting)\s+at\s+(?:the\s+)?(?:sides|waist)"
-    r"|hands\s+relaxed,?\s+out\s+of\s+frame)\b",
+    r"|hands\s+relaxed(?:,|\s+and)?\s+out\s+of\s+frame)\b",
     re.IGNORECASE,
 )
 _WARDROBE_GARMENT_TERMS = (

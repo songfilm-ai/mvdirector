@@ -134,7 +134,7 @@ class TestTurnaroundSheetAndPlateGuards:
         m = _base_manifest()
         for layout in ("grid", "row"):
             sp = prompts.sheet_prompt(m, layout)
-            assert "arms relaxed at sides, hands resting at waist out of frame" in sp.lower()
+            assert "arms relaxed at sides, hands out of frame" in sp.lower()
             assert "no hands near face" not in sp.lower()
             assert not re.search(r"\bchin\b", sp, re.IGNORECASE)
             assert "silver hoop earrings" in sp.lower()
@@ -142,14 +142,14 @@ class TestTurnaroundSheetAndPlateGuards:
             assert ".." not in sp
 
         state_sp = prompts.state_sheet_prompt(m, "coat", "row")
-        assert "arms relaxed at sides, hands resting at waist out of frame" in state_sp.lower()
+        assert "arms relaxed at sides, hands out of frame" in state_sp.lower()
         assert "no hands near face" not in state_sp.lower()
         assert not re.search(r"\bchin\b", state_sp, re.IGNORECASE)
         assert "gestures" not in state_sp.lower()
         assert ".." not in state_sp
 
         seed_sp = prompts.seed_sheet_prompt(m, "grid", include_grid_back=False)
-        assert "arms relaxed at sides, hands resting at waist out of frame" in seed_sp.lower()
+        assert "arms relaxed at sides, hands out of frame" in seed_sp.lower()
         assert "no hands near face" not in seed_sp.lower()
         assert not re.search(r"\bchin\b", seed_sp, re.IGNORECASE)
         assert "gestures" not in seed_sp.lower()
@@ -168,10 +168,20 @@ class TestTurnaroundSheetAndPlateGuards:
         assert "gestures" not in sp_period.lower()
         assert not re.search(r"\bchin\b", sp_period, re.IGNORECASE)
 
-        issues = prompt_lint.lint_asset_prompts(m, sheet_layout="grid")
-        rules = {i.rule for i in issues}
-        assert "broken_scrubber_grammar" not in rules
-        assert "sheet_missing_hands_free_closeup_cue" not in rules
+        for layout in ("grid", "row"):
+            issues = prompt_lint.lint_asset_prompts(m, sheet_layout=layout)
+            rules = {i.rule for i in issues}
+            assert "broken_scrubber_grammar" not in rules
+            assert "sheet_missing_hands_free_closeup_cue" not in rules
+
+        # Negative guardrail check: posture regex must not pass vacuously on studio expression
+        # text or legacy negative phrasing.
+        assert not prompt_lint._SHEET_HANDS_FREE_CLOSEUP_RE.search(
+            "head-and-shoulders close-up portrait. Calm, neutral, relaxed facial expression."
+        )
+        assert not prompt_lint._SHEET_HANDS_FREE_CLOSEUP_RE.search(
+            "head-and-shoulders close-up portrait (arms down, no hands near face or chin)"
+        )
 
     @pytest.mark.parametrize(
         ("raw_desc", "expected_present", "expected_absent"),

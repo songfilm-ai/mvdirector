@@ -505,8 +505,9 @@ def test_vocal_closeups_and_guidance_emit_zero_chin_collar_face_hand_prohibition
     import re
 
     from mvdirector.audio.genre import DIRECTING_SPECS
-    from mvdirector.models import MotionFacts, shot_prose_fingerprint
-    from mvdirector.planning import glitch_guard, planner, prompts
+    from mvdirector.models import MotionFacts, shot_prose_fingerprint, update_shot_spec
+    from mvdirector.planning import glitch_guard, planner, prompt_lint, prompt_repair
+    from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE
 
     forbidden_re = re.compile(
         r"\b(?:"
@@ -565,23 +566,72 @@ def test_vocal_closeups_and_guidance_emit_zero_chin_collar_face_hand_prohibition
             prompts.seed_sheet_prompt(base_manifest, layout, include_grid_back=False),
         ):
             assert not forbidden_re.search(text), f"{layout}: {text}"
-            assert "arms relaxed at sides, hands resting at waist out of frame" in text.lower()
+            assert "arms relaxed at sides, hands out of frame" in text.lower()
 
-    # 3. Genre directing specs carry zero chin/collar/face-hand prohibitions.
+    # 3. Genre directing specs carry zero chin/collar/face-hand prohibitions and avoid
+    # close-up lower-body/waist-prop lint clashes on lip-sync delivery guidance.
     for genre_name, spec in DIRECTING_SPECS.items():
         combined = f"{spec.performance_energy} {spec.lipsync_delivery}"
         assert not forbidden_re.search(combined), f"{genre_name}: {combined}"
+        assert not _CLOSEUP_LOWER_BODY_STAGING_RE.search(spec.lipsync_delivery), genre_name
+        assert not prompt_lint._CLOSEUP_WAIST_PROP_RE.search(spec.lipsync_delivery), genre_name
     assert "out of frame" in DIRECTING_SPECS["hiphop"].performance_energy.lower()
-    assert "waist or sides out of frame" in DIRECTING_SPECS["hiphop"].lipsync_delivery.lower()
+    assert "hands relaxed at the sides out of frame" in (
+        DIRECTING_SPECS["hiphop"].lipsync_delivery.lower()
+    )
 
-    # 4. Glitch guard lipsync_mouth_obstruction rewrite guidance is strictly affirmative.
+    # 4. Glitch guard lipsync_mouth_obstruction rewrite guidance is strictly affirmative and
+    # must not instruct close-up rewrites to emit lower-body/waist-prop lint triggers.
     mouth_rule = next(
         r for r in glitch_guard.GLITCH_RULES if r.rule_id == "lipsync_mouth_obstruction"
     )
     assert not forbidden_re.search(mouth_rule.rewrite_guidance)
-    assert "waist or sides out of frame" in mouth_rule.rewrite_guidance.lower()
+    assert "hands relaxed at the sides out of frame" in mouth_rule.rewrite_guidance.lower()
+    assert not _CLOSEUP_LOWER_BODY_STAGING_RE.search(mouth_rule.rewrite_guidance)
+    assert not prompt_lint._CLOSEUP_WAIST_PROP_RE.search(mouth_rule.rewrite_guidance)
 
-    # 5. Rapid vocal delivery + hip-hop batch guidance uses affirmative lower-frame posture cues.
+    # 5. End-to-end Pass B repair accepts a close-up rewrite following mouth-obstruction guidance.
+    repair_manifest = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
+    repair_shot = next(s for s in repair_manifest.shots if s.type is ShotType.LIPSYNC)
+    update_shot_spec(
+        repair_shot,
+        framing=Framing.CLOSE_UP,
+        still_scene="Lead covers her mouth with one hand while turning away from the lens.",
+        motion_action="Lead sings into the beat.",
+    )
+    repair_manifest.shots = [repair_shot]
+
+    class _RewriteFollowingGuidanceLLM:
+        def complete_json(self, *, system: str, content: object, schema: Any, **kwargs: Any) -> Any:
+            del system, content, kwargs
+            return schema.model_validate(
+                {
+                    "shots": [
+                        {
+                            "id": repair_shot.id,
+                            "still_prompt": (
+                                "Lead faces the camera in a clear open portrait, "
+                                "hands relaxed at the sides out of frame."
+                            ),
+                            "motion_prompt": (
+                                "Lead sings directly to camera with hands relaxed at the sides "
+                                "out of frame."
+                            ),
+                        }
+                    ]
+                }
+            )
+
+    repair_report = prompt_repair.repair_manifest_prompts(
+        repair_manifest,
+        llm=_RewriteFollowingGuidanceLLM(),  # type: ignore[arg-type]
+        include_bible=False,
+        include_asset_prompts=False,
+    )
+    assert repair_report.pass_b_repaired_shot_ids == [repair_shot.id]
+    assert repair_report.pass_b_rolled_back_shot_ids == []
+
+    # 6. Rapid vocal delivery + hip-hop batch guidance uses affirmative lower-frame posture cues.
     captured_prompts: list[str] = []
 
     class _CaptureLLM:
@@ -611,4 +661,9 @@ def test_vocal_closeups_and_guidance_emit_zero_chin_collar_face_hand_prohibition
     batch_prompt = captured_prompts[0]
     assert "RAPID VOCAL DELIVERY GUIDANCE" in batch_prompt
     assert not forbidden_re.search(batch_prompt)
-    assert "waist or sides out of frame" in batch_prompt.lower()
+    assert "hands relaxed at the sides out of frame" in batch_prompt.lower()
+    rapid_line = next(
+        line for line in batch_prompt.splitlines() if "RAPID VOCAL DELIVERY GUIDANCE" in line
+    )
+    assert not _CLOSEUP_LOWER_BODY_STAGING_RE.search(rapid_line)
+    assert not prompt_lint._CLOSEUP_WAIST_PROP_RE.search(rapid_line)

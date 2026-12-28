@@ -7924,8 +7924,8 @@ def _ask_for_batch(
             "Keep the performer's face and mouth clearly visible and stably tracked in close_up "
             "or medium_close framing while directing assertive, beat-locked vocal/rap performance "
             "(rhythmic head nods, expressive brows, leaning into punchlines, and grounded "
-            "shoulders with hands relaxed at the waist or sides out of frame rather than stiff "
-            "spoken recitation)."
+            "shoulders with hands relaxed at the sides out of frame rather than stiff spoken "
+            "recitation)."
         )
     if stationary_lipsync:
         lines.append(

@@ -321,7 +321,7 @@ _PANEL_DESCRIPTIONS: dict[str, str] = {
         "top-right full-body head-to-toe three-quarter view with footwear visible, "
         "bottom-left full-body head-to-toe side profile view with footwear visible, "
         "bottom-right neutral head-and-shoulders close-up portrait "
-        "(arms relaxed at sides, hands resting at waist out of frame)"
+        "(arms relaxed at sides, hands out of frame)"
     ),
     "columns": (
         "left-to-right: full-body head-to-toe front view, full-body three-quarter view, "
@@ -331,7 +331,7 @@ _PANEL_DESCRIPTIONS: dict[str, str] = {
         "left-to-right: full-body head-to-toe front view, full-body head-to-toe 3/4 view, "
         "full-body head-to-toe side profile view (footwear visible in Panels 1-3), "
         "and neutral head-and-shoulders close-up portrait "
-        "(arms relaxed at sides, hands resting at waist out of frame)"
+        "(arms relaxed at sides, hands out of frame)"
     ),
     "headless_3panel": (
         "left-to-right: collar-to-feet front wardrobe view, side profile wardrobe view, "
@@ -2666,7 +2666,7 @@ def seed_sheet_prompt(
         views = (
             "full-body front view, 3/4 turn, side profile, and neutral "
             "head-and-shoulders close-up portrait "
-            "(arms relaxed at sides, hands resting at waist out of frame)"
+            "(arms relaxed at sides, hands out of frame)"
         )
     return (
         f"Synthesize {PANEL_LAYOUT.get(layout, PANEL_LAYOUT['grid'])} "
