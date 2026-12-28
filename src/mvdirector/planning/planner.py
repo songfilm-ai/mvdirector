@@ -7923,8 +7923,9 @@ def _ask_for_batch(
             "RAPID VOCAL DELIVERY GUIDANCE (vocal_density >= 3.5 syl/s): "
             "Keep the performer's face and mouth clearly visible and stably tracked in close_up "
             "or medium_close framing while directing assertive, beat-locked vocal/rap performance "
-            "(rhythmic head nods, expressive brows, leaning into punchlines, and below-chin hand "
-            "cadence rather than stiff spoken recitation)."
+            "(rhythmic head nods, expressive brows, leaning into punchlines, and grounded "
+            "shoulders with hands relaxed at the waist or sides out of frame rather than stiff "
+            "spoken recitation)."
         )
     if stationary_lipsync:
         lines.append(

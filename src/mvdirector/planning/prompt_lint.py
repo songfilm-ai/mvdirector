@@ -297,7 +297,8 @@ _SHEET_FULL_BODY_RE = re.compile(
     re.IGNORECASE,
 )
 _SHEET_HANDS_FREE_CLOSEUP_RE = re.compile(
-    r"\b(?:hands[- ]free|no\s+hands\s+near\s+(?:the\s+)?face)\b",
+    r"\b(?:hands[- ]free|(?:arms|hands)\s+(?:relaxed|resting)\s+at\s+(?:the\s+)?(?:sides|waist)"
+    r"|hands\s+relaxed,?\s+out\s+of\s+frame)\b",
     re.IGNORECASE,
 )
 _WARDROBE_GARMENT_TERMS = (
@@ -1112,8 +1113,8 @@ def lint_asset_prompts(
                     shot_id=label,
                     modality="asset",
                     message=(
-                        "Character sheet prompt with close-up portrait lacks a hands-free "
-                        "face-portrait guardrail."
+                        "Character sheet prompt with close-up portrait lacks a relaxed "
+                        "lower-frame posture guardrail."
                     ),
                     snippet=sp[:80],
                 )
