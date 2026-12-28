@@ -992,6 +992,7 @@ _PROMPT_FAILURE_CHECKS = frozenset(
         "face_present",
         "face_presence",
         "lipsync",
+        "lipsync_still_readiness",
         "motion_smoothness",
         "color_exposure_drift",
         "mouth_leak",

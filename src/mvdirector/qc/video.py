@@ -371,6 +371,96 @@ def upper_face_motion_median(
     return float(max(scores[:pool_limit]))
 
 
+_UPPER_FACE_VITALITY_CHECK_NAMES = frozenset(
+    {
+        "upper_face_vitality",
+        "upper_face_motion",
+        "brow_vitality",
+        "eye_brow_vitality",
+        "face_vitality",
+        "vitality",
+    }
+)
+_FROZEN_UPPER_FACE_FLAG_KEYS = ("advisory_alert", "upper_face_frozen", "frozen_upper_face")
+_UPPER_FACE_FLOOR_METRIC_PAIRS: tuple[tuple[str, str], ...] = (
+    ("upper_face_std", "upper_face_min_std"),
+    ("upper_face_vitality", "upper_face_vitality_min"),
+)
+_BROW_FLOOR_METRIC_PAIRS: tuple[tuple[str, str], ...] = (
+    ("brow_squint_std", "brow_squint_min_std"),
+    ("brow_std", "brow_min_std"),
+)
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _below_metric_floor(
+    metrics: dict[str, float], pairs: Sequence[tuple[str, str]]
+) -> tuple[float, float] | None:
+    for val_key, floor_key in pairs:
+        val, floor = _finite_number(metrics.get(val_key)), _finite_number(metrics.get(floor_key))
+        if val is not None and floor is not None and floor > 0.0 and val < floor:
+            return val, floor
+    return None
+
+
+def _upper_face_vitality_block_reason(checks: Sequence[CheckResult]) -> str | None:
+    """Return a concise block reason when any vitality check flags a frozen upper face."""
+    external_blink_alive = any(
+        c.name == "blink_rate"
+        and c.status is CheckStatus.PASSED
+        and (_finite_number(c.metrics.get("advisory_alert")) or 0.0) < 0.5
+        and (_finite_number(c.metrics.get("blink_count")) or 0.0) >= 1.0
+        for c in checks
+    )
+    for check in checks:
+        if check.status is CheckStatus.SKIPPED:
+            continue
+        m = check.metrics
+        if check.name in _UPPER_FACE_VITALITY_CHECK_NAMES:
+            if check.status is CheckStatus.FAILED:
+                return f"{check.name} failed"
+            if any((_finite_number(m.get(k)) or 0.0) >= 0.5 for k in _FROZEN_UPPER_FACE_FLAG_KEYS):
+                return f"{check.name} flagged frozen upper face"
+            if low := _below_metric_floor(m, _UPPER_FACE_FLOOR_METRIC_PAIRS):
+                return f"{check.name} below floor ({low[0]:.4f} < {low[1]:.4f})"
+            blink_val, blink_floor = (
+                _finite_number(m.get("eye_blink_std")),
+                _finite_number(m.get("eye_blink_min_std")),
+            )
+            blink_alive = external_blink_alive or (
+                blink_val is not None
+                and blink_floor is not None
+                and blink_floor > 0.0
+                and blink_val >= blink_floor
+            )
+            if not blink_alive and (brow_low := _below_metric_floor(m, _BROW_FLOOR_METRIC_PAIRS)):
+                return (
+                    f"{check.name} brow motion below floor ({brow_low[0]:.4f} < {brow_low[1]:.4f})"
+                )
+        elif check.name == "blink_rate":
+            flagged = check.status is CheckStatus.FAILED or (
+                (_finite_number(m.get("advisory_alert")) or 0.0) >= 0.5
+            )
+            blink_count = _finite_number(m.get("blink_count"))
+            unblinking = (blink_count is not None and blink_count <= 0.0) or (
+                "unblinking" in (check.detail or "").lower()
+            )
+            if flagged and unblinking:
+                return "blink_rate flagged unblinking stare"
+        elif any(
+            (_finite_number(m.get(k)) or 0.0) >= 0.5
+            for k in ("upper_face_frozen", "frozen_upper_face")
+        ):
+            return f"{check.name} flagged frozen upper face"
+    return None
+
+
 def _waive_static_for_passing_lipsync(
     checks: list[CheckResult],
     *,
@@ -381,22 +471,22 @@ def _waive_static_for_passing_lipsync(
 
     In a lip-sync close-up the background may be locked, keeping whole-frame motion near
     ``static_max_motion``. However, waiving blindly on mouth-only lip-sync correlation lets
-    "frozen statue / karaoke" takes pass where only the jaw moves. We therefore refuse the waiver
-    when:
-    1. An active ``upper_face_vitality`` plugin check failed, OR
+    "frozen statue / talking photograph" takes pass where only the jaw moves. We therefore refuse
+    the waiver when:
+    1. An active upper-face vitality plugin check failed or flagged a frozen upper face (including
+       advisory alerts and separated brow/blink vitality checks), OR
     2. The generic OSS ``upper_face_motion`` measurement sits below ``min_upper_face_motion``.
     """
     sync = next((c for c in checks if c.name == "lipsync"), None)
     if sync is None or sync.status is not CheckStatus.PASSED:
         return checks
-    vitality_failed = any(
-        c.name == "upper_face_vitality" and c.status is CheckStatus.FAILED for c in checks
+    vitality_reason = _upper_face_vitality_block_reason(checks)
+    motion_val = _finite_number(upper_face_motion)
+    floor_val = _finite_number(min_upper_face_motion)
+    eff_floor = (
+        floor_val if (floor_val is not None and floor_val >= 0.0) else _UPPER_FACE_DEFAULT_FLOOR
     )
-    upper_frozen = (
-        upper_face_motion is not None
-        and math.isfinite(upper_face_motion)
-        and upper_face_motion < min_upper_face_motion
-    )
+    upper_frozen = motion_val is not None and motion_val < eff_floor
     waived: list[CheckResult] = []
     for check in checks:
         if (
@@ -405,21 +495,18 @@ def _waive_static_for_passing_lipsync(
             and check.detail == _STATIC_DETAIL
         ):
             extra_metrics = dict(check.metrics)
-            if upper_face_motion is not None and math.isfinite(upper_face_motion):
-                extra_metrics["upper_face_motion"] = round(float(upper_face_motion), 5)
-                extra_metrics["upper_face_floor"] = round(float(min_upper_face_motion), 5)
-            if vitality_failed or upper_frozen:
-                if vitality_failed:
+            if motion_val is not None:
+                extra_metrics["upper_face_motion"] = round(motion_val, 5)
+                extra_metrics["upper_face_floor"] = round(eff_floor, 5)
+            if vitality_reason is not None or upper_frozen:
+                if vitality_reason is not None:
                     extra_metrics["vitality_blocked_waiver"] = 1.0
                 if upper_frozen:
                     extra_metrics["upper_face_blocked_waiver"] = 1.0
                 reason = (
-                    "upper_face_vitality failed"
-                    if vitality_failed
-                    else (
-                        f"upper face remained frozen ({upper_face_motion:.5f} < "
-                        f"{min_upper_face_motion:.5f})"
-                    )
+                    vitality_reason
+                    if vitality_reason is not None
+                    else f"upper face remained frozen ({motion_val:.5f} < {eff_floor:.5f})"
                 )
                 waived.append(
                     check.model_copy(

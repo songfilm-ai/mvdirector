@@ -269,6 +269,7 @@ def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> Quality
             remote_local_qc=remote,
             local_fallback=lazy_local.get if lazy_local is not None else None,
             hand_detector=hand_detector,
+            face_landmarker=(mouth if callable(getattr(mouth, "analyze_still", None)) else None),
         ),
         video=VideoQC(
             config.qc,
