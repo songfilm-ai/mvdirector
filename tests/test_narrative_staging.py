@@ -91,7 +91,10 @@ def test_thin_lipsync_action_performance_unlocks_sung_story_action_and_breaks_lo
         ("Outro", 0.35),
         ("Outro", 0.30),
     ]
-    shots = [_shot(i, sec, inten) for i, (sec, inten) in enumerate(specs)]
+    shots = [
+        _shot(i, sec, inten, framing=Framing.MEDIUM, camera_angle="")
+        for i, (sec, inten) in enumerate(specs)
+    ]
     _thin_lipsync(shots, 0.45, allow_action_performance=True)
 
     # Produces both character-free BROLL punctuation and mouth-locked PERFORMANCE action beats.
@@ -100,6 +103,7 @@ def test_thin_lipsync_action_performance_unlocks_sung_story_action_and_breaks_lo
     assert broll_shots
     assert perf_shots
     assert all(s.lock_mouth for s in perf_shots)
+    assert all(s.framing is Framing.WIDE for s in perf_shots)
 
     # Pure BROLL cutaways stay bounded rather than replacing every thinned vocal shot.
     total_dur = sum(s.duration for s in shots)
@@ -107,36 +111,303 @@ def test_thin_lipsync_action_performance_unlocks_sung_story_action_and_breaks_lo
     assert singing_share(shots) <= 0.55
 
     # The 5-shot Chorus (indices 6..10) keeps its hook landing (6) as LIPSYNC while breaking the
-    # run with an interior PERFORMANCE action beat; the final sung shot stays LIPSYNC.
+    # run with an interior wide PERFORMANCE action beat; the final sung shot stays LIPSYNC.
     assert shots[6].type is ShotType.LIPSYNC
     assert any(shots[i].type is ShotType.PERFORMANCE for i in range(7, 10))
     assert shots[-1].type is ShotType.LIPSYNC
 
     # Negative boundary: default allow_action_performance=False never creates PERFORMANCE shots.
-    default_shots = [_shot(i, sec, inten) for i, (sec, inten) in enumerate(specs)]
+    default_shots = [
+        _shot(i, sec, inten, framing=Framing.MEDIUM, camera_angle="")
+        for i, (sec, inten) in enumerate(specs)
+    ]
     _thin_lipsync(default_shots, 0.45)
     assert all(s.type is not ShotType.PERFORMANCE for s in default_shots)
 
     # Negative boundary: max_share=1.0 preserves 100% LIPSYNC even with action performance enabled.
-    uncapped = [_shot(i, sec, inten) for i, (sec, inten) in enumerate(specs)]
+    uncapped = [
+        _shot(i, sec, inten, framing=Framing.MEDIUM, camera_angle="")
+        for i, (sec, inten) in enumerate(specs)
+    ]
     _thin_lipsync(uncapped, 1.0, allow_action_performance=True)
     assert all(s.type is ShotType.LIPSYNC for s in uncapped)
 
     # Negative boundary: sparse-vocal track (only 4 LIPSYNC shots, well under cap) keeps all 4.
     sparse = [_shot(i, "Inst", 0.4, ShotType.PERFORMANCE, Framing.WIDE) for i in range(16)]
-    sparse += [_shot(16 + i, "Hook", 0.8, ShotType.LIPSYNC) for i in range(4)]
+    sparse += [
+        _shot(16 + i, "Hook", 0.8, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle="")
+        for i in range(4)
+    ]
     _thin_lipsync(sparse, 0.45, allow_action_performance=True)
     assert sum(1 for s in sparse if s.type is ShotType.LIPSYNC) == 4
 
 
 def test_thin_lipsync_action_performance_respects_duet_singer_floors() -> None:
     specs = [("Chorus: Singer A", 0.9)] * 4 + [("Chorus: Singer B", 0.9)] * 4
-    shots = [_shot(i, sec, inten) for i, (sec, inten) in enumerate(specs)]
+    shots = [
+        _shot(i, sec, inten, framing=Framing.MEDIUM, camera_angle="")
+        for i, (sec, inten) in enumerate(specs)
+    ]
     singer = {s.id: ("a" if s.section.endswith("A") else "b") for s in shots}
     _thin_lipsync(shots, 0.45, lambda s: singer[s.id], allow_action_performance=True)
     for who in ("a", "b"):
         kept = [s for s in shots if singer[s.id] == who and s.type is ShotType.LIPSYNC]
         assert len(kept) >= 2
+
+
+def test_break_long_runs_bypasses_high_vocal_share_and_under_budget_plans() -> None:
+    # 1. High-vocal-share (0.95 and exact 0.90 boundary): never force run-breaking PERFORMANCE.
+    specs = (
+        [("Verse 1", 0.40)] * 5
+        + [("Chorus", 0.90)] * 6
+        + [("Verse 2", 0.45)] * 5
+        + [("Final Chorus", 0.95)] * 4
+    )
+    for high_cap in (0.90, 0.95):
+        shots = [
+            _shot(i, sec, inten, framing=Framing.MEDIUM, camera_angle="")
+            for i, (sec, inten) in enumerate(specs)
+        ]
+        _thin_lipsync(shots, high_cap, allow_action_performance=True)
+        # Chorus runs stay 100% LIPSYNC with zero mouth-locked PERFORMANCE inserts.
+        chorus_shots = [s for s in shots if "Chorus" in (s.section or "")]
+        assert all(s.type is ShotType.LIPSYNC and not s.lock_mouth for s in chorus_shots)
+        assert all(s.type is not ShotType.PERFORMANCE for s in shots)
+
+    # 2. Under-budget (excess <= 0): 5-shot chorus & 5-shot verse runs remain 100% LIPSYNC.
+    under_budget = (
+        [_shot(i, "Intro", 0.25, ShotType.BROLL, Framing.WIDE, lyrics="") for i in range(6)]
+        + [
+            _shot(6 + i, "Verse 1", 0.45, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle="")
+            for i in range(5)
+        ]
+        + [
+            _shot(11 + i, "Chorus", 0.90, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle="")
+            for i in range(5)
+        ]
+        + [_shot(16 + i, "Outro", 0.25, ShotType.BROLL, Framing.WIDE, lyrics="") for i in range(4)]
+    )
+    # 10/20 = 0.50 sung share; both exact 0.50 and generous 0.65 caps have excess <= 0.
+    for cap in (0.50, 0.65):
+        probe = [s.model_copy(deep=True) for s in under_budget]
+        _thin_lipsync(probe, cap, allow_action_performance=True)
+        assert sum(1 for s in probe if s.type is ShotType.LIPSYNC) == 10
+        assert all(not s.lock_mouth for s in probe)
+
+    # 3. Stops run-breaking as soon as excess drops to <= 0 (does not break a second run).
+    two_choruses = (
+        [_shot(i, "Intro", 0.25, ShotType.BROLL, Framing.WIDE, lyrics="") for i in range(4)]
+        + [
+            _shot(4 + i, "Chorus 1", 0.90, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle="")
+            for i in range(5)
+        ]
+        + [_shot(9, "Interlude", 0.30, ShotType.BROLL, Framing.WIDE, lyrics="")]
+        + [
+            _shot(10 + i, "Chorus 2", 0.92, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle="")
+            for i in range(5)
+        ]
+        + [_shot(15, "Outro", 0.25, ShotType.BROLL, Framing.WIDE, lyrics="")]
+    )
+    # 10/16 sung = 0.625; cap=0.5625 -> excess is exactly 1 shot (9/16).
+    _thin_lipsync(two_choruses, 9 / 16, allow_action_performance=True)
+    perf_in_c1 = [s for s in two_choruses[4:9] if s.type is ShotType.PERFORMANCE]
+    perf_in_c2 = [s for s in two_choruses[10:15] if s.type is ShotType.PERFORMANCE]
+    assert len(perf_in_c1) == 1
+    assert len(perf_in_c2) == 0
+
+
+def test_break_long_runs_protects_chorus_drops_and_frontal_closeups() -> None:
+    from mvdirector.models import FaceVisibilityMode, ShotSpec
+
+    # 1. Cross-section run where idx+2 lands directly on a Chorus / Beat Drop / Japanese hook:
+    #    chorus drop is NEVER locked even under a tight cap.
+    for drop_name in ("Chorus", "Final Chorus", "Chorus Drop", "Beat Drop", "サビ"):
+        cross_run = [
+            _shot(0, "Verse 1", 0.40, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+            _shot(1, "Verse 1", 0.45, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+            _shot(2, drop_name, 0.92, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+            _shot(3, drop_name, 0.90, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+            _shot(4, drop_name, 0.88, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+            _shot(5, "Outro", 0.40, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+        ]
+        # Force Verse 1 shots to user_locked_type so Step 2 leaves the cross-section run intact
+        # and Step 3 (_break_long_runs(hooks_only=False)) hits pick = idx + 2 = drop shot!
+        cross_run[0].user_locked_type = True
+        cross_run[1].user_locked_type = True
+        _thin_lipsync(cross_run, 0.45, allow_action_performance=True)
+        assert cross_run[2].type is ShotType.LIPSYNC, drop_name
+        assert cross_run[2].lock_mouth is False, drop_name
+
+    # Chorus with a non-vocal BROLL pickup before the first sung chorus drop shot.
+    pickup_run = [
+        _shot(0, "Chorus", 0.70, ShotType.BROLL, Framing.WIDE, lyrics=""),
+        _shot(1, "Chorus", 0.92, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+        _shot(2, "Chorus", 0.90, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+        _shot(3, "Chorus", 0.88, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+        _shot(4, "Chorus", 0.85, ShotType.LIPSYNC, Framing.MEDIUM, camera_angle=""),
+    ]
+    _thin_lipsync(pickup_run, 0.45, allow_action_performance=True)
+    assert pickup_run[1].type is ShotType.LIPSYNC
+    assert pickup_run[1].lock_mouth is False
+
+    # 2. Frontal close_up and medium_close vocal shots (typed ShotSpec and legacy framing)
+    #    are never mouth-locked by _break_long_runs; non-frontal shots remain eligible.
+    frontal_chorus = [
+        _shot(i, "Chorus", 0.90, ShotType.LIPSYNC, Framing.CLOSE_UP, camera_angle="eye-level")
+        for i in range(6)
+    ]
+    for s in frontal_chorus:
+        s.spec = ShotSpec(framing=Framing.CLOSE_UP, face_visibility=FaceVisibilityMode.FRONTAL)
+    _thin_lipsync(frontal_chorus, 0.45, allow_action_performance=True)
+    assert all(s.type is ShotType.LIPSYNC and not s.lock_mouth for s in frontal_chorus)
+
+    frontal_mc = [
+        _shot(i, "Chorus", 0.90, ShotType.LIPSYNC, Framing.MEDIUM_CLOSE, camera_angle="eye-level")
+        for i in range(6)
+    ]
+    _thin_lipsync(frontal_mc, 0.45, allow_action_performance=True)
+    assert all(s.type is ShotType.LIPSYNC and not s.lock_mouth for s in frontal_mc)
+
+    # Negative boundary: non-frontal profile medium_close interior shot IS eligible for action
+    # performance conversion (and keeps non-frontal staging).
+    mixed_vis = [
+        _shot(i, "Chorus", 0.90, ShotType.LIPSYNC, Framing.MEDIUM_CLOSE, camera_angle="eye-level")
+        for i in range(5)
+    ]
+    mixed_vis[2].spec = ShotSpec(
+        framing=Framing.MEDIUM_CLOSE, face_visibility=FaceVisibilityMode.PROFILE
+    )
+    _thin_lipsync(mixed_vis, 0.45, allow_action_performance=True)
+    assert mixed_vis[2].type is ShotType.PERFORMANCE
+    assert mixed_vis[2].lock_mouth is True
+    assert mixed_vis[2].spec.face_visibility is FaceVisibilityMode.PROFILE
+
+
+def test_hybrid_plans_confine_auto_performance_to_wide_or_non_frontal_end_to_end() -> None:
+    from mvdirector.config import PlanningConfig, ProjectConfig
+    from mvdirector.models import (
+        Analysis,
+        FaceVisibilityMode,
+        LyricLine,
+        TimeSpan,
+        VideoStyle,
+    )
+
+    bars = [i * 2.0 for i in range(32)]
+    bar_intensity = [0.40] * 12 + [0.90] * 12 + [0.45] * 8
+    analysis = Analysis(
+        duration=64.0,
+        tempo_bpm=120.0,
+        beats=[i * 0.5 for i in range(128)],
+        bars=bars,
+        bar_intensity=bar_intensity,
+        vocal_windows=[TimeSpan(start=0.0, end=64.0)],
+        lyric_lines=[
+            LyricLine(
+                text=f"Verse line {i}",
+                start=i * 4.0,
+                end=(i + 1) * 4.0,
+                section="Verse 1",
+            )
+            for i in range(6)
+        ]
+        + [
+            LyricLine(
+                text=f"Chorus hook {i}",
+                start=24.0 + i * 4.0,
+                end=28.0 + i * 4.0,
+                section="Chorus",
+            )
+            for i in range(6)
+        ]
+        + [
+            LyricLine(
+                text=f"Verse two {i}",
+                start=48.0 + i * 4.0,
+                end=52.0 + i * 4.0,
+                section="Verse 2",
+            )
+            for i in range(4)
+        ],
+    )
+
+    # Hybrid plans (0.35, 0.50, 0.70): every automatic lock_mouth PERFORMANCE shot is wide or
+    # non-frontal (never frontal close_up/medium_close), and chorus drop stays LIPSYNC.
+    for cap in (0.35, 0.50, 0.70):
+        cfg = ProjectConfig(
+            planning=PlanningConfig(video_style=VideoStyle.LIPSYNC, max_lipsync_share=cap)
+        )
+        manifest = planner.build_manifest(cfg, analysis, lyrics_text="", style_text="", llm=None)
+        chorus_shots = [s for s in manifest.shots if s.section == "Chorus"]
+        assert chorus_shots and chorus_shots[0].type is ShotType.LIPSYNC
+        assert chorus_shots[0].lock_mouth is False
+        for s in manifest.shots:
+            if s.type is ShotType.PERFORMANCE and s.lock_mouth:
+                assert s.spec is not None
+                is_frontal_tight = (
+                    s.spec.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+                    and s.spec.face_visibility is FaceVisibilityMode.FRONTAL
+                )
+                assert not is_frontal_tight, (cap, s.id, s.spec.framing, s.spec.face_visibility)
+
+    # High-vocal-share (0.95): chorus stays 100% LIPSYNC with zero forced PERFORMANCE inserts.
+    cfg_high = ProjectConfig(
+        planning=PlanningConfig(video_style=VideoStyle.LIPSYNC, max_lipsync_share=0.95)
+    )
+    m_high = planner.build_manifest(cfg_high, analysis, lyrics_text="", style_text="", llm=None)
+    chorus_high = [s for s in m_high.shots if s.section == "Chorus"]
+    assert chorus_high and all(s.type is ShotType.LIPSYNC and not s.lock_mouth for s in chorus_high)
+
+    # LLM creative guard: frontal close_up on lock_mouth PERFORMANCE in a lipsync plan is confined
+    # to wide/non-frontal, while pure narrative (has_other_lipsync=False) keeps tight close-up.
+    cast = {"lead": Character(name="Lead", appearance="singer")}
+    auto_perf = _shot(
+        0, "Chorus", 0.90, ShotType.PERFORMANCE, Framing.WIDE, lyrics="Soaring chorus line"
+    )
+    auto_perf.lock_mouth = True
+    frontal_cu = ShotCreative(
+        id=auto_perf.id,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+        setting="Stage",
+        still_scene="Lead stands quietly under warm stage lights.",
+        motion_action="Lead shifts weight gently.",
+    )
+    planner._apply_creative(
+        auto_perf, frontal_cu, VisualBible(), characters=cast, has_other_lipsync=True
+    )
+    assert auto_perf.framing is Framing.WIDE
+    assert auto_perf.spec is not None
+    assert auto_perf.spec.face_visibility is FaceVisibilityMode.THREE_QUARTER
+
+    # Non-frontal profile close-up on lock_mouth PERFORMANCE is preserved as non-frontal framing.
+    profile_perf = _shot(
+        1, "Chorus", 0.90, ShotType.PERFORMANCE, Framing.WIDE, lyrics="Soaring chorus line"
+    )
+    profile_perf.lock_mouth = True
+    profile_cu = frontal_cu.model_copy(
+        update={"id": profile_perf.id, "face_visibility": FaceVisibilityMode.PROFILE}
+    )
+    planner._apply_creative(
+        profile_perf, profile_cu, VisualBible(), characters=cast, has_other_lipsync=True
+    )
+    assert profile_perf.framing is Framing.CLOSE_UP
+    assert profile_perf.spec is not None
+    assert profile_perf.spec.face_visibility is FaceVisibilityMode.PROFILE
+
+    # Pure narrative (has_other_lipsync=False) preserves frontal close-up reaction shots.
+    narr_perf = _shot(
+        2, "Verse 1", 0.40, ShotType.PERFORMANCE, Framing.CLOSE_UP, lyrics="Quiet verse line"
+    )
+    narr_perf.lock_mouth = True
+    narr_cu = frontal_cu.model_copy(update={"id": narr_perf.id})
+    planner._apply_creative(
+        narr_perf, narr_cu, VisualBible(), characters=cast, has_other_lipsync=False
+    )
+    assert narr_perf.framing is Framing.CLOSE_UP
+    assert narr_perf.spec is not None
+    assert narr_perf.spec.face_visibility is FaceVisibilityMode.FRONTAL
 
 
 def test_apply_creative_locks_mouth_on_sung_performance_shots_only() -> None:
