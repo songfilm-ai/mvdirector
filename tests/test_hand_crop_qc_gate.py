@@ -122,11 +122,14 @@ def _make_shot(*, hands_detail: bool = False) -> Shot:
 def test_image_qc_hand_crop_config_defaults_and_validation() -> None:
     cfg = ImageQCConfig()
     assert cfg.hand_crop_check is False
-    assert cfg.hand_crop_hard is True
+    assert cfg.hand_crop_hard is False
     assert cfg.hand_crop_hard_min == 0.60
     assert cfg.hand_crop_min_box_px == 32
     assert cfg.hand_crop_max_crops == 4
 
+    for bad_bool in ("true", "false", 1, 0, None):
+        with pytest.raises(ValidationError):
+            ImageQCConfig(hand_crop_hard=bad_bool)  # type: ignore[arg-type]
     for bad_score in (True, False, -0.1, 1.2, math.nan, math.inf):
         with pytest.raises(ValidationError):
             ImageQCConfig(hand_crop_hard_min=bad_score)  # type: ignore[arg-type]
@@ -734,3 +737,104 @@ def test_mediapipe_detector_tiles_large_frames_for_small_hands(
     calls.clear()
     det.detect(small)
     assert len(calls) == 1  # small frames are not tiled
+
+
+def test_hand_crop_check_and_image_qc_default_to_advisory_until_opted_hard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from importlib import resources
+
+    from mvdirector.config import QC_PROFILE_PRESETS, RetryConfig, load_config
+    from mvdirector.models import AssetState, Attempt, RetryStrategy
+    from mvdirector.retry import RetryPolicy
+
+    still_path, arr = _make_still(tmp_path)
+    boxes = [HandBox(200, 200, 320, 320)]
+    failing_verdict = HandCropVerdict(
+        handedness="right",
+        surface="back",
+        finger_count=6,
+        thumb_and_fingers_valid=False,
+        passed=False,
+        score=0.25,
+        issue="extra finger visible on grip",
+        fix="Render five natural separated fingers.",
+    )
+
+    # Direct helper call defaults to advisory (hard=False, weight=0.0).
+    direct = hand_crop_check(
+        VisionJudge(_FakeVisionLLM(hand_verdicts=[failing_verdict])),
+        arr,
+        boxes,
+    )
+    assert direct.status is CheckStatus.FAILED
+    assert direct.hard is False
+    assert direct.weight == 0.0
+    assert direct.metrics["hand_crops_checked"] == 1.0
+    assert direct.metrics["hand_crops_failed"] == 1.0
+
+    # End-to-end ImageQC with hand_crop_check=True and default hand_crop_hard (False):
+    # failing hand crop is recorded for calibration telemetry without failing the still.
+    manifest = Manifest(
+        title="AdvisoryHands",
+        duration=3.0,
+        fps=24,
+        character=Character(name="Lead", appearance="singer"),
+        shots=[],
+    )
+    qc_cfg = QCConfig(image=ImageQCConfig(hand_crop_check=True))
+    assert qc_cfg.image.hand_crop_hard is False
+    video_cfg = VideoConfig(width=1280, height=720, fps=24)
+    iqc = ImageQC(
+        qc_cfg,
+        video_cfg,
+        face_analyzer=None,
+        vision=VisionJudge(_FakeVisionLLM(hand_verdicts=[failing_verdict])),
+        hand_detector=_StubHandDetector(boxes=boxes),
+    )
+    report = iqc.evaluate(still_path, _make_shot(hands_detail=False), manifest, reference=None)
+    assert report.passed is True
+    hand_check = next(c for c in report.checks if c.name == "hand_anatomy_crop")
+    assert hand_check.status is CheckStatus.FAILED
+    assert hand_check.hard is False
+    assert hand_check.weight == 0.0
+    assert "extra finger" in hand_check.detail
+    assert hand_check.fix_hint and "five natural" in hand_check.fix_hint
+    assert hand_check.metrics["hand_crops_failed"] == 1.0
+
+    # Because the still passed, retry repair is not triggered.
+    state = AssetState(
+        attempts_allowed=3,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=11,
+                prompt="performer holding mic",
+                path=str(still_path),
+                qc=report,
+            )
+        ],
+    )
+    policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=42, llm=None)
+    assert policy.can_repair_still(state) is False
+
+    # Starter template documents and resolves to the advisory default across all QC profiles.
+    monkeypatch.delenv("COMFY_URL", raising=False)
+    monkeypatch.delenv("MVD_LLM_URL", raising=False)
+    template_res = resources.files("mvdirector") / "templates" / "project.yaml"
+    template_text = template_res.read_text(encoding="utf-8")
+    assert "hand_crop_hard: false" in template_text
+    with resources.as_file(template_res) as tpl_path:
+        tpl_cfg = load_config(tpl_path, environ={})
+    assert tpl_cfg.qc.image.hand_crop_check is False
+    assert tpl_cfg.qc.image.hand_crop_hard is False
+
+    from mvdirector import api
+
+    for profile in sorted(QC_PROFILE_PRESETS):
+        proj_dir = tmp_path / f"init_{profile}"
+        api.init_project(proj_dir, qc_profile=profile)
+        loaded = load_config(proj_dir / "project.yaml", environ={})
+        assert loaded.qc.image.hand_crop_check is False
+        assert loaded.qc.image.hand_crop_hard is False
