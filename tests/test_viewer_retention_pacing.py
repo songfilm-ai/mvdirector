@@ -705,3 +705,106 @@ def test_assemble_hit_aligned_ending_trims_video_and_audio_end_to_end(
     project.config.video.hit_aligned_ending = False
     full_mp4 = assemble_mod.assemble(project, manifest, project.root / "output" / "full.mp4")
     assert media.probe(full_mp4).duration == pytest.approx(6.0, abs=0.2)
+
+
+def test_opening_face_enforcer_rewrites_obscured_and_hands_detail_and_respects_user_lock() -> None:
+    """Obscured/hands-detail openings rewrite still_scene cleanly; user_locked_type is honored."""
+    from mvdirector.models import AssetKind
+    from mvdirector.planning.compiled import compile_shot_for_qc
+    from mvdirector.planning.prompt_lint import lint_shot_prompts
+
+    obscured_shot = _make_shot(
+        0,
+        0.0,
+        3.5,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        face_visibility=FaceVisibilityMode.OBSCURED,
+        still_scene="Maya Lin wearing a mask with face hidden in deep shadow",
+    )
+    hands_shot = _make_shot(
+        0,
+        0.0,
+        3.5,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+        still_scene="Close-up of hands resting on piano keys",
+    )
+    cfg = ProjectConfig(planning=PlanningConfig(video_style=VideoStyle.NARRATIVE))
+    for s in (obscured_shot, hands_shot):
+        m = _make_manifest([s], duration=20.0)
+        _enforce_viewer_retention_pacing(m, cfg, _make_analysis(duration=20.0))
+        assert _shot_shows_visible_face(s)
+        c_still = compile_shot_for_qc(m, s, kind=AssetKind.STILL)
+        c_vid = compile_shot_for_qc(m, s, kind=AssetKind.VIDEO)
+        errors = [
+            f
+            for f in lint_shot_prompts(
+                m, s, still_prompt=c_still.generator_prompt, motion_prompt=c_vid.generator_prompt
+            )
+            if f.severity == "error"
+        ]
+        assert errors == []
+
+    # Creator-locked BROLL opening must not have its type overridden.
+    locked_broll = _make_shot(
+        0,
+        0.0,
+        2.5,
+        shot_type=ShotType.BROLL,
+        face_visibility=FaceVisibilityMode.NONE,
+        still_scene="Raindrops streaking across neon glass",
+    )
+    locked_broll.user_locked_type = True
+    m_locked = _make_manifest([locked_broll], duration=20.0)
+    _enforce_viewer_retention_pacing(
+        m_locked, ProjectConfig(planning=PlanningConfig(video_style=VideoStyle.LIPSYNC)), None
+    )
+    assert locked_broll.type is ShotType.BROLL
+
+
+def test_hit_aligned_ending_respects_word_spans_and_avoids_flash_frame_sliver() -> None:
+    """word_spans protect sung tails and <0.25s trailing clip slivers are dropped cleanly."""
+    from fractions import Fraction
+
+    beats = [round(i * 0.5, 2) for i in range(30)]
+    crash = [0.0] * len(beats)
+    crash[beats.index(11.5)] = 0.9
+    an_words = _make_analysis(
+        duration=15.0,
+        beats=beats,
+        vocal_windows=[],
+        cut_features=CutFeatures(
+            tail_start=10.0,
+            beat_strength=[0.2] * len(beats),
+            beat_crash=crash,
+            word_spans=[TimeSpan(start=1.0, end=14.5)],
+        ),
+    )
+    assert assemble_mod.resolve_hit_aligned_end_seconds(an_words, 15.0) is None
+
+    # Hit landing 1 frame into s002 drops the 1-frame flash tail cleanly.
+    sliver_beats = [round(i * 0.5, 2) for i in range(12)]
+    sliver_beats[6] = 3.05
+    sliver_crash = [0.0] * len(sliver_beats)
+    sliver_crash[6] = 0.9
+    an_sliver = _make_analysis(
+        duration=6.0,
+        beats=sliver_beats,
+        vocal_windows=[TimeSpan(start=0.5, end=2.0)],
+        cut_features=CutFeatures(
+            tail_start=3.0, beat_strength=[0.2] * len(sliver_beats), beat_crash=sliver_crash
+        ),
+    )
+    p1 = assemble_mod.ClipPlan(
+        shot_id="s001", frames=72, source=None, is_video=False, head_handle=0.0, sync_delay=0.0
+    )
+    p2 = assemble_mod.ClipPlan(
+        shot_id="s002", frames=72, source=None, is_video=False, head_handle=0.0, sync_delay=0.0
+    )
+    trimmed, trimmed_n = assemble_mod._apply_hit_aligned_ending(
+        [p1, p2], an_sliver, Fraction(24, 1), enabled=True
+    )
+    assert [(p.shot_id, p.frames) for p in trimmed] == [("s001", 72)]
+    assert trimmed_n == 72

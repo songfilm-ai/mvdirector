@@ -1121,6 +1121,26 @@ def _apply_upscaled_sources(
     return resolved
 
 
+def _last_vocal_end_seconds(analysis: Analysis) -> float:
+    """Latest finite vocal/lyric/word timestamp in ``analysis`` (0.0 if instrumental)."""
+    word_spans = analysis.cut_features.word_spans if analysis.cut_features is not None else ()
+    vocal_ends = [
+        float(sp.end)
+        for sp in (*analysis.vocal_windows, *analysis.vocal_turns, *word_spans)
+        if math.isfinite(sp.start) and math.isfinite(sp.end) and sp.end > sp.start
+    ] + [
+        float(ln.end)
+        for ln in analysis.lyric_lines
+        if ln.start is not None
+        and ln.end is not None
+        and math.isfinite(ln.start)
+        and math.isfinite(ln.end)
+        and ln.end > ln.start
+        and ln.text.strip()
+    ]
+    return max(vocal_ends, default=0.0)
+
+
 def resolve_hit_aligned_end_seconds(
     analysis: Analysis | None,
     planned_duration: float,
@@ -1141,21 +1161,7 @@ def resolve_hit_aligned_end_seconds(
     if not math.isfinite(tail_start) or tail_start <= 0.0 or tail_start >= planned_duration:
         return None
 
-    vocal_ends = [
-        float(sp.end)
-        for sp in (*analysis.vocal_windows, *analysis.vocal_turns)
-        if math.isfinite(sp.start) and math.isfinite(sp.end) and sp.end > sp.start
-    ] + [
-        float(ln.end)
-        for ln in analysis.lyric_lines
-        if ln.start is not None
-        and ln.end is not None
-        and math.isfinite(ln.start)
-        and math.isfinite(ln.end)
-        and ln.end > ln.start
-        and ln.text.strip()
-    ]
-    last_vocal = max(vocal_ends, default=0.0)
+    last_vocal = _last_vocal_end_seconds(analysis)
     min_safe = (last_vocal + max(0.0, vocal_tail_clearance)) if last_vocal > 0.0 else 0.0
     if min_safe >= planned_duration - min_trim_seconds + 1e-6:
         return None
@@ -1215,6 +1221,9 @@ def _apply_hit_aligned_ending(
     if target_frames <= 0 or target_frames >= total_frames:
         return plans, 0
 
+    min_tail_frames = max(2, round(0.25 * float(timeline_rate)))
+    last_vocal = _last_vocal_end_seconds(analysis)
+    min_safe = (last_vocal + 0.35) if last_vocal > 0.0 else 0.0
     trimmed: list[ClipPlan] = []
     remaining = target_frames
     for plan in plans:
@@ -1224,6 +1233,10 @@ def _apply_hit_aligned_ending(
             trimmed.append(plan)
             remaining -= plan.frames
         else:
+            if trimmed and remaining < min_tail_frames:
+                prev_dur = float(Fraction(sum(p.frames for p in trimmed), 1) / timeline_rate)
+                if prev_dur >= max(0.5, min_safe):
+                    break
             trimmed.append(replace(plan, frames=remaining))
             break
     trimmed_frames = total_frames - sum(p.frames for p in trimmed)
@@ -2963,23 +2976,28 @@ def _encode_guarded_aac(
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     thread_kw = {"ffmpeg_threads": ffmpeg_threads} if ffmpeg_threads is not None else {}
-    trim_kw = {"trim_end_seconds": trim_end_seconds} if trim_end_seconds is not None else {}
-    pass0 = _encode_aac_from_source(
-        mux_audio, work_dir / "mix_aac_pass0.m4a", **trim_kw, **thread_kw
-    )
+
+    def _encode(dst: Path, *, gain_db: float | None = None) -> Path:
+        if trim_end_seconds is not None:
+            return _encode_aac_from_source(
+                mux_audio,
+                dst,
+                gain_db=gain_db,
+                trim_end_seconds=trim_end_seconds,
+                **thread_kw,
+            )
+        if gain_db is not None:
+            return _encode_aac_from_source(mux_audio, dst, gain_db=gain_db, **thread_kw)
+        return _encode_aac_from_source(mux_audio, dst, **thread_kw)
+
+    pass0 = _encode(work_dir / "mix_aac_pass0.m4a")
     tp0 = _measure_true_peak_dbtp(pass0, **thread_kw)
     if tp0 is None or tp0 <= max_true_peak_dbtp:
         return pass0
 
     # Pass 1 trim directly from original PCM source: -(tp0 - target_dbtp), e.g. +0.2 -> -1.4 dB
     gain1 = min(-0.1, -(tp0 - target_dbtp))
-    pass1 = _encode_aac_from_source(
-        mux_audio,
-        work_dir / "mix_aac_pass1.m4a",
-        gain_db=gain1,
-        **trim_kw,
-        **thread_kw,
-    )
+    pass1 = _encode(work_dir / "mix_aac_pass1.m4a", gain_db=gain1)
     tp1 = _measure_true_peak_dbtp(pass1, **thread_kw)
     if tp1 is None or tp1 <= max_true_peak_dbtp:
         if tp1 is None:
@@ -3000,13 +3018,7 @@ def _encode_guarded_aac(
     # Pass 2 bounded corrective trim (still from original PCM source)
     extra_trim = max(_TRUE_PEAK_PASS2_MIN_TRIM_DB, tp1 - target_dbtp)
     gain2 = gain1 - extra_trim
-    pass2 = _encode_aac_from_source(
-        mux_audio,
-        work_dir / "mix_aac_pass2.m4a",
-        gain_db=gain2,
-        **trim_kw,
-        **thread_kw,
-    )
+    pass2 = _encode(work_dir / "mix_aac_pass2.m4a", gain_db=gain2)
     tp2 = _measure_true_peak_dbtp(pass2, **thread_kw)
     if tp2 is not None and tp2 > max_true_peak_dbtp:
         log.warning(

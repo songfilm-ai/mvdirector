@@ -4848,7 +4848,7 @@ def _first_vocal_onset_seconds(
     )
     turns = _valid_span_starts(analysis.vocal_turns)
     timed_lines = [
-        ln
+        (float(ln.start), float(ln.end), ln.timing_source)
         for ln in analysis.lyric_lines
         if ln.start is not None
         and ln.end is not None
@@ -4858,15 +4858,14 @@ def _first_vocal_onset_seconds(
         and ln.text.strip()
     ]
     aligned = [
-        float(ln.start)
-        for ln in timed_lines
-        if ln.timing_source in ("aligned", "manual")
+        st
+        for st, en, src in timed_lines
+        if src in ("aligned", "manual")
         and (
-            not analysis.vocal_windows
-            or _span_overlap_total(analysis.vocal_windows, float(ln.start), float(ln.end)) > 0.0
+            not analysis.vocal_windows or _span_overlap_total(analysis.vocal_windows, st, en) > 0.0
         )
     ]
-    candidates = [*wins, *turns, *aligned] or [float(ln.start) for ln in timed_lines]
+    candidates = [*wins, *turns, *aligned] or [st for st, _, _ in timed_lines]
     return min(candidates) if candidates else None
 
 
@@ -5250,9 +5249,13 @@ def _enforce_viewer_retention_pacing(
     # 1. Artist/character face visible by 0:05.
     opening_5s = [s for s in manifest.shots if s.start < OPENING_FACE_DEADLINE_SECONDS - 1e-6]
     if opening_5s and not any(_shot_shows_visible_face(s) for s in opening_5s):
-        eligible = [s for s in opening_5s if not s.user_locked_type] or opening_5s
-        target = next((s for s in eligible if s.type.shows_singer), None) or eligible[0]
-        if target.type is ShotType.BROLL:
+        eligible = [s for s in opening_5s if not s.user_locked_type or s.type.shows_singer]
+        target = next((s for s in eligible if s.type.shows_singer), None) or (
+            eligible[0] if eligible else None
+        )
+        if target is None:
+            pass
+        elif target.type is ShotType.BROLL:
             wants_ls = allows_ls and (
                 _shot_overlaps_vocals(target, analysis, min_overlap=0.25)
                 or bool((target.lyrics or "").strip())
@@ -5277,10 +5280,8 @@ def _enforce_viewer_retention_pacing(
                 singers=singers,
             )
         else:
-            is_detail = (
-                target.spec is not None
-                and target.spec.face_visibility is FaceVisibilityMode.HANDS_DETAIL
-            )
+            orig_fv = target.spec.face_visibility if target.spec is not None else None
+            is_detail = orig_fv is FaceVisibilityMode.HANDS_DETAIL
             _ensure_shot_character_binding(target, manifest)
             scene = (
                 target.spec.still_scene
@@ -5298,17 +5299,29 @@ def _enforce_viewer_retention_pacing(
                 ),
                 "diegetic_text": None,
             }
-            if not scene.strip() or _FACELESS_OPENING_TEXT_RE.search(scene):
+            if (
+                not scene.strip()
+                or orig_fv in _NON_VISIBLE_FACE_MODES
+                or _FACELESS_OPENING_TEXT_RE.search(scene)
+                or prompts.is_face_obscured_prompt(scene)
+                or parse_face_visibility(scene) in _NON_VISIBLE_FACE_MODES
+            ):
+                subject = (
+                    (manifest.characters[target.character].name or "").strip()
+                    if (target.character and target.character in manifest.characters)
+                    else (manifest.character.name or "").strip()
+                ) or "The lead performer"
                 patch["still_scene"] = (
-                    f"Lead performer clearly visible in {target.setting or 'the scene'}, "
+                    f"{subject} clearly visible in {target.setting or 'the scene'}, "
                     "expressive face catching the key light."
                 )
             update_shot_spec(target, **patch)
-        log.info(
-            "%s: enforced visible artist face within first %.1fs",
-            target.id,
-            OPENING_FACE_DEADLINE_SECONDS,
-        )
+        if target is not None:
+            log.info(
+                "%s: enforced visible artist face within first %.1fs",
+                target.id,
+                OPENING_FACE_DEADLINE_SECONDS,
+            )
 
     # 2. Active singing/vocal presence by 0:10 whenever vocals start before 0:10.
     if not allows_ls:
@@ -5361,14 +5374,25 @@ def _enforce_viewer_retention_pacing(
             singers=singers,
         )
     else:
+        was_visible = _shot_shows_visible_face(chosen)
         chosen.type, chosen.lock_mouth, chosen.requires_audio_input = ShotType.LIPSYNC, False, True
         _ensure_shot_character_binding(chosen, manifest, singers=singers)
-        update_shot_spec(
-            chosen,
-            framing=target_framing,
-            face_visibility=FaceVisibilityMode.FRONTAL,
-            mouth_state=MouthStateMode.SINGING,
-        )
+        ls_patch: dict[str, Any] = {
+            "framing": target_framing,
+            "face_visibility": FaceVisibilityMode.FRONTAL,
+            "mouth_state": MouthStateMode.SINGING,
+        }
+        if not was_visible:
+            subject = (
+                (manifest.characters[chosen.character].name or "").strip()
+                if (chosen.character and chosen.character in manifest.characters)
+                else (manifest.character.name or "").strip()
+            ) or "The lead performer"
+            ls_patch["still_scene"] = (
+                f"{subject} singing directly toward camera in {chosen.setting or 'the scene'}."
+            )
+            ls_patch["diegetic_text"] = None
+        update_shot_spec(chosen, **ls_patch)
     log.info(
         "%s: enforced active singing by %.1fs (vocal onset=%.2fs)",
         chosen.id,
