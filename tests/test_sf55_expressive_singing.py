@@ -745,6 +745,8 @@ def test_api_generate_forwards_video_params_hook(
         lambda *_a, **_k: QualityGates(image=_PassGate(), video=_PassGate(), face_analyzer=None),  # type: ignore[arg-type]
     )
     monkeypatch.setattr(ShotRunner, "_ensure_conditioning_audio", lambda self, _s, **_k: audio_abs)
+    # Hermetic: no language model, so the pre-generation LLM ping never touches the network.
+    monkeypatch.setattr(api, "_build_project_llm", lambda *_a, **_k: None)
 
     hook_calls: list[str] = []
 
