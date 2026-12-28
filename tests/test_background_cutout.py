@@ -508,8 +508,9 @@ def test_concurrent_derived_cutout_writes_and_null_byte_rejection(tmp_path: Path
         )
 
 
-def test_stale_cutout_is_ignored_after_source_replaced_out_of_band(tmp_path: Path) -> None:
-    """A source overwritten without remove_derived_cutout must not condition via the old cutout."""
+def test_cutout_is_bound_to_source_content_not_mtime(tmp_path: Path) -> None:
+    """Cutouts follow source content: a replaced source is never conditioned via an old cutout,
+    and arbitrary mtimes (object-storage pulls in any order) never disable a matching cutout."""
     import os
 
     proj_dir = api.init_project(tmp_path / "stale_proj")
@@ -520,14 +521,22 @@ def test_stale_cutout_is_ignored_after_source_replaced_out_of_band(tmp_path: Pat
     saved = save_derived_cutout(proj_dir, panel, Image.new("RGBA", (64, 64), (180, 50, 50, 255)))
     assert resolve_conditioning_asset_path(project, panel) == saved
 
-    # Another writer (an API upload, a manual copy) replaces the source after the cutout.
-    Image.new("RGB", (64, 64), (20, 90, 200)).save(panel)
+    # A pull that writes the source after the cutout (newer mtime, same bytes) keeps it valid.
     cut_ns = saved.stat().st_mtime_ns
-    os.utime(panel, ns=(cut_ns + 1_000_000_000, cut_ns + 1_000_000_000))
+    os.utime(panel, ns=(cut_ns + 5_000_000_000, cut_ns + 5_000_000_000))
+    assert resolve_conditioning_asset_path(project, panel) == saved
+
+    # Another writer replaces the source without remove_derived_cutout: fall back to the original,
+    # even though the stale cutout is now the newer file.
+    Image.new("RGB", (64, 64), (20, 90, 200)).save(panel)
+    src_ns = panel.stat().st_mtime_ns
+    os.utime(saved, ns=(src_ns + 5_000_000_000, src_ns + 5_000_000_000))
     assert resolve_conditioning_asset_path(project, panel) == panel
 
-    # Re-deriving the cutout after the new source makes it current again.
+    # Re-deriving for the new source makes the cutout current again.
     fresh = save_derived_cutout(proj_dir, panel, Image.new("RGBA", (64, 64), (20, 90, 200, 255)))
-    src_ns = panel.stat().st_mtime_ns
-    os.utime(fresh, ns=(src_ns + 1_000_000_000, src_ns + 1_000_000_000))
     assert resolve_conditioning_asset_path(project, panel) == fresh
+
+    # A cutout written without the source digest (not by save_derived_cutout) is never trusted.
+    Image.new("RGB", (64, 64), (235, 235, 235)).save(fresh)
+    assert resolve_conditioning_asset_path(project, panel) == panel

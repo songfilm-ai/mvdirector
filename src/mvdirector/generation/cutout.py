@@ -6,20 +6,56 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, PngImagePlugin
 
 from mvdirector.errors import ConfigError
 from mvdirector.generation.candidates import atomic_save_png
 from mvdirector.project import Project
 
 log = logging.getLogger(__name__)
+
+
+CUTOUT_SOURCE_DIGEST_KEY = "mvd_cutout_source_sha256"
+_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
+_DIGEST_LOCK = threading.Lock()
+
+
+def _source_digest(source_path: Path) -> str:
+    """SHA-256 of the source asset's bytes, cached by (path, size, mtime_ns)."""
+    st = source_path.stat()
+    key = (str(source_path), st.st_size, st.st_mtime_ns)
+    with _DIGEST_LOCK:
+        cached = _DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    with source_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    with _DIGEST_LOCK:
+        if len(_DIGEST_CACHE) > 4096:
+            _DIGEST_CACHE.clear()
+        _DIGEST_CACHE[key] = digest
+    return digest
+
+
+def _recorded_source_digest(cutout_path: Path) -> str | None:
+    """Source digest stored in a derived cutout PNG by ``save_derived_cutout``, if any."""
+    with Image.open(cutout_path) as img:
+        text = getattr(img, "text", None) or {}
+        value = text.get(CUTOUT_SOURCE_DIGEST_KEY)
+    return value if isinstance(value, str) and value else None
+
 
 NEUTRAL_GREY_RGB: tuple[int, int, int] = (235, 235, 235)
 NEUTRAL_GREY_HEX: str = "#EBEBEB"
@@ -350,15 +386,18 @@ def save_derived_cutout(
         raise ConfigError(
             f"Refusing to save derived cutout outside contained project assets: {asset_path}"
         )
-    _, cutout_path = validated
+    cutout_path = validated[1]
     if cutout_path.parent.is_symlink():
         raise ConfigError(f"Refusing to write derived cutout through symlink: {cutout_path.parent}")
     cutout_path.parent.mkdir(parents=True, exist_ok=True)
     if cutout_path.is_symlink():
         raise ConfigError(f"Refusing to overwrite symlinked derived cutout: {cutout_path}")
+    source_path = validated[0]
+    info = PngImagePlugin.PngInfo()
+    info.add_text(CUTOUT_SOURCE_DIGEST_KEY, _source_digest(source_path))
     composited = composite_cutout_on_neutral_grey(cutout_image, background_rgb=background_rgb)
     try:
-        atomic_save_png(composited, cutout_path)
+        atomic_save_png(composited, cutout_path, pnginfo=info)
     finally:
         composited.close()
     return cutout_path
@@ -390,9 +429,13 @@ def resolve_conditioning_asset_path(project: Project, asset_path: Path) -> Path:
             return asset_path
         # A source replaced by any writer that did not call remove_derived_cutout (an API
         # upload, a manual copy) must never be conditioned through its predecessor's cutout.
-        if cutout_path.stat().st_mtime_ns < source_path.stat().st_mtime_ns:
-            log.info("Ignoring stale derived cutout %s (older than its source)", cutout_path)
+        # Bind by content, not mtime: object-storage pulls rewrite mtimes in arbitrary order.
+        recorded = _recorded_source_digest(cutout_path)
+        if recorded is None or recorded != _source_digest(source_path):
+            log.info(
+                "Ignoring derived cutout %s: it does not match its current source", cutout_path
+            )
             return asset_path
-    except OSError:
+    except (OSError, ValueError, Image.DecompressionBombError):
         return asset_path
     return cutout_path
