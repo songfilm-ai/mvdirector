@@ -90,6 +90,7 @@ from mvdirector.models import (
     ShotType,
     VideoRole,
     VideoStyle,
+    current_motion_facts,
     update_shot_spec,
 )
 from mvdirector.planning import prompts
@@ -147,6 +148,7 @@ from mvdirector.retry import (
     is_hero_shot,
     is_vision_unretryable_failure,
     is_vision_unverified_check,
+    is_visual_motion_failure,
     model_limit_info,
     select_escalation_profile,
 )
@@ -8496,12 +8498,14 @@ class ShotRunner:
 
     @staticmethod
     def _infer_complex_motion_limit(shot: Shot, evaluated: list[Attempt]) -> ModelLimitInfo | None:
-        orig = (shot.spec.motion_action if shot.spec else "") or shot.motion_prompt
-        if len(evaluated) >= 2 and all(a.qc and not a.qc.passed for a in evaluated[-2:]) and (
-            is_complex_timing_or_prop_motion(shot)[0]
-            or is_complex_timing_or_prop_motion(shot, motion_text=orig)[0]
-        ):  # fmt: skip
+        if len(evaluated) < 2 or not all(is_visual_motion_failure(a.qc) for a in evaluated[-2:]):
+            return None
+        if is_complex_timing_or_prop_motion(shot)[0]:
             return model_limit_info("complex_timing_or_prop_manipulation")
+        if shot.video.prompt_override and shot.spec is not None:
+            orig_facts = current_motion_facts(shot.spec)
+            if orig_facts is not None and orig_facts.complex_prop_or_timing is True:
+                return model_limit_info("complex_timing_or_prop_manipulation")
         return None
 
     def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:

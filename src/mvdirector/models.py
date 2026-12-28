@@ -1639,11 +1639,23 @@ class MotionFacts(StrictModel):
     speaks: bool | None = Field(
         default=None, description="The subject speaks, talks or whispers (mouth opens)."
     )
+    complex_prop_or_timing: bool | None = Field(
+        default=None,
+        description=(
+            "The action involves multi-actor physical timing/handoffs or fine-motor prop "
+            "manipulation prone to video generation failure."
+        ),
+    )
 
     @field_validator(
-        "people_visible", "hands_in_frame", "head_moves", "rhythmic_gesture", "speaks",
+        "people_visible",
+        "hands_in_frame",
+        "head_moves",
+        "rhythmic_gesture",
+        "speaks",
+        "complex_prop_or_timing",
         mode="before",
-    )  # fmt: skip
+    )
     @classmethod
     def _check_optional_bool(cls, value: Any, info: ValidationInfo) -> Any:
         if value is None:

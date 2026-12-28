@@ -27,6 +27,7 @@ from mvdirector.models import (
     Shot,
     ShotSpec,
     ShotType,
+    SubjectTravel,
     VideoRole,
     VisualBible,
     current_motion_facts,
@@ -205,7 +206,8 @@ Hard ShotSpec rules:
    medium_close, or medium framing and write ONE concise instantaneous beat (<= 15 words, 1
    sentence) with no sequential phases or slow extended camera travel. On close_up/medium_close
    vocal shots default to composed stillness: hands relaxed and out of frame, no rhythmic hand chops
-   or garment fiddling; keep a deliberate gesture for an occasional accent beat only.
+   or garment fiddling; keep a deliberate gesture for an occasional accent beat only. Align travel
+   with Frame-1 facing unless turning; keep singular props singular.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on flashback
    shots, populate character_wardrobes for multi-character wardrobe states, set prop_states {prop
@@ -223,7 +225,9 @@ lighting changes, kinetic choreography, and varied framing across beats. Keep st
 words and motion_action <= 25 words without duplicating typed framing, camera_move, or mouth_state
 inside prose. On ultra-short clips (<= 1.5s, marked short_clip=true), prefer tight or medium
 framing and write ONE concise instantaneous motion beat (<= 15 words, 1 sentence) with no
-multi-phase splits. Fill motion_facts truthfully for the prose you wrote.
+multi-phase splits. Align motion direction with Frame-1 facing unless turning or reversing, and
+keep singular hero props singular in motion_action. Fill motion_facts truthfully for the prose you
+wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -267,7 +271,7 @@ RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose
   wording on singing shots.
 - When returning still_scene or motion_action, also return motion_facts reporting truthfully what
   the rewritten prose stages (people_visible, action_zone, hands_in_frame, head_moves,
-  rhythmic_gesture, travel: none|in_place|travels, speaks).
+  rhythmic_gesture, travel: none|in_place|travels, speaks, complex_prop_or_timing).
 Return strictly valid JSON matching the requested schema."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
@@ -277,7 +281,8 @@ camera_move, restart_still, escalate_profile) over prose patches. If prose is ne
 minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing labels, camera-move
 verbs, bracketed tags, quoted lyric words/phrases, or closed-mouth directives on active lip-sync
 shots, and include motion_facts truthfully describing the rewritten prose (people_visible,
-action_zone, hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks).
+action_zone, hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks,
+complex_prop_or_timing).
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
@@ -1626,110 +1631,12 @@ def has_camera_or_subject_travel(motion_text: str) -> bool:
     return False
 
 
-_Tok = tuple[str, int, int, int]
-_Phrase = tuple[tuple[bool, bool, int, frozenset[str]], ...]
-
-
-def _tokenize(text: str) -> list[_Tok]:
-    low, out, n, i, prev = text.lower(), [], len(text), 0, -1
-    while i < n:
-        if low[i].isalnum() or low[i] == "_":
-            j = i + 1
-            while j < n and (low[j].isalnum() or low[j] == "_"):
-                j += 1
-            g = text[prev:i] if 0 <= prev < i else ""
-            lk = 1 if g.isspace() else (2 if g and all(c.isspace() or c == "-" for c in g) else 0)
-            out.append((low[i:j], i, j, lk))
-            prev = i = j
-        else:
-            i += 1
-    return out
-
-
-def _alpha_words(text: str) -> list[str]:
-    return "".join(c if "a" <= c <= "z" else " " for c in text.lower()).split()
-
-
-def _last_segment(text: str, seps: str = ".!?;:\n") -> str:
-    return text[max((text.rfind(ch) for ch in seps), default=-1) + 1 :]
-
-
-def _w(spec: str) -> frozenset[str]:
-    out: set[str] = set()
-    for it in spec.replace("|", " ").split():
-        s = "+" if "+" in it else ("~" if "~" in it else "")
-        b, ex = it.split(s, 1) if s else (it, "")
-        out.update(b + e for e in (("", *ex.split(",")) if s == "+" else ex.split(",")))
-    return frozenset(out)
-
-
-def _cp(spec: str, m: Mapping[str, str] | None = None) -> tuple[_Phrase, ...]:
-    def _s(r: str) -> tuple[bool, bool, int, frozenset[str]]:
-        opt, rep = r.startswith(("*", "?")), 1
-        if r.startswith("*"):
-            ns, r = r[1:].split(":", 1)
-            rep = int(ns)
-        elif opt:
-            r = r[1:]
-        hy, r = (True, r[1:]) if r.startswith("-") else (False, r)
-        return opt, hy, rep, _w(m[r[1:]] if m and r.startswith("$") else r)
-
-    raw = spec.replace("|\n", "|")
-    return tuple(tuple(_s(r) for r in p.split()) for p in raw.split(";") if p.strip())
-
-
-def _match_any(
-    toks: list[_Tok], i: int, pats: tuple[_Phrase, ...], cont: bool = False, lim: int | None = None
-) -> int | None:
-    n = len(toks) if lim is None else lim
-    for ph in pats:
-        k = i
-        for idx, (opt, hy, rep, v) in enumerate(ph):
-            nl, hit = cont or idx > 0, 0
-            while hit < rep and k < n and (not nl or (toks[k][3] > 0 if hy else toks[k][3] == 1)):
-                w = toks[k][0]
-                a = w.isascii() and w.isalpha()
-                ly = a and len(w) > 2 and w.endswith("ly")
-                if not (w in v or (a and "@a" in v) or (ly and "@ly" in v)):
-                    break
-                k, hit, nl = k + 1, hit + 1, True
-            if hit == 0 and not opt:
-                break
-        else:
-            return k
-    return None
-
-
-def _ends_before(toks: list[_Tok], idx: int, pats: tuple[_Phrase, ...], mt: int, mc: int) -> bool:
-    if idx <= 0 or toks[idx][3] != 1:
-        return False
-    s, lo, ma = toks[idx][1], max(0, idx - mt), _match_any
-    return any(ma(toks, j, pats, lim=idx) == idx for j in range(lo, idx) if s - toks[j][1] <= mc)
-
-
-_SUBJECT_LOCOMOTION_RE = re.compile(
-    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|stroll(?:s|ing)?|"
-    r"march(?:es|ing)?|pac(?:e|es|ed|ing)|driv(?:e|es|ing)|drove|rid(?:e|es|ing)|cycl(?:e|es|ing)|"
-    r"pedal(?:s|ing)?|swim(?:s|ming)?|climb(?:s|ing)?|descend(?:s|ing)?|ascend(?:s|ing)?|"
-    r"leap(?:s|ing)?|jump(?:s|ing)?|retreat(?:s|ing)?|(?:step(?:s|ping)?|advanc(?:e|es|ing))\s+"
-    r"(?:forward|across|deeper|away|out|into|down|up|toward|towards)|cross(?:es|ing)?\s+(?:the\s+)?"
-    r"(?:room|street|road|hall|hallway|corridor|bridge|courtyard|alley|stage|floor|frame|path|"
-    r"sidewalk|plaza|deck|pier)|(?:enter|exit)(?:s|ing)?\s+(?:the\s+)?frame)\b",
+_HIGH_DRIFT_LOCOMOTION_RE = re.compile(
+    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|"
+    r"climb(?:s|ing)?|descend(?:s|ing)?|ascend(?:s|ing)?|leap(?:s|ing)?|"
+    r"jump(?:s|ing)?|stroll(?:s|ing)?|track(?:s|ing)?|orbit(?:s|ing)?|crane)\b",
     re.IGNORECASE,
 )
-_HIGH_DRIFT_LOCOMOTION_RE = _SUBJECT_LOCOMOTION_RE
-_EXTRA_DYN_CAM_PATS = _cp("zoom+s,ing|tilt+s,ing|handheld|whippan; whip -pan")
-_HIGH_DRIFT_CAMERA_WORDS = _w("track+s,ing orbit+s,ing crane")
-
-
-def is_locomotion_text(motion_text: str) -> bool:
-    """True when ``motion_text`` requests unnegated subject/vehicle spatial locomotion."""
-    cleaned = motion_text or ""
-    for m in _SUBJECT_LOCOMOTION_RE.finditer(cleaned):
-        prev = _alpha_words(cleaned[max(0, m.start() - 28) : m.start()])
-        if not _is_non_locomotion_match(cleaned, m) and prev[-1:] not in (["camera"], ["lens"]):
-            return True
-    return False
 
 
 def _effective_motion_text(shot: Shot) -> str:
@@ -1737,34 +1644,46 @@ def _effective_motion_text(shot: Shot) -> str:
     return (shot.video.prompt_override or sp or shot.motion_prompt or "").strip()
 
 
+def is_locomotion_text(motion_text: str) -> bool:
+    """True when ``motion_text`` describes subject or camera travel."""
+    cleaned = motion_text or ""
+    if not cleaned:
+        return False
+    if has_camera_or_subject_travel(cleaned):
+        return True
+    return any(
+        not _is_non_locomotion_match(cleaned, m)
+        for m in _HIGH_DRIFT_LOCOMOTION_RE.finditer(cleaned)
+    )
+
+
 def is_locomotion_shot(shot: Shot) -> bool:
     """True when ``shot`` depicts spatial subject locomotion or dance travel."""
+    if shot.video_role is VideoRole.DANCE_SEQUENCE:
+        return True
     mt, sp = _effective_motion_text(shot), shot.spec
     raw_s = shot.still.prompt_override or (sp.still_scene if sp else "") or shot.still_prompt
     facts = current_motion_facts(sp, still_scene=(raw_s or "").strip(), motion_action=mt)
-    travels = bool(facts and facts.travel and facts.travel.value == "travels")
-    return shot.video_role is VideoRole.DANCE_SEQUENCE or travels or is_locomotion_text(mt)
+    if facts is not None and facts.travel is not None:
+        return facts.travel is SubjectTravel.TRAVELS
+    return is_locomotion_text(mt)
 
 
 def is_locked_off_non_locomotion_shot(shot: Shot) -> bool:
     """True only for locked-off, non-lipsync, non-locomotion ambient shots."""
     if (
-        shot.type is ShotType.LIPSYNC or shot.requires_audio_input or is_locomotion_shot(shot)
-        or (shot.driving_video or "").strip() or shot.camera_path_zoom is not None
-    ):  # fmt: skip
+        shot.type is ShotType.LIPSYNC
+        or shot.requires_audio_input
+        or is_locomotion_shot(shot)
+        or (shot.driving_video or "").strip()
+        or shot.camera_path_zoom is not None
+    ):
         return False
     ov, sp = shot.video.retry_override, shot.spec
     cam = ov.camera_move if (ov and ov.camera_move) else (sp.camera_move if sp else None)
     if cam is not None and cam is not CameraMove.STATIC:
         return False
-    mt = _effective_motion_text(shot)
-    if has_camera_or_subject_travel(mt):
-        return False
-    toks = _tokenize(mt)
-    return not any(
-        _match_any(toks, i, _EXTRA_DYN_CAM_PATS) and not _is_negated_travel_span(mt, s)
-        for i, (_, s, _, _) in enumerate(toks)
-    )
+    return not has_camera_or_subject_travel(_effective_motion_text(shot))
 
 
 MIN_AUTO_FLF2V_SECONDS = 1.5
@@ -1787,232 +1706,7 @@ def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
         CameraMove.TRACK_LATERAL,
     ):
         return True
-    mt = _effective_motion_text(shot)
-    return is_locomotion_text(mt) or any(w in _HIGH_DRIFT_CAMERA_WORDS for w, *_ in _tokenize(mt))
-
-
-_DIR_M = {
-    "mv": (
-        "walk+s,ing|run+s,ning|sprint+s,ing|strid~e,es,ing|stroll+s,ing|march+es,ing|step+s,ping|"
-        "mov~e,es,ing|driv~e,es,ing|roll+s,ing|glid~e,es,ing|sail+s,ing|fly+ing|rid~e,es,ing|"
-        "cycl~e,es,ing|pedal+s,ing,ling|accelerat~e,es,ing|advanc~e,es,ing|exit+s,ing|cross+es,ing|"
-        "travel+s,ing,ling|cruis~e,es,ing|rush+es,ing|heads|heading"
-    ),
-    "fq": "screen|camera|frame", "cm": "slow|smooth|gentle|steady|@ly",
-    "df": "slowly|steadily|briskly|quickly|rapidly|smoothly|straight|directly|forward",
-    "fh": "facing|pointing|pointed|oriented|angled|headed|turned",
-    "cn": "camera|lens|frame|shot|dolly|gimbal|crane",
-}  # fmt: skip
-_MOTION_VERB_WORDS = _w(_DIR_M["mv"])
-_REVERSE_PATS = _cp("""revers~e,es,ing|moonwalk+s,ing|uturn; u -turn; back+s,ing up|away|out;
-in reverse; step+s,ping back+ward; turn+s,ing|pivot+s,ing around|back|right|left|toward+s|away;
-spin+s around""")
-_CAM_BEFORE_PATS = _cp("""$cn *2:$cm; pan+s,ning|track+s,ing *2:$cm; $cn *2:$cm pan+s,ning|
-track+s,ing|dolly+ing|dollies|glid~e,es,ing|slid~e,es,ing|mov~e,es,ing|drift+s,ing|arc+s,ing|
-orbit+s,ing|sweep+s,ing|swing+s,ing|push+es,ing|pull+s,ing|creep+s,ing|truck+s,ing *2:$cm;
-sunlight|light|beam+s|ray+s|shadow+s|rain|snow|wind|breeze|smoke|mist|fog|cloud+s|dust|
-spark+s|flame+s|gaze|eyes|glance|reflection+s|wave+s *2:@ly""", _DIR_M)  # fmt: skip
-_FACING_LAT_PATS = _cp("""$fh ?to|toward+s ?the ?$fq -left|right;
-nose|front|bow pointed ?to|toward+s ?the ?$fq -left|right; left|right -facing;
-$fq -left|right facing|profile""", _DIR_M)  # fmt: skip
-_MOTION_LAT_PATS = _cp("""from ?$fq -left|right to ?$fq -left|right;
-?to|toward+s ?the ?$fq -left|right""", _DIR_M)  # fmt: skip
-_FACING_CAM_PATS = _cp("""facing ?straight|directly ?toward+s|into ?the camera|lens;
-straight|head -on to|toward|facing ?the camera|lens""")
-_LAT_FILLER_PATS = _cp("""across the frame; across;
-slowly|steadily|briskly|quickly|rapidly|smoothly|forward|out|off|away""")
-_DEPTH_TOWARD_PATS = _cp("$mv *3:$df toward+s ?the camera|lens", _DIR_M)
-_DEPTH_AWAY_PATS = _cp("$mv *3:$df away from ?the camera|lens", _DIR_M)
-
-
-def find_facing_motion_direction_conflict(
-    still_text: str, motion_text: str
-) -> tuple[str, str, str] | None:
-    """Detect Frame-1 facing/orientation vs. motion-direction contradictions."""
-    still, motion = (still_text or "").strip(), (motion_text or "").strip()
-    mtoks, ma = _tokenize(motion), _match_any
-    if not still or not motion or any(ma(mtoks, i, _REVERSE_PATS) for i in range(len(mtoks))):
-        return None
-    stoks = _tokenize(still)
-    f_sides: set[str] = set()
-    for i, (_, s, _, _) in enumerate(stoks):
-        if not _is_negated_travel_span(still, s) and (k := ma(stoks, i, _FACING_LAT_PATS)):
-            f_sides.update(t[0] for t in stoks[i:k] if t[0] in ("left", "right"))
-    valid_mv = [
-        i for i, (w, s, _, _) in enumerate(mtoks)
-        if w in _MOTION_VERB_WORDS and not _is_negated_travel_span(motion, s)
-        and not _ends_before(mtoks, i, _CAM_BEFORE_PATS, 6, 32)
-    ]  # fmt: skip
-    if len(f_sides) == 1:
-        f_side = next(iter(f_sides))
-        opp, m_sides = ("right" if f_side == "left" else "left"), set()
-        for i in valid_mv:
-            k = i + 1
-            for _ in range(3):
-                k = ma(mtoks, k, _LAT_FILLER_PATS, True) or k
-            if ke := ma(mtoks, k, _MOTION_LAT_PATS, True):
-                ds = [t[0] for t in mtoks[k:ke] if t[0] in ("left", "right")]
-                if ds and (len(ds) == 1 or ds[0] != ds[-1]):
-                    m_sides.add(ds[-1])
-        if opp in m_sides and f_side not in m_sides:
-            msg = f"Frame 1 faces {f_side}, but motion moves {opp} without turning or reversing."
-            return f"facing_{f_side}", f"moving_{opp}", msg
-    s_rear = is_rear_view_prompt(still)
-    s_front = any(
-        ma(stoks, i, _FACING_CAM_PATS) and not _is_negated_travel_span(still, s)
-        for i, (_, s, _, _) in enumerate(stoks)
-    )
-    if s_rear ^ s_front and any(
-        ma(mtoks, i, _DEPTH_TOWARD_PATS if s_rear else _DEPTH_AWAY_PATS) for i in valid_mv
-    ):
-        if s_rear:
-            msg = "Frame 1 faces away, but motion moves forward toward camera without turning."
-            return "facing_away", "moving_toward_camera", msg
-        msg = "Frame 1 faces camera, but motion moves forward away without turning/backing."
-        return "facing_camera", "moving_away_from_camera", msg
-    return None
-
-
-_HELD_INTRO_PATS = _cp("""hold+s,ing|grip+s,ped,ping|carr~y,ies,ied,ying|cradl~e,es,ed,ing|
-clutch+es,ed,ing|grasp+s,ed,ing|wield+s,ed,ing|hand+s,ed,ing|pass+es,ed,ing|lift+s,ed,ing|
-rais~e,es,ed,ing|offer+s,ed,ing|extend+s,ed,ing a|an|one|single""")
-_NP_STOP_WORDS = _w("""in on at to with from by of for over under near beside against across
-through into onto toward towards behind between and or but as while his her their its the a an
-that which who is are was were""")
-_PLURAL_NOUNS = _w("""glasses sunglasses spectacles scissors headphones earphones trousers pants
-jeans shorts pliers tweezers binoculars goggles gloves shoes boots socks earrings drumsticks
-cymbals maracas cuffs mittens dice stairs hands fingers eyes lips arms legs feet shoulders knees
-wings strings chords pages coins cards matches flowers petals candles keys books bracelets beads
-pearls earbuds sticks skates skis heels sneakers sandals slippers earmuffs leggings""")
-_SING_ENDS_S = _w("""lens compass glass dress chess canvas cactus stylus thermos atlas iris chassis
-hourglass bass brass moss cross harness mattress fortress cypress bus""")
-_COLLECTIVE_NOUNS = _w("pair set bunch stack pile bundle row cluster bouquet")
-_PLURAL_LEAD = _w("two three four five several multiple many")
-_IRREGULAR_F_VES = {
-    "knife": "knives", "leaf": "leaves", "scarf": "scarves", "shelf": "shelves",
-    "loaf": "loaves", "staff": "staves", "sheaf": "sheaves",
-}  # fmt: skip
-_NON_PROP_NOUNS = _w("""hand finger thumb palm arm shoulder head face eye lip breath moment beat
-pause step pace pose stance gaze look glance smile grin frown sigh whisper word song melody chord
-sound voice light shadow glow spark flame fire smoke mist fog rain drop tear wave breeze wind
-person man woman boy girl child singer performer partner friend stranger figure silhouette crowd
-pair set bunch stack pile bundle handful few couple row line group side edge end way time night
-day room wall floor door window street road bridge sky cloud tree star moon sun""")
-_PLURAL_QUANT = _w("""these those both all two three four five multiple several many some few extra
-duplicate duplicated twin matching identical spare""")
-_NOMINAL_DET = _PLURAL_QUANT | _w(
-    "the his her their my our your with of between into onto from over under among"
-)
-_TRANS_VERBS = tuple(_w("""hold grip hand pass exchang swap lift drop carr toss slid plac set grab
-clutch offer rais lower tak pick extend juggl play strum pour open clos fold tear brandish wield
-cradl grasp collect gather shar giv receiv"""))  # fmt: skip
-_SING_PRONOUNS = _w("he she it who that someone somebody anyone nobody everyone")
-_EYEWEAR_PATS = _cp("""her|his|their|my|our|your|wear+s,ing|adjust+s,ing|remov~e,es,ing|
-wip~e,es,ing|reading|prescription|tinted|rimmed *2:@a; push+es,ing up *2:@a;
-tak~e,es,ing off *2:@a; put+s,ting on *2:@a""")
-_DRINK = _w("wine water champagne cocktail drinking martini whiskey beer pint shot crystal tall")
-_CLAUSE_CONJ = _w("and or but then while")
-
-
-def _is_plural_prop(name: str) -> bool:
-    low = (name or "").strip().lower()
-    toks = _alpha_words(low)
-    coll = len(toks) >= 2 and toks[0] in _COLLECTIVE_NOUNS and toks[1] == "of"
-    if not toks or (low.startswith(toks[0]) and (toks[0] in _PLURAL_LEAD or coll)):
-        return True
-    h = toks[-1]
-    end_s = h.endswith("s") and not h.endswith(("ss", "us", "is", "ous"))
-    return h in _PLURAL_NOUNS or (end_s and h not in _SING_ENDS_S)
-
-
-def find_singular_prop_pluralization(
-    still_text: str, motion_text: str, *, singular_prop_names: Sequence[str] = ()
-) -> list[tuple[str, str]]:
-    """Detect accidental pluralization of singular hero props in ``motion_text``."""
-    motion = (motion_text or "").strip()
-    if not motion:
-        return []
-    cands: list[tuple[str, str, frozenset[str], str]] = []
-    seen: set[str] = set()
-    neg = _is_negated_travel_span
-
-    def _add(label: str, head: str, mods: frozenset[str]) -> None:
-        if len(head) < 3 or head in _NON_PROP_NOUNS or head in seen or _is_plural_prop(label):
-            return
-        seen.add(head)
-        ies = head.endswith("y") and len(head) >= 4 and head[-2] not in "aeiou"
-        es = head.endswith(("s", "x", "z", "ch", "sh"))
-        reg = f"{head}es" if es else (f"{head[:-1]}ies" if ies else f"{head}s")
-        cands.append((label, head, mods, _IRREGULAR_F_VES.get(head, reg)))
-
-    for raw in singular_prop_names:
-        if toks := _alpha_words(cleaned := " ".join(str(raw or "").split())):
-            _add(cleaned, toks[-1], frozenset(toks[:-1]))
-    still = (still_text or "").strip()
-    stoks = _tokenize(still)
-    for i, (_, start, _, _) in enumerate(stoks):
-        k = _match_any(stoks, i, _HELD_INTRO_PATS)
-        if k is None or k >= len(stoks) or stoks[k][3] != 1 or neg(still, start):
-            continue
-        a_end = stoks[k - 1][2]
-        np_w: list[str] = []
-        for tw, ts, _, _ in stoks[k : k + 8]:
-            if ts - a_end > 48 or tw in _NP_STOP_WORDS or set(still[a_end:ts]) & set(".!?;,\n"):
-                break
-            if tw.isascii() and tw.isalpha() and len(np_w) < 4:
-                np_w.append(tw)
-        if np_w:
-            _add(np_w[-1], np_w[-1], frozenset(np_w[:-1]))
-    if not cands:
-        return []
-
-    def _direct(w: str) -> bool:
-        return w in _NOMINAL_DET or (w.isascii() and w.isalpha() and w.startswith(_TRANS_VERBS))
-
-    wanted, mtoks = {p for _, _, _, p in cands}, _tokenize(motion)
-    by_word: dict[str, list[int]] = {}
-    for idx, (mw, *_) in enumerate(mtoks):
-        if mw in wanted:
-            by_word.setdefault(mw, []).append(idx)
-
-    hits: list[tuple[str, str]] = []
-    for label, head, mods, plural in cands:
-        for idx in by_word.get(plural, ()):
-            start, end = mtoks[idx][1], mtoks[idx][2]
-            if neg(motion, start):
-                continue
-            drink = idx > 0 and mtoks[idx][3] == 1 and mtoks[idx - 1][0] in _DRINK
-            if head == "glass" and _ends_before(mtoks, idx, _EYEWEAR_PATS, 5, 56) and not drink:
-                continue
-            sent = _last_segment(motion[max(0, start - 56) : start], ".!?;:\n")
-            raw_c = [cw for cw, *_ in _tokenize(_last_segment(sent, ","))]
-            cut = max((j for j, cw in enumerate(raw_c) if cw in _CLAUSE_CONJ), default=-1)
-            ws = _alpha_words(" ".join(raw_c[cut + 1 :]))
-            if ws and ws[-1] in _SING_PRONOUNS:
-                continue
-            mod_ok = bool(ws) and ws[-1] in mods and any(_direct(w) for w in ws[-3:-1])
-            q_ok = bool(set(ws[-3:-1]) & _PLURAL_QUANT) and not (set(ws[-3:]) & _SING_PRONOUNS)
-            if not _alpha_words(sent) or (ws and _direct(ws[-1])) or mod_ok or q_ok:
-                hits.append((label, motion[start:end]))
-                break
-    return hits
-
-
-def audit_motion_prompt_hygiene(
-    still_text: str, motion_text: str, *, singular_prop_names: Sequence[str] = ()
-) -> list[dict[str, str]]:
-    """Run deterministic Frame-1-vs-motion direction and singular-prop hygiene checks."""
-    out: list[dict[str, str]] = []
-    if c := find_facing_motion_direction_conflict(still_text, motion_text):
-        sn = f"{c[0]} vs {c[1]}"
-        out.append({"code": "facing_motion_direction_conflict", "detail": c[2], "snippet": sn})
-    for lbl, hit in find_singular_prop_pluralization(
-        still_text, motion_text, singular_prop_names=singular_prop_names
-    ):
-        msg = f"Motion prompt pluralizes singular hero prop {lbl!r} as {hit!r}."
-        sn = f"{lbl} -> {hit}"
-        out.append({"code": "singular_prop_pluralized_in_motion", "detail": msg, "snippet": sn})
-    return out
+    return bool(_HIGH_DRIFT_LOCOMOTION_RE.search(_effective_motion_text(shot)))
 
 
 _SOMBER_MOOD_RE = re.compile(

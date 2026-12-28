@@ -18,6 +18,7 @@ from mvdirector.models import (
     Character,
     Framing,
     Manifest,
+    PropDesign,
     SetDesign,
     Shot,
     ShotType,
@@ -254,3 +255,152 @@ def test_audit_merges_duplicate_prompt_entries_from_the_llm() -> None:
     )
     assert len(report.conflicts) == 1
     assert len(report.conflicts[0].claims) == 2
+
+
+def test_audit_cross_prompt_direction_prop_pluralization_and_multi_spinner_advisory(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        setting="alley",
+        character="lead",
+        props=["ocarina"],
+        still_prompt="Alex stands facing screen-left cradling a glazed clay ocarina.",
+        motion_prompt=(
+            "Alex runs toward screen-right holding the clay ocarinas under twin brass pinwheels."
+        ),
+        audio_slice=AudioSlice(path="audio/s001.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=96,
+    )
+    manifest = Manifest(
+        title="Test Song",
+        duration=60.0,
+        fps=24,
+        visual_bible=VisualBible(
+            style="cinematic 35mm photography",
+            settings=[SetDesign(name="alley", description="rain-slicked brick alley at twilight")],
+            props=[PropDesign(id="ocarina", name="clay ocarina", is_plural=False)],
+        ),
+        characters={"lead": Character(name="Alex", appearance="tall musician in a denim jacket")},
+        shots=[shot],
+    )
+    llm = _ScriptedLLM(
+        claims={
+            ("s001", "still"): [
+                {"axis": "direction", "value": "left", "quote": "facing screen-left"},
+            ],
+            ("s001", "motion"): [
+                {"axis": "direction", "value": "right", "quote": "runs toward screen-right"},
+                {"axis": "prop_pluralization", "value": "pluralized", "quote": "the clay ocarinas"},
+                {
+                    "axis": "multi_spinner",
+                    "value": "multiple_spinners",
+                    "quote": "twin brass pinwheels",
+                },
+                # Hallucinated quote must be discarded deterministically.
+                {
+                    "axis": "multi_spinner",
+                    "value": "multiple_spinners",
+                    "quote": "five ceiling fans",
+                },
+            ],
+        },
+        rewrites={"s001": "Alex runs toward screen-left holding the single clay ocarina."},
+    )
+    with caplog.at_level(logging.WARNING, logger="mvdirector.planning.prompt_audit"):
+        report = prompt_audit.audit_composed_prompts(manifest, llm)  # type: ignore[arg-type]
+
+    assert "singular_props=clay ocarina" in llm.texts[0]
+    assert {c.axis for c in report.conflicts} == {"direction", "prop_pluralization"}
+    assert report.rewritten_shot_ids == ["s001"]
+    assert shot.motion_prompt == "Alex runs toward screen-left holding the single clay ocarina."
+    assert "facing_motion_direction_conflict" in llm.texts[1]
+    assert "singular_prop_pluralized_in_motion" in llm.texts[1]
+    # Multi-spinner is advisory-only (logged & reported, does NOT force rewrite on its own).
+    assert len(report.advisory_warnings) == 1
+    assert report.advisory_warnings[0].code == "multi_spinner_scene"
+    assert [c.quote for c in report.advisory_warnings[0].claims] == ["twin brass pinwheels"]
+    assert "multi_spinner_scene" in caplog.text
+
+
+def test_find_cross_prompt_conflicts_depth_duet_and_hallucination_boundaries() -> None:
+    shot = _shot(motion="He steps forward toward the lens.")
+    # Depth conflict: away_from_camera vs toward_camera
+    depth = prompt_audit.find_cross_prompt_conflicts(
+        shot,
+        still_composed="Rear view facing away from the camera in rain.",
+        still_prose="Rear view facing away from the camera in rain.",
+        still_raw_claims=[("direction", "away_from_camera", "facing away from the camera")],
+        motion_composed="He sprints toward the lens.",
+        motion_prose="He sprints toward the lens.",
+        motion_raw_claims=[("direction", "toward_camera", "sprints toward the lens")],
+    )
+    assert len(depth) == 1 and depth[0].axis == "direction"
+
+    # Duet (both left and right in still) must NOT be flagged as conflicting with right travel.
+    duet = prompt_audit.find_cross_prompt_conflicts(
+        shot,
+        still_composed="Singer A facing left and Singer B facing right.",
+        still_prose="Singer A facing left and Singer B facing right.",
+        still_raw_claims=[
+            ("direction", "left", "facing left"),
+            ("direction", "right", "facing right"),
+        ],
+        motion_composed="Singer B steps right across the stage.",
+        motion_prose="Singer B steps right across the stage.",
+        motion_raw_claims=[("direction", "right", "steps right across")],
+    )
+    assert duet == []
+
+    # Matching direction (left -> left) is not a conflict.
+    aligned = prompt_audit.find_cross_prompt_conflicts(
+        shot,
+        still_composed="Courier facing screen-left on a quiet bridge.",
+        still_prose="Courier facing screen-left on a quiet bridge.",
+        still_raw_claims=[("direction", "left", "facing screen-left")],
+        motion_composed="Courier glides smoothly toward screen-left.",
+        motion_prose="Courier glides smoothly toward screen-left.",
+        motion_raw_claims=[("direction", "left", "toward screen-left")],
+    )
+    assert aligned == []
+
+    # Non-English / arbitrary unseen prop pluralization with verbatim check.
+    unseen = prompt_audit.find_cross_prompt_conflicts(
+        shot,
+        still_composed="Musicien tient un samisen sur le quai.",
+        still_prose="Musicien tient un samisen sur le quai.",
+        still_raw_claims=[],
+        motion_composed="Il lève les samisens dans la brume.",
+        motion_prose="Il lève les samisens dans la brume.",
+        motion_raw_claims=[("prop_pluralization", "pluralized", "lève les samisens")],
+        singular_prop_names=["samisen"],
+    )
+    assert len(unseen) == 1 and unseen[0].axis == "prop_pluralization"
+
+    # Multi-spinner alone in audit_composed_prompts does NOT trigger a rewrite LLM call.
+    spinner_shot = _shot(motion="Alex sways beneath two industrial exhaust fans.")
+    spinner_llm = _ScriptedLLM(
+        claims={
+            ("s001", "motion"): [
+                {
+                    "axis": "multi_spinner",
+                    "value": "multiple_spinners",
+                    "quote": "two industrial exhaust fans",
+                }
+            ]
+        }
+    )
+    spinner_rep = prompt_audit.audit_composed_prompts(
+        _manifest([spinner_shot]),
+        spinner_llm,  # type: ignore[arg-type]
+        rewrite=True,
+    )
+    assert spinner_rep.conflicts == []
+    assert spinner_rep.rewritten_shot_ids == []
+    assert len(spinner_rep.advisory_warnings) == 1
+    assert len(spinner_llm.texts) == 1

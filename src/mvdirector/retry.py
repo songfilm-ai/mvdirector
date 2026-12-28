@@ -47,6 +47,7 @@ from mvdirector.models import (
     RetryStrategy,
     Shot,
     ShotType,
+    current_motion_facts,
     sanitize_prompt_text,
     update_shot_spec,
     validate_retry_override_for_kind,
@@ -446,67 +447,50 @@ _LIPSYNC_TRACKING_RE = re.compile(
     r"face\s+not\s+tracked|no\s+face\s+detected)\b",
     re.IGNORECASE,
 )
-_cp, _w = prompts._cp, prompts._w
-_RM = {
-    "un": "unintended|unrequested|unwanted|spurious",
-    "st": "stack+ed|pile|tower|dominoes|crate+s|box+es|book+s|cup+s|glass+es|chair+s|block+s",
-    "cv": "shov~e,es,ing|push+es,ing|slap+s,ping|punch+es,ing|catch+es,ing|wrestl~e,es,ing",
-}
-_STATIC_MISSED_PATS = _cp("camera remained|stayed|stay+s|is static|still|locked")
-_DRIFT_SIMPLE_PATS = _cp("""$un ?camera drift|zoom|pan+ning|tilt+ing|dolly|pushin|pullback|orbit|
-movement|motion; $un ?camera push -in; $un ?camera pull -back; $un ?camera scale drift;
-$un ?camera framing drift|shift; dolly|zoom overshoot; scale drift""", _RM)  # fmt: skip
-_DRIFT_CAM_PATS = _cp("""camera|framing drift+s,ed,ing|wander+s,ed,ing|creep+s,ing|shift+s,ed,ing|
-pan+s,ned,ning|tilt+s,ed,ing|dolly+ing|dollies|mov~e,es,ed; camera|framing zoom+s,ed,ing in|out""")
-_DRIFT_NEG_PATS = _cp("requested|missing|absent; was requested; remained static")
-_LOCKED_CAM_PATS = _cp("lockedoff camera; locked -off camera")
-_LOCKED_DRIFT_PREFIXES = ("drift", "mov", "pan", "tilt", "zoom", "shift", "fail", "broke")
-_POUR_THROW_VERBS = _w("pour+s,ing spill+s,ing splash+es,ing dump+s,ing throw+s,ing toss+es,ing")
-_POUR_TGT_PATS = _cp("him|her|them|his|their|someone; each other; the other")
-_PASS_TGT_PATS = _cp("him|her|them|another; each other")
-_CONTACT_PATS = _cp("""$cv him|her|them; $cv each other; $cv one another;
-multi -hand handoff|exchange|pass""", _RM)  # fmt: skip
-_HAND_PATS = _cp("""hand -to -hand; hand+s,ing over|off; hand+s,ing it|them over|off;
-hand+s,ing a|an|the @a over|off""")
-_FINE_MOTOR_PATS = _cp("""tying|ties|unties|untying|thread+s,ing|button+s,ing|unbutton+s,ing|
-unlock+s,ing|juggl~e,es,ing|assembl~e,es,ing|disassembl~e,es,ing; push+es,ing|toppl~e,es,ing|
-balanc~e,es,ing|unstack+s,ing|stack+s,ing ?over ?a|the $st; knock+s,ing over ?over ?a|the $st;
-pour+s,ing|spill+s,ing ?a|the wine|water|coffee|tea|liquid|paint|ink|drink|champagne|juice|milk|
-oil; pick+s,ing a|the lock; fold+s,ing origami; intricate finger|hand|prop""", _RM)  # fmt: skip
-_HAND_NOUN_PREFIXES = _w("""a the my his her their its one both left right own bare open free
-clenched two hold+s,ing plac~e,es,ing lift+s,ing rais~e,es,ing tak~e,es,ing keep+s,ing put+s,ting
-rest+s,ing lay+s,ing wav~e,es,ing""")
-_COMPLEX_NEGATION_WORDS = _w("no not never without avoid avoiding")
+_CANONICAL_DRIFT_TERMS: tuple[str, ...] = (
+    "camera drift",
+    "framing drift",
+    "scale drift",
+    "unintended zoom",
+    "unintended pan",
+    "camera drifted",
+    "camera wandered",
+)
 
 
 def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
     """True when video QC failed due to unintended camera or framing drift."""
     if qc is None or qc.passed:
         return False
-    ma = prompts._match_any
     for c in qc.failed_checks:
         if not c.hard or is_vision_unverified_check(c):
             continue
         if c.name in ("camera_stability", "framing_drift"):
             return True
-        text = f"{c.detail or ''} {c.fix_hint or ''}".strip()
-        if c.name not in ("vision_spec", "vision_artifacts", "temporal") or not text:
+        if c.name not in ("vision_spec", "vision_artifacts", "temporal"):
             continue
-        toks = prompts._tokenize(text)
-        if any(ma(toks, i, _STATIC_MISSED_PATS) for i in range(len(toks))):
+        low = f"{c.detail or ''} {c.fix_hint or ''}".lower()
+        if "remained static" in low or "stayed static" in low:
             continue
-        for i in range(len(toks)):
-            ek = ma(toks, i, _DRIFT_CAM_PATS)
-            if ma(toks, i, _DRIFT_SIMPLE_PATS) or (ek and not ma(toks, ek, _DRIFT_NEG_PATS, True)):
-                return True
-            if ck := ma(toks, i, _LOCKED_CAM_PATS):
-                ce = toks[ck - 1][2]
-                for tw, ts, _, _ in toks[ck:]:
-                    if ts - ce > 50 or set(text[ce:ts]) & set(".;\n"):
-                        break
-                    if tw.startswith(_LOCKED_DRIFT_PREFIXES):
-                        return True
+        if any(term in low for term in _CANONICAL_DRIFT_TERMS):
+            return True
     return False
+
+
+def is_visual_motion_failure(qc: QCReport | None) -> bool:
+    """True when a failed video QC includes a non-lipsync visual, motion, or physics defect."""
+    if qc is None or qc.passed:
+        return False
+    hard = [c for c in qc.failed_checks if c.hard and not is_vision_unverified_check(c)]
+    if not hard:
+        return False
+    if classify_video_lipsync_failure(qc) == "lipsync_tracking":
+        return any(
+            c.name not in ("lipsync", "face_present")
+            and not _LIPSYNC_TRACKING_RE.search(f"{c.detail or ''} {c.fix_hint or ''}")
+            for c in hard
+        )
+    return True
 
 
 def max_static_pinned_shots(total_shots: int, max_share: float = 0.20) -> int:
@@ -554,52 +538,30 @@ def evaluate_flf2v_static_pin(
     return True, "ok"
 
 
-def is_complex_timing_or_prop_motion(
-    shot: Shot, *, motion_text: str | None = None
-) -> tuple[bool, str | None]:
-    """Detect multi-actor timing or complex fine-motor prop manipulation prone to reroll waste."""
-    text = motion_text if motion_text is not None else prompts._effective_motion_text(shot)
-    if not text:
-        return False, None
-    toks, ma = prompts._tokenize(text), prompts._match_any
-
-    def _pre(pos: int) -> list[str]:
-        return prompts._alpha_words(prompts._last_segment(text[max(0, pos - 32) : pos], ".!?;:\n"))
-
-    def _win(i: int, span: int, preps: tuple[str, ...], tgt: tuple[prompts._Phrase, ...]) -> bool:
-        end = toks[i][2]
-        if end >= len(text) or not text[end].isspace():
-            return False
-        ws = end
-        while ws < len(text) and text[ws] in " \t\r":
-            ws += 1
-        for j in range(i + 1, len(toks)):
-            if toks[j][1] - ws > span or set(text[ws : toks[j][1]]) & set(".;,\n"):
-                break
-            if toks[j][0] in preps and ma(toks, j + 1, tgt, True):
-                return True
-        return False
-
-    for i, (w, start, end, _) in enumerate(toks):
-        hit, rej = False, False
-        if w in _POUR_THROW_VERBS:
-            hit = _win(i, 36, ("on", "onto", "over", "at"), _POUR_TGT_PATS)
-        elif w in ("pass", "passes", "passing"):
-            hit = _win(i, 28, ("to", "between"), _PASS_TGT_PATS)
-        elif ma(toks, i, _CONTACT_PATS):
-            hit = True
-        elif ma(toks, i, _HAND_PATS):
-            hit, rej = True, w in ("hand", "hands") and end < len(text) and text[end].isspace()
-        ws = _pre(start) if hit else []
-        if hit and not (set(ws[-3:]) & _COMPLEX_NEGATION_WORDS) and not (
-            rej and ws and ws[-1] in _HAND_NOUN_PREFIXES
-        ):  # fmt: skip
-            return True, "multi_actor_timing"
-    fine = any(
-        ma(toks, i, _FINE_MOTOR_PATS) and not (set(_pre(s)[-3:]) & _COMPLEX_NEGATION_WORDS)
-        for i, (_, s, _, _) in enumerate(toks)
+def is_complex_timing_or_prop_motion(shot: Shot) -> tuple[bool, str | None]:
+    """Detect multi-actor timing or fine-motor prop manipulation from structured shot facts."""
+    sp = shot.spec
+    raw_still = shot.still.prompt_override or (sp.still_scene if sp else "") or shot.still_prompt
+    raw_motion = (
+        shot.video.prompt_override or (sp.motion_action if sp else "") or shot.motion_prompt
     )
-    return (True, "complex_prop_manipulation") if fine else (False, None)
+    facts = current_motion_facts(
+        sp,
+        still_scene=(raw_still or "").strip(),
+        motion_action=(raw_motion or "").strip(),
+    )
+    if facts is not None and facts.complex_prop_or_timing is not None:
+        if facts.complex_prop_or_timing:
+            return True, "complex_timing_or_prop_manipulation"
+        return False, None
+    hands = bool(facts is not None and facts.hands_in_frame)
+    char_count = len([c for c in shot.characters if c and c.strip()])
+    prop_count = len([p for p in shot.props if p and p.strip()])
+    if char_count >= 2 and (prop_count >= 1 or hands):
+        return True, "multi_actor_timing"
+    if prop_count >= 2 and hands:
+        return True, "complex_prop_manipulation"
+    return False, None
 
 
 def model_limit_info(category: str) -> ModelLimitInfo | None:
@@ -1482,24 +1444,25 @@ class RetryPolicy:
         ):
             identical_run = _identical_failed_prompt_run(cycle_prior)
             complex_motion, complex_kind = is_complex_timing_or_prop_motion(shot)
-            failed_tries = sum(
-                1 for a in cycle_prior
-                if not a.error and a.qc and not a.qc.passed
-                and not _only_vision_unverified_failures(a)
-            )  # fmt: skip
+            visual_failed_tries = sum(
+                1 for a in cycle_prior if not a.error and is_visual_motion_failure(a.qc)
+            )
             identical_hit = identical_limit is not None and identical_run >= identical_limit
-            if identical_hit or (complex_motion and failed_tries >= 2):
+            complex_hit = complex_motion and visual_failed_tries >= 2
+            if identical_hit or complex_hit:
                 log.info(
                     "%s video: escalating after %d failed attempt(s) (%s) to structural simplify",
-                    shot.id, max(identical_run, failed_tries), complex_kind or "identical_prompt",
-                )  # fmt: skip
+                    shot.id,
+                    max(identical_run, visual_failed_tries) if complex_hit else identical_run,
+                    complex_kind if complex_hit else "identical_prompt",
+                )
                 return AttemptPlan(
                     number=number,
                     strategy=RetryStrategy.REWRITE_PROMPT,
                     seed=self.seed_for(shot, kind, number),
                     structural_simplify=True,
-                    propose_cut_redesign=bool(complex_motion),
-                    redesign_suggestion=_CUT_REDESIGN_SUGGESTION if complex_motion else None,
+                    propose_cut_redesign=complex_hit,
+                    redesign_suggestion=_CUT_REDESIGN_SUGGESTION if complex_hit else None,
                 )
         return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
 

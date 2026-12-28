@@ -1148,6 +1148,19 @@
           "default": null,
           "description": "The subject speaks, talks or whispers (mouth opens).",
           "title": "Speaks"
+        },
+        "complex_prop_or_timing": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The action involves multi-actor physical timing/handoffs or fine-motor prop manipulation prone to video generation failure.",
+          "title": "Complex Prop Or Timing"
         }
       },
       "required": [
