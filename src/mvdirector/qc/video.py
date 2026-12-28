@@ -49,7 +49,13 @@ from mvdirector.qc.common import (
     vision_checks,
     vision_identity_check,
 )
-from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, MouthTracker
+from mvdirector.qc.faces import (
+    Face,
+    FaceAnalyzer,
+    IdentityReference,
+    MouthTracker,
+    derive_mouth_box_from_face_bbox,
+)
 from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, RemoteVideoQCResult
 from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
 from mvdirector.qc.tiebreaker import vision_kept_after_lipsync_failure
@@ -1757,20 +1763,82 @@ class VideoQC:
             sync_metrics["sync_delay_seconds"] = lag_seconds
         else:
             sync_metrics["sync_delay_seconds"] = 0.0
+        face_mouth_boxes: list[tuple[float, float, float, float]] = []
         if self._faces is not None and frames:
-            sample_step = max(1, len(frames) // 5)
-            face_fracs = [
-                f[0].height_fraction for fr in frames[::sample_step] if (f := self._faces.faces(fr))
-            ]
+            step = max(1, len(frames) // 5)
+            face_fracs: list[float] = []
+            for fr in frames[::step]:
+                face_hits = self._faces.faces(fr)
+                if not face_hits:
+                    continue
+                face_fracs.append(face_hits[0].height_fraction)
+                if mbox := derive_mouth_box_from_face_bbox(
+                    face_hits[0].bbox, fr.shape[1], fr.shape[0]
+                ):
+                    face_mouth_boxes.append(mbox)
             if face_fracs:
                 med_face = float(np.median(face_fracs))
                 sync_metrics["median_face_fraction"] = round(med_face, 4)
-                visible_weight = (
+                vis_w = (
                     1.0
                     if med_face >= self._cfg.desync_face_fraction_min
                     else med_face / max(self._cfg.desync_face_fraction_min, 1e-6)
                 )
-                sync_metrics["desync_risk"] = round(abs(lag_seconds) * visible_weight, 4)
+                sync_metrics["desync_risk"] = round(abs(lag_seconds) * vis_w, 4)
+
+        # Resolve mouth track before reading last_mouth_box so it reflects this shot only.
+        tail_series: np.ndarray | None = None
+        mouth_ran = bool(mouth_tracks and mouth_tracks[0])
+        if mouth_ran:
+            tail_series = max(
+                mouth_tracks[0], key=lambda s: float(np.mean(~np.isnan(s))) if len(s) else -1.0
+            )
+        elif self._mouth is not None and frames:
+            try:
+                tail_series = self._mouth.track(frames)
+                mouth_ran = True
+            except Exception:  # noqa: BLE001
+                tail_series = None
+
+        tbox = getattr(self._mouth, "last_mouth_box", None) if mouth_ran else None
+        if isinstance(tbox, tuple) and len(tbox) == 4:
+            mouth_box: tuple[float, ...] | None = tbox
+        elif face_mouth_boxes:
+            mouth_box = tuple(
+                round(float(np.median([b[i] for b in face_mouth_boxes])), 4) for i in range(4)
+            )
+        else:
+            mouth_box = None
+        if mouth_box is not None:
+            for k, v in zip(
+                ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h"), mouth_box
+            ):  # noqa: E501
+                sync_metrics[k] = v
+
+        # Slice to played shot window [head_handle : head_handle + duration] (shot-relative).
+        tail_assessment = None
+        if tail_series is not None and len(tail_series) >= 6 and fps > 0:
+            head_idx = max(0, int(round(shot.audio_slice.head_handle * fps)))
+            win_end = min(
+                len(tail_series), len(envelope), head_idx + max(1, int(round(shot.duration * fps)))
+            )  # noqa: E501
+            if win_end - head_idx >= 6:
+                tail_assessment = lipsync.assess_lipsync_tail_quality(
+                    tail_series[head_idx:win_end],
+                    envelope[head_idx:win_end],
+                    fps,
+                    max_lag_frames=max(1, round(eff_max_lag * fps)),
+                    smooth_width=smooth_width,
+                    min_core_correlation=self._cfg.lipsync_min,
+                )
+        if tail_assessment is not None:
+            sync_metrics["vocal_core_correlation"] = tail_assessment.vocal_core_correlation
+            sync_metrics["post_vocal_tail_seconds"] = tail_assessment.tail_duration_seconds
+            sync_metrics["tail_mouth_drift"] = tail_assessment.tail_mouth_drift
+            if tail_assessment.tail_cutaway_recommended_at_seconds is not None:
+                sync_metrics["tail_cutaway_recommended_at_seconds"] = (
+                    tail_assessment.tail_cutaway_recommended_at_seconds
+                )
         if in_sync:
             sync_detail, sync_hint = "", None
         elif not beats_decoys and result.correlation >= self._cfg.lipsync_min:
@@ -1799,6 +1867,10 @@ class VideoQC:
                 "Keep the face frontal with the mouth unobstructed, and simplify body and "
                 "camera movement so the mouth can follow the vocal."
             )
+        if not in_sync and tail_assessment and tail_assessment.tail_cutaway_recommended_at_seconds:
+            cut_s = tail_assessment.tail_cutaway_recommended_at_seconds
+            suffix = f" (vocal core passed; consider early B-roll tail cutaway at {cut_s:.2f}s)"
+            sync_detail = f"{sync_detail}{suffix}" if sync_detail else suffix.strip()
         if in_sync:
             # A passing lip-sync check must score at least pass_score so its heavy weight cannot
             # drag an otherwise-passing clip below the overall pass mark and waste retry renders.

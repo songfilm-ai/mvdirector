@@ -1467,7 +1467,8 @@ def plan_upscale_windows(
         else None
     )
 
-    plans = plan_clips(project, manifest, force=True, draft=True)
+    base_plans = plan_clips(project, manifest, force=True, draft=True)
+    plans = list(base_plans)
     if _will_intercut(video_cfg, manifest, analysis):
         plans = intercut_plans(
             plans,
@@ -1477,6 +1478,12 @@ def plan_upscale_windows(
             anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
             fps_rate=timeline_rate,
         )
+    plans = apply_tail_cutaway_plans(
+        plans,
+        manifest,
+        fps_rate=timeline_rate,
+        cover_pool=base_plans,
+    )
     active_plans = [p for p in plans if p.frames > 0]
     mix_path: Path | None = None
     with suppress(ConfigError, OSError):
@@ -2337,6 +2344,123 @@ def intercut_plans(
     return result
 
 
+_MIN_TAIL_CUTAWAY_KEEP_FRAMES = 6
+_MIN_TAIL_CUTAWAY_COVER_FRAMES = 6
+
+
+def _select_tail_cutaway_cover(
+    target: Shot, target_idx: int, tail_frames: int, manifest: Manifest, pool: Sequence[ClipPlan]
+) -> ClipPlan | None:
+    """Choose a B-roll/non-lipsync cover ``ClipPlan`` for ``target``'s trailing tail."""
+    shots_by_id = {s.id: (i, s) for i, s in enumerate(manifest.shots)}
+    by_shot: dict[str, ClipPlan] = {}
+    for c in pool:
+        k = c.source_shot_id or c.shot_id
+        if k not in by_shot and c.is_video and c.source and c.frames > 0:
+            by_shot[k] = c
+    explicit = (target.tail_cutaway_source_shot_id or "").strip()
+    if explicit:
+        return None if explicit == target.id else by_shot.get(explicit)
+    t_set = (target.setting or "").strip().casefold()
+    ranked: list[tuple[int, int, int, int, ClipPlan]] = []
+    for cid, cp in by_shot.items():
+        meta = shots_by_id.get(cid)
+        if cid == target.id or meta is None or meta[1].type is ShotType.LIPSYNC:
+            continue
+        c_idx, c_shot = meta
+        same_set = bool(t_set and (c_shot.setting or "").strip().casefold() == t_set)
+        ranked.append((
+            0 if c_shot.type is ShotType.BROLL else 1,
+            0 if cp.frames >= tail_frames else 1,
+            0 if same_set else 1,
+            abs(c_idx - target_idx),
+            cp,
+        ))  # fmt: skip
+    return min(ranked, key=lambda x: x[:4])[4] if ranked else None
+
+
+def apply_tail_cutaway_plans(
+    plans: list[ClipPlan],
+    manifest: Manifest,
+    *,
+    fps_rate: int | Fraction | None = None,
+    cover_pool: Sequence[ClipPlan] | None = None,
+) -> list[ClipPlan]:
+    """Apply opt-in early B-roll tail covers on shots with ``tail_cutaway_at_seconds`` set."""
+    cutaway_shots = {
+        s.id: (i, s) for i, s in enumerate(manifest.shots) if s.tail_cutaway_at_seconds is not None
+    }
+    if not cutaway_shots or not plans:
+        return list(plans)
+    rate = as_frame_rate(fps_rate) if fps_rate is not None else effective_frame_rate(manifest)
+    pool, used_ids = cover_pool if cover_pool is not None else plans, {p.shot_id for p in plans}
+
+    def _uid(base: str) -> str:
+        name, n = base, 2
+        while name in used_ids:
+            name, n = f"{base}_{n}", n + 1
+        used_ids.add(name)
+        return name
+
+    out: list[ClipPlan] = []
+    min_total = _MIN_TAIL_CUTAWAY_KEEP_FRAMES + _MIN_TAIL_CUTAWAY_COVER_FRAMES
+    for pos, plan in enumerate(plans):
+        meta = cutaway_shots.get(plan.shot_id) if plan.source_shot_id is None else None
+        next_cont = pos + 1 < len(plans) and plans[pos + 1].continuity is ContinuityMode.CONTINUE
+        if not meta or not plan.is_video or not plan.source or plan.frames < min_total or next_cont:
+            out.append(plan)
+            continue
+        shot_idx, shot = meta
+        cut_s = shot.tail_cutaway_at_seconds
+        cut_f = (
+            seconds_to_frames(cut_s, rate)
+            if (cut_s is not None and math.isfinite(cut_s) and cut_s > 0)
+            else 0
+        )
+        tail_f = plan.frames - cut_f
+        if cut_f < _MIN_TAIL_CUTAWAY_KEEP_FRAMES or tail_f < _MIN_TAIL_CUTAWAY_COVER_FRAMES:
+            out.append(plan)
+            continue
+        cover = _select_tail_cutaway_cover(shot, shot_idx, tail_f, manifest, pool)
+        if cover is None:
+            log.warning("Shot %s tail cutaway at %.2fs skipped: no B-roll cover.", shot.id, cut_s)
+            out.append(plan)
+            continue
+        off = round((cover.frames - tail_f) / float(rate), 4) if cover.frames >= 2 * tail_f else 0.0
+        head_id = _uid(f"{plan.shot_id}_head")
+        out.append(
+            replace(
+                plan,
+                shot_id=head_id,
+                frames=cut_f,
+                tail_handle=0.0,
+                has_end_frame=False,
+                source_shot_id=plan.shot_id,
+            )
+        )
+        rem_tail = cover.tail_handle + (cover.frames - tail_f) / float(rate) - off
+        tail_h = (
+            round(max(0.0, min(cover.tail_handle, rem_tail)), 4) if cover.frames > tail_f else 0.0
+        )  # noqa: E501
+        out.append(
+            replace(
+                cover,
+                shot_id=_uid(f"{plan.shot_id}_tail_cutaway"),
+                frames=tail_f,
+                head_handle=_truncate_seek_seconds(max(0.0, cover.head_handle + off)),
+                tail_handle=tail_h,
+                drop_first_frame=cover.drop_first_frame and off == 0.0,
+                continuity=ContinuityMode.CUT,
+                transition_in="cut",
+                source_shot_id=cover.source_shot_id or cover.shot_id,
+                section=plan.section,
+                intensity=plan.intensity,
+                has_end_frame=False,
+            )  # fmt: skip
+        )
+    return out
+
+
 def _truncate_seek_seconds(seconds: float) -> float:
     """Truncate a non-negative seek timestamp down to 0.1 ms precision.
 
@@ -3082,7 +3206,8 @@ def resolve_assembly_plan(
     refresh_reviews(manifest, project.config)
     # Build raw-source plans first so intercut_plans always sees identical clip geometry between
     # draft preview, pre-upscale window planning, and final upscaled assembly.
-    plans = plan_clips(project, manifest, force, draft=True)
+    base_plans = plan_clips(project, manifest, force, draft=True)
+    plans = list(base_plans)
     out_w, out_h = _resolve_output_size(
         project, draft=draft, width=width, height=height, plans=plans
     )
@@ -3123,6 +3248,12 @@ def resolve_assembly_plan(
                 before_count,
                 len(plans),
             )
+    plans = apply_tail_cutaway_plans(
+        plans,
+        manifest,
+        fps_rate=timeline_rate,
+        cover_pool=base_plans,
+    )
     mix: Path | None
     if require_mix:
         mix = project.input_path(project.config.inputs.mix, "mix")

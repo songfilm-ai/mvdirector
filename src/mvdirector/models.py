@@ -3167,6 +3167,22 @@ class Shot(StrictModel):
             "downstream 4-corner planar post-production compositing."
         ),
     )
+    tail_cutaway_at_seconds: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional opt-in clip-relative cutaway timestamp (seconds from shot start) where "
+            "assembly covers a trailing post-vocal tail with a B-roll shot."
+        ),
+    )
+    tail_cutaway_source_shot_id: str | None = Field(
+        default=None,
+        description=(
+            "Optional explicit B-roll/non-lipsync shot id used to cover the trailing tail after "
+            "tail_cutaway_at_seconds; when null, assembly picks the nearest eligible B-roll clip."
+        ),
+    )
     audio_slice: AudioSlice
     num_frames: int = Field(ge=0)
     still: AssetState = Field(default_factory=AssetState)
@@ -3222,6 +3238,7 @@ class Shot(StrictModel):
         "motion_speed",
         "driving_video_bpm",
         "driving_video_beat_offset",
+        "tail_cutaway_at_seconds",
         mode="before",
     )
     @classmethod
@@ -3229,6 +3246,16 @@ class Shot(StrictModel):
         if isinstance(value, bool):
             raise ValueError(f"{info.field_name} must be a number, not a boolean.")
         return value
+
+    @field_validator("tail_cutaway_source_shot_id")
+    @classmethod
+    def _check_tail_cutaway_source_shot_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_safe_id(cleaned, "tail_cutaway_source_shot_id")
 
     @field_validator("coverage_group")
     @classmethod
@@ -3367,6 +3394,8 @@ class Shot(StrictModel):
             "raw_override",
             "vocal_dynamics",
             "composited_surface",
+            "tail_cutaway_at_seconds",
+            "tail_cutaway_source_shot_id",
         ):
             if data.get(key) is None:
                 data.pop(key, None)

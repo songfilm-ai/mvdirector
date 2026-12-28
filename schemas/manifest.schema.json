@@ -2666,6 +2666,33 @@
           "description": "Reserve a visible screen, mirror, or sign surface as cleanly blank/neutral for downstream 4-corner planar post-production compositing.",
           "title": "Composited Surface"
         },
+        "tail_cutaway_at_seconds": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional opt-in clip-relative cutaway timestamp (seconds from shot start) where assembly covers a trailing post-vocal tail with a B-roll shot.",
+          "title": "Tail Cutaway At Seconds"
+        },
+        "tail_cutaway_source_shot_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional explicit B-roll/non-lipsync shot id used to cover the trailing tail after tail_cutaway_at_seconds; when null, assembly picks the nearest eligible B-roll clip.",
+          "title": "Tail Cutaway Source Shot Id"
+        },
         "audio_slice": {
           "$ref": "#/$defs/AudioSlice"
         },

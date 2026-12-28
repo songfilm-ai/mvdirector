@@ -12,10 +12,11 @@ is pure numpy; face tracking is supplied by a MouthTracker.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass
+import unicodedata
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 import soundfile as sf
@@ -272,3 +273,226 @@ def leading_silence_seconds(
     finite, threshold = resolved
     active_idx = np.flatnonzero(finite & (env >= threshold))
     return round(duration, 3) if active_idx.size == 0 else round(float(active_idx[0]) / frame_hz, 3)
+
+
+PhonemeSymbol = Literal["M", "B", "P", "W"]
+PhonemeKind = Literal["bilabial_closure", "lip_rounding"]
+
+_BILABIAL_MAP: dict[str, PhonemeSymbol] = {"m": "M", "b": "B", "p": "P"}
+_SILENT_W_WORDS = frozenset({"who", "whom", "whose", "whoever", "whomever", "whole", "wholly"})
+_SILENT_P_PREFIXES = ("ps", "pn", "pt")
+
+
+@dataclass(frozen=True)
+class PhonemeAnchor:
+    """Decisive visual lip-sync checkpoint (bilabial M/B/P closure or W lip-rounding)."""
+
+    time: float
+    relative_time: float
+    phoneme: PhonemeSymbol
+    kind: PhonemeKind
+    word: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _phoneme_positions(raw_word: str) -> tuple[str, list[tuple[int, PhonemeSymbol, PhonemeKind]]]:
+    token = "".join(
+        ch.lower()
+        for ch in unicodedata.normalize("NFKD", raw_word)
+        if unicodedata.category(ch) != "Mn" and ch.isascii() and ch.isalpha()
+    )
+    n = len(token)
+    hits: list[tuple[int, PhonemeSymbol, PhonemeKind]] = []
+    for i, ch in enumerate(token):
+        if i > 0 and token[i - 1] == ch:
+            continue
+        if ch in _BILABIAL_MAP:
+            if ch == "p" and (
+                (i + 1 < n and token[i + 1] == "h")
+                or (i == 0 and token.startswith(_SILENT_P_PREFIXES))
+            ):
+                continue
+            if ch == "b" and (
+                (i == n - 1 and i > 0 and token[i - 1] == "m")
+                or (
+                    i + 1 < n
+                    and token[i + 1] == "t"
+                    and (i + 2 == n or any(s in token for s in ("debt", "doubt", "subtl")))
+                )
+            ):
+                continue
+            hits.append((i, _BILABIAL_MAP[ch], "bilabial_closure"))
+        elif ch == "w" and not (
+            (i == 0 and n >= 2 and token[1] == "r")
+            or (i == 0 and token in _SILENT_W_WORDS)
+            or (i > 0 and token[i - 1] in "aeou")
+        ):
+            hits.append((i, "W", "lip_rounding"))
+    return token, hits
+
+
+def _parse_word_item(item: Any) -> tuple[str, float, float] | None:
+    get = item.get if isinstance(item, Mapping) else lambda k: getattr(item, k, None)
+    word = get("word") if get("word") is not None else get("text")
+    s_raw, e_raw = get("start"), get("end")
+    if not isinstance(word, str) or s_raw is None or e_raw is None:
+        return None
+    if isinstance(s_raw, bool) or isinstance(e_raw, bool):
+        return None
+    try:
+        start, end = float(s_raw), float(e_raw)
+    except (TypeError, ValueError):
+        return None
+    text = " ".join(word.split()).strip()
+    ok = bool(text) and math.isfinite(start) and math.isfinite(end) and start >= 0.0
+    return (text, start, max(start, end)) if ok else None
+
+
+def extract_bilabial_phoneme_anchors(
+    words: Sequence[Any],
+    *,
+    shot_start: float = 0.0,
+    shot_end: float | None = None,
+    min_spacing_seconds: float = 0.06,
+    max_anchors: int = 32,
+) -> list[PhonemeAnchor]:
+    """Extract decisive M/B/P bilabial-closure and W lip-rounding timestamps from aligned words."""
+    if isinstance(shot_start, bool) or not math.isfinite(shot_start) or not words:
+        return []
+    start_s = max(0.0, float(shot_start))
+    end_s: float | None = None
+    if shot_end is not None:
+        if isinstance(shot_end, bool) or not math.isfinite(shot_end) or float(shot_end) <= start_s:
+            return []
+        end_s = float(shot_end)
+    limit = max(0, int(max_anchors)) if not isinstance(max_anchors, bool) else 0
+    if limit == 0:
+        return []
+    sp_ok = not isinstance(min_spacing_seconds, bool) and math.isfinite(min_spacing_seconds)
+    spacing = max(0.0, float(min_spacing_seconds)) if sp_ok else 0.06
+    cands: list[PhonemeAnchor] = []
+    for item in words:
+        parsed = _parse_word_item(item)
+        if not parsed:
+            continue
+        word, ws, we = parsed
+        if we < start_s or (end_s is not None and ws > end_s):
+            continue
+        tok, hits = _phoneme_positions(word)
+        if not hits:
+            continue
+        dur, n = max(0.0, we - ws), max(1, len(tok))
+        for idx, sym, kind in hits:
+            t = ws + (0.05 if idx == 0 else min(0.92, idx / n)) * dur
+            if t < start_s - 1e-6 or (end_s is not None and t > end_s + 1e-6):
+                continue
+            c = max(start_s, min(end_s, t) if end_s is not None else t)
+            rel = round(max(0.0, c - start_s), 3)
+            cands.append(PhonemeAnchor(round(c, 3), rel, sym, kind, word[:48]))
+    cands.sort(key=lambda a: (a.time, a.phoneme))
+    out: list[PhonemeAnchor] = []
+    for a in cands:
+        if not out or abs(a.time - out[-1].time) >= spacing:
+            out.append(a)
+            if len(out) >= limit:
+                break
+    return out
+
+
+@dataclass(frozen=True)
+class TailQualityAssessment:
+    vocal_end_seconds: float
+    tail_duration_seconds: float
+    vocal_core_correlation: float
+    tail_mouth_drift: float
+    tail_cutaway_recommended_at_seconds: float | None = None
+    reason: str = ""
+
+
+def assess_lipsync_tail_quality(
+    mouth: np.ndarray,
+    envelope: np.ndarray,
+    fps: float,
+    *,
+    max_lag_frames: int = 6,
+    smooth_width: int = 3,
+    min_core_correlation: float = 0.40,
+    min_vocal_core_seconds: float = 0.9,
+    min_tail_seconds: float = 0.45,
+) -> TailQualityAssessment | None:
+    """Detect trailing post-vocal break-of-character on takes whose sung vocal core is strong."""
+    n = min(len(mouth), len(envelope))
+    if n < 6 or isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0.0:
+        return None
+    m_arr = np.asarray(mouth[:n], dtype=np.float64)
+    e_arr = np.asarray(envelope[:n], dtype=np.float64)
+    fin = np.isfinite(e_arr)
+    if not fin.any():
+        return None
+    ev = e_arr[fin]
+    peak = float(ev.max())
+    if peak < 0.01:
+        return None
+    p95 = float(np.percentile(ev, 95))
+    active = np.flatnonzero(fin & (e_arr >= max(0.01, (p95 if p95 > 0.0 else peak) * 0.12)))
+    if active.size == 0:
+        return None
+    core_end = min(n, int(active[-1]) + 1)
+    v_end, dur = core_end / fps, n / fps
+    tail_s = max(0.0, dur - v_end)
+    if v_end < min_vocal_core_seconds or tail_s < min_tail_seconds:
+        return None
+    cc = measure_sync(m_arr[:core_end], e_arr[:core_end], max_lag_frames, smooth_width=smooth_width)
+    c_val, pad = cc.correlation, 0.12
+    t0 = min(n - 1, core_end + max(1, int(round(pad * fps))))
+    vt = m_arr[t0:][np.isfinite(m_arr[t0:])]
+    if vt.size < 3:
+        return TailQualityAssessment(round(v_end, 3), round(tail_s, 3), round(c_val, 4), 0.0)
+    vc = m_arr[:core_end][np.isfinite(m_arr[:core_end])]
+    base = float(np.percentile(vc, 15)) if vc.size >= 4 else 0.015
+    ex = max(0.0, float(np.mean(vt)) - base)
+    half = max(1, vt.size // 2)
+    ramp = max(0.0, float(np.mean(vt[half:]) - np.mean(vt[:half])))
+    std = float(np.std(vt))
+    drift = max(ex, ramp, std)
+    broken = float(np.percentile(vt, 85)) >= 0.065 or max(ex, ramp) >= 0.032 or std >= 0.022
+    rec, reason = None, ""
+    if c_val >= min_core_correlation and broken:
+        cut = min(dur - 0.15, v_end + pad)
+        if cut >= min_vocal_core_seconds and (dur - cut) >= 0.25:
+            rec = round(cut, 3)
+            reason = f"strong vocal core (r={c_val:.2f}) with post-lyric tail drift ({drift:.3f})"
+    v_r, t_r, c_r, d_r = round(v_end, 3), round(tail_s, 3), round(c_val, 4), round(drift, 4)
+    return TailQualityAssessment(v_r, t_r, c_r, d_r, rec, reason)
+
+
+def extract_mouth_box_from_qc(qc: Any) -> list[float] | None:
+    """Extract normalized ``[x, y, w, h]`` mouth bounding box from a QC report or dict."""
+    checks = qc.get("checks") if isinstance(qc, Mapping) else getattr(qc, "checks", None)
+    if not isinstance(checks, Sequence):
+        return None
+    for chk in checks:
+        name = chk.get("name") if isinstance(chk, Mapping) else getattr(chk, "name", None)
+        m = chk.get("metrics") if isinstance(chk, Mapping) else getattr(chk, "metrics", None)
+        if name != "lipsync" or not isinstance(m, Mapping):
+            continue
+        vals: list[float] = []
+        for k in ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h"):
+            v = m.get(k)
+            if v is None or isinstance(v, bool):
+                break
+            try:
+                vals.append(float(v))
+            except (TypeError, ValueError):
+                break
+        if len(vals) == 4 and all(math.isfinite(v) for v in vals) and vals[2] > 0 and vals[3] > 0:
+            cx, cy = max(0.0, min(1.0, vals[0])), max(0.0, min(1.0, vals[1]))
+            return [
+                round(cx, 4),
+                round(cy, 4),
+                round(max(0.01, min(1.0 - cx, vals[2])), 4),
+                round(max(0.01, min(1.0 - cy, vals[3])), 4),
+            ]  # noqa: E501
+    return None

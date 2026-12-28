@@ -960,6 +960,16 @@ class VideoConfig(_Section):
             "mid-clip direction reversals or orientation flips."
         ),
     )
+    lipsync_rescue_feathered_mouth_composite: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Opt-in feathered lower-face (mouth and chin) composite pass for lipsync_rescue "
+            "takes: overlays only the rescued mouth/chin motion onto the best prior video take "
+            "with Gaussian feathering and local RGB affine matching so original eyes, hair, and "
+            "upper-face detail remain sharp."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
