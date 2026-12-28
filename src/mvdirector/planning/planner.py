@@ -1761,7 +1761,15 @@ def direct_manifest_shots(
             and not shot.lock_mouth
             and ((shot.lyrics or "").strip() or _shot_overlaps_vocals(shot, analysis))
         ):
-            shot.lock_mouth = True
+            if (
+                video_style is VideoStyle.LIPSYNC
+                and not shot.user_locked_type
+                and not shot.coverage_group
+                and _is_frontal_tight_vocal_shot(shot)
+            ):
+                _confine_auto_performance_framing(shot)
+            else:
+                shot.lock_mouth = True
     _populate_slice_mutes(manifest, analysis, voice_map, solo_vocals=solo_vocals)
     _report_mix(
         manifest.shots,

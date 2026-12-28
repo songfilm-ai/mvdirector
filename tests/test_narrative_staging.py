@@ -409,6 +409,70 @@ def test_hybrid_plans_confine_auto_performance_to_wide_or_non_frontal_end_to_end
     assert narr_perf.spec is not None
     assert narr_perf.spec.face_visibility is FaceVisibilityMode.FRONTAL
 
+    # Post-direction vocal-overlap mouth-lock guard: a lyric-less PERFORMANCE shot overlapping
+    # brief vocals in a lipsync plan cannot remain a frontal close-up once lock_mouth is enabled.
+    import re as _re
+
+    from mvdirector.config import VideoConfig
+
+    overlap_analysis = Analysis(
+        duration=32.0,
+        tempo_bpm=120.0,
+        beats=[i * 0.5 for i in range(64)],
+        bars=[i * 2.0 for i in range(16)],
+        bar_intensity=[0.5] * 16,
+        vocal_windows=[TimeSpan(start=0.0, end=8.0), TimeSpan(start=8.0, end=8.6)],
+        lyric_lines=[LyricLine(text="Chorus line", start=0.0, end=8.0, section="Chorus")],
+    )
+
+    class _FrontalPerfLLM:
+        def complete_json(self, *, system: str, content: list[Any], schema: Any, **kwargs: Any):
+            del system, kwargs
+            if schema.__name__ == "ShotBatchReply":
+                text = "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+                ids = _re.findall(r"- id=(s\d+)", text)
+                return schema.model_validate(
+                    {
+                        "shots": [
+                            {
+                                "id": sid,
+                                "type": "performance",
+                                "framing": "close_up",
+                                "face_visibility": "frontal",
+                                "setting": "Stage",
+                                "still_scene": "Lead stands quietly under stage light.",
+                                "motion_action": "Lead breathes steadily.",
+                            }
+                            for sid in ids
+                        ]
+                    }
+                )
+            return schema.model_validate({})
+
+    m_overlap = Manifest(
+        title="OverlapGuard",
+        duration=32.0,
+        fps=24,
+        character=Character(name="Lead", appearance="singer"),
+        visual_bible=VisualBible(style="35mm film", settings=[]),
+    )
+    cfg_overlap = ProjectConfig(
+        planning=PlanningConfig(video_style=VideoStyle.LIPSYNC, max_lipsync_share=0.50),
+        video=VideoConfig(min_clip_seconds=3.0, max_clip_seconds=4.0),
+    )
+    res_overlap = planner.direct_manifest_shots(
+        m_overlap,
+        cfg_overlap,
+        overlap_analysis,
+        "",
+        "",
+        _FrontalPerfLLM(),  # type: ignore[arg-type]
+    )
+    locked_perfs = [s for s in res_overlap.shots if s.type is ShotType.PERFORMANCE and s.lock_mouth]
+    assert locked_perfs
+    for s in locked_perfs:
+        assert not planner._is_frontal_tight_vocal_shot(s), (s.id, s.framing, s.spec)
+
 
 def test_apply_creative_locks_mouth_on_sung_performance_shots_only() -> None:
     cast = {"traveler": Character(name="Traveler", appearance="20s courier")}
