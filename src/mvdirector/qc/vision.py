@@ -6,18 +6,23 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import math
+import os
 import re
+import stat
 import threading
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from mvdirector.errors import LLMError
+from mvdirector.errors import ConfigError, LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import (
@@ -670,7 +675,8 @@ _TURNAROUND_SHEET_SYSTEM = (
 turnaround sheet BEFORE it is locked as visual ground truth for an entire video. Every panel in
 the sheet (front, profile, three-quarter/back, and close-up face) MUST depict the exact same
 person wearing the exact same outfit and accessories so downstream shots never flicker between
-conflicting wardrobe states.
+conflicting wardrobe states. One or more 'UPLOADED SOURCE PHOTO (ground truth identity):' images
+may precede the candidate turnaround sheet.
 
 Score from 0 to 1:
 - spec_match: panel layout and views match the requested turnaround specification on a clean
@@ -685,14 +691,161 @@ Score from 0 to 1:
   front/close-up panels while wearing a raised hood, hat, or cap in profile or three-quarter
   panels), outerwear layers, neckwear/pendant shape, hair length, or facial identity, or if any
   declared absent accessory from another wardrobe state bleeds into any panel.
+  * Ground-truth source-photo identity check: whenever one or more 'UPLOADED SOURCE PHOTO (ground
+    truth identity)' images are attached ahead of the candidate sheet, treat those uploaded source
+    photo(s) as strict visual ground truth for the person's identity across EVERY turnaround angle
+    (front, three-quarter, profile, and close-up face). Compare eye color and eye shape, facial
+    bone structure (jawline, chin, cheekbones, nose bridge and tip, brow ridge, face proportions),
+    skin tone and undertone, hair color/texture/hairline/cut, apparent age, and distinguishing
+    facial features directly against the uploaded source photo(s). Even if all panels in the
+    candidate sheet agree with one another, a lookalike sheet whose eye color, bone structure,
+    skin tone, hair, or age visibly drifts from the uploaded source photo(s) MUST fail
+    (character_match <= 0.4) with each concrete facial drift named in 'issues' and an affirmative
+    correction in 'fix'. Do NOT penalize intentional costume/wardrobe or studio-background changes
+    explicitly requested by the Wardrobe or Look specification when facial identity faithfully
+    matches the uploaded source photo(s).
 
 """
     + _SCORING_CALIBRATION
     + """
 
-List concrete cross-panel contradictions in 'issues' (empty if none). In 'fix', give one concise
-affirmative instruction to make every panel consistent."""
+List concrete cross-panel contradictions or source-photo identity drifts in 'issues' (empty if
+none). In 'fix', give one concise affirmative instruction to keep every panel faithful and
+consistent."""
 )
+
+MAX_AUDIT_SOURCE_PHOTOS = 4
+_MAX_AUDIT_SOURCE_PHOTO_BYTES = 50 * 1024 * 1024  # 50 MiB
+_SYMLINK_ERRNOS: frozenset[int] = frozenset(
+    code for code in (errno.ELOOP, getattr(errno, "EMLINK", None)) if code is not None
+)
+
+
+def _is_macos_private_root_alias(parent: Path) -> bool:
+    """Allow macOS top-level ``/tmp`` and ``/var`` aliases to ``/private/{tmp,var}``."""
+    if parent.parent != Path("/") or parent.name not in ("tmp", "var"):
+        return False
+    try:
+        return parent.resolve() == Path("/private") / parent.name
+    except OSError:
+        return False
+
+
+def reject_symlink_ancestors(path: Path, label: str) -> None:
+    """Reject paths containing NUL bytes or traversing a symlinked ancestor directory."""
+    if "\x00" in str(path):
+        raise ConfigError(f"{label} path contains an invalid NUL byte.")
+    for parent in path.parents:
+        if parent == parent.parent:
+            continue
+        try:
+            pst = os.lstat(parent)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"{label} not found: {path}") from exc
+        if stat.S_ISLNK(pst.st_mode):
+            if _is_macos_private_root_alias(parent):
+                continue
+            raise ConfigError(f"Refusing to audit {label} inside symlinked directory: {path}")
+
+
+def validate_audit_source_photos(source_photos: Sequence[Path] | None) -> list[Path]:
+    """Validate optional uploaded source photos for reference-sheet ground-truth identity audit.
+
+    Rejects non-sequence inputs, more than ``MAX_AUDIT_SOURCE_PHOTOS`` images, symlinks (on the
+    file or any ancestor directory), non-regular files (directories/FIFOs/devices/missing paths),
+    empty or oversized files, decompression bombs, and unreadable or corrupt images with
+    ``ConfigError``. Deduplicates identical source files while preserving order.
+    """
+    if source_photos is None:
+        return []
+    if isinstance(
+        source_photos, (str, bytes, bytearray, memoryview, os.PathLike)
+    ) or not isinstance(source_photos, Sequence):
+        raise ConfigError("source_photos must be a sequence of image file paths.")
+    raw_items = list(source_photos)
+    if not raw_items:
+        return []
+    if len(raw_items) > MAX_AUDIT_SOURCE_PHOTOS:
+        raise ConfigError(
+            f"At most {MAX_AUDIT_SOURCE_PHOTOS} source photos are supported for reference sheet "
+            f"audit, got {len(raw_items)}."
+        )
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    validated: list[Path] = []
+    seen_inodes: set[tuple[int, int]] = set()
+    for idx, raw in enumerate(raw_items, start=1):
+        if isinstance(raw, (bytes, bytearray, memoryview)) or not isinstance(
+            raw, (Path, os.PathLike, str)
+        ):
+            raise ConfigError(f"Source photo #{idx} must be a valid file path.")
+        raw_str = os.fspath(raw)
+        if not isinstance(raw_str, str) or not raw_str.strip():
+            raise ConfigError(f"Source photo #{idx} path must not be empty.")
+        if "\x00" in raw_str:
+            raise ConfigError(f"Source photo #{idx} path contains an invalid NUL byte.")
+        photo = Path(raw_str)
+        reject_symlink_ancestors(photo, f"source photo #{idx}")
+        try:
+            st = os.lstat(photo)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"Source photo #{idx} not found: {photo}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ConfigError(f"Refusing to audit symlinked source photo #{idx}: {photo}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"Source photo #{idx} is not a regular file: {photo}")
+        fd = -1
+        try:
+            try:
+                fd = os.open(photo, open_flags)
+            except OSError as exc:
+                if exc.errno in _SYMLINK_ERRNOS:
+                    raise ConfigError(
+                        f"Refusing to audit symlinked source photo #{idx}: {photo}"
+                    ) from exc
+                raise ConfigError(f"Source photo #{idx} not found: {photo}") from exc
+            fd_st = os.fstat(fd)
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise ConfigError(f"Source photo #{idx} is not a regular file: {photo}")
+            if fd_st.st_size == 0:
+                raise ConfigError(
+                    f"Source photo #{idx} could not be decoded as an image (empty file): {photo}"
+                )
+            if fd_st.st_size > _MAX_AUDIT_SOURCE_PHOTO_BYTES:
+                raise ConfigError(
+                    f"Source photo #{idx} exceeds maximum size of "
+                    f"{_MAX_AUDIT_SOURCE_PHOTO_BYTES // (1024 * 1024)} MiB: {photo}"
+                )
+            inode_key = (fd_st.st_dev, fd_st.st_ino)
+            if inode_key in seen_inodes:
+                continue
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", Image.DecompressionBombWarning)
+                        with Image.open(handle) as opened:
+                            opened.load()
+                except (
+                    OSError,
+                    ValueError,
+                    UnidentifiedImageError,
+                    Image.DecompressionBombError,
+                    Image.DecompressionBombWarning,
+                ) as exc:
+                    raise ConfigError(
+                        f"Source photo #{idx} could not be decoded as an image: {photo} ({exc})"
+                    ) from exc
+            seen_inodes.add(inode_key)
+            validated.append(photo)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    return validated
 
 
 class _BlindObservation(BaseModel):
@@ -2601,8 +2754,10 @@ class VisionJudge:
         *,
         state_id: str | None = None,
         layout: str = "row",
+        source_photos: Sequence[Path] | None = None,
     ) -> VisionVerdict:
-        """Audit a multi-panel character reference sheet for cross-panel continuity defects."""
+        """Audit a character reference sheet for cross-panel and source-photo continuity."""
+        validated_sources = validate_audit_source_photos(source_photos)
         bible = manifest.visual_bible
         st = resolve_character_state(character, state_id)
         wardrobe_desc = (
@@ -2628,7 +2783,28 @@ class VisionJudge:
             spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
         if bible.style:
             spec_lines.append(f"Look: {bible.style}")
-        content: list[dict[str, Any]] = [
+        if validated_sources:
+            spec_lines.append(
+                f"Uploaded source photos attached as identity ground truth: "
+                f"{len(validated_sources)} (score character_match across EVERY angle against "
+                "the uploaded source photo(s) for eye color, bone structure, skin tone, hair, "
+                "and apparent age; fail character_match <= 0.4 if the sheet depicts a lookalike)."
+            )
+        content: list[dict[str, Any]] = []
+        total_sources = len(validated_sources)
+        for idx, photo in enumerate(validated_sources, start=1):
+            label = (
+                "UPLOADED SOURCE PHOTO (ground truth identity):"
+                if total_sources == 1
+                else (
+                    f"UPLOADED SOURCE PHOTO (ground truth identity): photo {idx} of {total_sources}"
+                )
+            )
+            content += [
+                text_block(label, cacheable=True),
+                image_block(photo, cacheable=True),
+            ]
+        content += [
             text_block("CANDIDATE character reference turnaround sheet:"),
             image_block(sheet_path),
             text_block("\n".join(spec_lines)),
