@@ -5616,12 +5616,19 @@ class ShotRunner:
 
     @staticmethod
     def _extract_sync_delay(shot: Shot, report: QCReport) -> float:
-        """Clamp measured lip-sync playback offset safely within the shot's audio handles."""
+        """Clamp trusted lip-sync playback offset safely within the shot's audio handles."""
+        from mvdirector.qc import lipsync as lipsync_mod
+
         sync_check = next((c for c in report.checks if c.name == "lipsync"), None)
-        if sync_check is None:
+        if sync_check is None or not lipsync_mod.is_trusted_sync_delay_metrics(sync_check.metrics):
             return 0.0
         raw_delay = sync_check.metrics.get("sync_delay_seconds")
-        if raw_delay is None:
+        if (
+            raw_delay is None
+            or isinstance(raw_delay, bool)
+            or not isinstance(raw_delay, (int, float))
+            or not math.isfinite(float(raw_delay))
+        ):
             return 0.0
         head = max(0.0, shot.audio_slice.head_handle)
         tail = max(0.0, shot.audio_slice.end - shot.end)
@@ -8010,6 +8017,9 @@ class ShotRunner:
         profile_supports_camera_motion = (
             profile.capabilities.supports_camera_motion if profile is not None else True
         )
+        profile_outputs_audio = (
+            bool(profile.capabilities.outputs_audio) if profile is not None else False
+        )
         keep_vision: AbstractContextManager[Any] = (
             keep_vision_after_lipsync_failure()
             if getattr(self, "_pre_escalation_tie_breaker", None) is not None
@@ -8034,6 +8044,7 @@ class ShotRunner:
                     genre=genre_name,
                     supports_camera_motion=profile_supports_camera_motion,
                     compiled=compiled,
+                    outputs_audio=profile_outputs_audio,
                 )
             finally:
                 self._record_qc_llm_spend(shot, kind, llm_records)

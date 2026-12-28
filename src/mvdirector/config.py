@@ -631,11 +631,11 @@ class VideoConfig(_Section):
         default=False,
         description=(
             "Apply measured per-take lip-sync lag (clamped within handles) to clip in-points at "
-            "assembly (inspired by VisualFrisson/ComfyUI-OneShotMV). Opt-in: the default "
-            "MediaPipe lag estimate is noisy on sung vocals, and a wrong shift of up to a handle "
-            "length (0.25 s by default) is clearly visible. Enable it once lag estimates are "
-            "trustworthy, e.g. qc.lipsync_backend: stable_syncnet with a "
-            "qc.video.lipsync_min_confidence floor."
+            "assembly (inspired by VisualFrisson/ComfyUI-OneShotMV). Opt-in: driven only by "
+            "high-confidence embedded-audio cross-correlation (for audio-outputting workflows "
+            "with outputs_audio: true) or a high-confidence neural sync scorer "
+            "(qc.lipsync_backend: stable_syncnet); raw visual mouth-opening vs. vocal-RMS lag "
+            "never drives automatic offset compensation."
         ),
     )
     phrase_dp_slicing: bool = Field(
@@ -1876,8 +1876,9 @@ class VideoQCConfig(_Section):
         ge=0.0,
         le=1.0,
         description=(
-            "Minimum SyncNet confidence required before applying automatic sync_delay offset "
-            "compensation at assembly."
+            "Minimum confidence required before applying automatic sync_delay_seconds offset "
+            "compensation from a neural sync scorer or embedded-audio cross-correlation at "
+            "assembly."
         ),
     )
     desync_face_fraction_min: float = Field(

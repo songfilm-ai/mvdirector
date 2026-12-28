@@ -50,6 +50,7 @@ from mvdirector.planning.resolver import _infer_camera_move_from_text_optional
 from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc import dedup as dedup_mod
+from mvdirector.qc import lipsync as lipsync_mod
 from mvdirector.qc.color_drift import (
     ColorAffine,
     fit_color_drift_affine,
@@ -772,6 +773,16 @@ def source_frame_index(
     return idx
 
 
+def _attempt_sync_delay_is_trusted(video: Attempt) -> bool:
+    """True unless ``video.qc`` proves the recorded lag came only from raw mouth-vs-RMS tracking."""
+    if video.qc is None:
+        return True
+    sync_check = next((c for c in video.qc.checks if c.name == "lipsync"), None)
+    if sync_check is None:
+        return True
+    return lipsync_mod.is_trusted_sync_delay_metrics(sync_check.metrics)
+
+
 def clip_timing(
     shot: Shot, video: Attempt, still: Attempt | None, *, sync_delay_compensation: bool
 ) -> ClipTiming:
@@ -800,7 +811,11 @@ def clip_timing(
     if used_handoff:
         raw_offset = 0.0
     elif shot.type is ShotType.LIPSYNC:
-        raw_offset = video.sync_delay_seconds if sync_delay_compensation else 0.0
+        raw_offset = (
+            video.sync_delay_seconds
+            if (sync_delay_compensation and _attempt_sync_delay_is_trusted(video))
+            else 0.0
+        )
     else:
         raw_offset = video.optimal_in_offset
     if not math.isfinite(raw_offset):
