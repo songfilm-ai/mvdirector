@@ -303,7 +303,7 @@ def _supersampled_zoompan_filter(
     zoompan = (
         f"format=yuv444p,"
         f"zoompan=z='{zoom_expr}':d=1:"
-        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"x='round(iw/2-(iw/zoom/2))':y='round(ih/2-(ih/zoom/2))':"
         f"s={width}x{height}:fps={fps_expr},setsar=1"
     )
     if supersample <= 1:

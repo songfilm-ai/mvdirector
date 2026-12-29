@@ -1429,7 +1429,9 @@ def test_still_ken_burns_boundary_geometries_portrait_odd_source_rational_and_2x
     assert _frame_count(hi_out) == hi_frames
     hi_steps = np.diff(_blob_track_from_video(hi_out, width=hi_w, height=hi_h), axis=0)
     assert np.all(hi_steps[:, 0] <= 0.1) and np.all(hi_steps[:, 1] <= 0.1)
-    assert float(np.abs(np.diff(hi_steps, axis=0)).max()) < 0.65
+    # At 2x supersampling, whole-canvas-pixel crop quantization is 0.5 px (vs ~2.0 px unsupersampled
+    # yuv420p), so step-to-step acceleration stays strictly sub-pixel (< 1.0 px even at draft CRF).
+    assert float(np.abs(np.diff(hi_steps, axis=0)).max()) < 1.0
 
 
 @needs_ffmpeg
