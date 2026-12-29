@@ -71,6 +71,7 @@ from mvdirector.models import (
     MouthStateMode,
     PaletteMode,
     PropDesign,
+    PropPlacement,
     PropState,
     SectionBeat,
     SetDesign,
@@ -104,7 +105,10 @@ from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import MotionFactsReply, PromptLabels
 from mvdirector.planning.prompt_lint import _garment_tokens
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
-from mvdirector.planning.prop_continuity import apply_prop_state_progression
+from mvdirector.planning.prop_continuity import (
+    apply_prop_placement_continuity,
+    apply_prop_state_progression,
+)
 from mvdirector.planning.resolver import (
     _CAM_ADJ,
     _EXTERIOR_SET_RE,
@@ -818,6 +822,7 @@ class ShotCreative(_Reply):
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
     prop_states: dict[str, str] = Field(default_factory=dict)
+    prop_placements: dict[str, PropPlacement] = Field(default_factory=dict)
     character: str | None = None
     characters: list[str] = Field(default_factory=list)
     is_flashback: bool = False
@@ -863,6 +868,24 @@ class ShotCreative(_Reply):
                 if ks and vs:
                     cleaned[ks] = vs
         return cleaned
+
+    @field_validator("prop_placements", mode="before")
+    @classmethod
+    def _coerce_prop_placements(cls, value: object) -> dict[str, PropPlacement]:
+        if not isinstance(value, dict):
+            return {}
+        out: dict[str, PropPlacement] = {}
+        for k, v in value.items():
+            if not (isinstance(k, str) and (ks := k.strip())):
+                continue
+            if isinstance(v, PropPlacement):
+                out[ks] = v
+            elif isinstance(v, str):
+                try:
+                    out[ks] = PropPlacement(v.strip().casefold())
+                except ValueError:
+                    continue
+        return out
 
     @field_validator("is_flashback", "background_crowd_receding", "mirror_staging", mode="before")
     @classmethod
@@ -1670,7 +1693,18 @@ def direct_manifest_shots(
         snap_sections = has_multiple_section_singers(analysis, lyrics_text) or len(solo_voices) >= 2
     else:
         snap_sections = config.video.snap_sections == "always"
-    manifest.shots = _timed_shots(config, analysis, snap_sections=snap_sections)
+    section_target_asl = (
+        {
+            b.section.strip(): float(b.target_asl_sec)
+            for b in manifest.visual_bible.interpretation.section_beats
+            if b.section.strip() and b.target_asl_sec is not None
+        }
+        if manifest.visual_bible.interpretation is not None
+        else {}
+    )
+    manifest.shots = _timed_shots(
+        config, analysis, snap_sections=snap_sections, section_target_asl=section_target_asl or None
+    )
     _retime_shots_for_section_asl(
         manifest,
         config,
@@ -1687,7 +1721,7 @@ def direct_manifest_shots(
     )
     polyphonic_demoted = 0
     polyphonic_guard_active: bool | None = None
-    if video_style is VideoStyle.LIPSYNC:
+    if video_style is VideoStyle.LIPSYNC and config.planning.suppress_polyphonic_lipsync:
         polyphonic_demoted, polyphonic_guard_active = _demote_polyphonic_solo_lipsync(
             manifest.shots,
             analysis,
@@ -1696,6 +1730,8 @@ def direct_manifest_shots(
             lyrics_text=lyrics_text,
             solo_vocals=solo_vocals,
         )
+    elif video_style is VideoStyle.LIPSYNC:
+        polyphonic_guard_active = False
     if (
         video_style is VideoStyle.LIPSYNC
         and config.planning.cap_sustained_lipsync
@@ -2294,7 +2330,11 @@ def _shot_handles(
 
 
 def _timed_shots(
-    config: ProjectConfig, analysis: Analysis, *, snap_sections: bool = False
+    config: ProjectConfig,
+    analysis: Analysis,
+    *,
+    snap_sections: bool = False,
+    section_target_asl: Mapping[str, float] | None = None,
 ) -> list[Shot]:
     video, video_style, shots = config.video, config.planning.video_style, []
     segments = segment(
@@ -2303,6 +2343,7 @@ def _timed_shots(
         snap_sections=snap_sections,
         pacing_plugin=config.plugins.pacing,
         genre_override=config.music.genre,
+        section_target_asl=section_target_asl,
     )
     for index, seg in enumerate(segments):
         shot_id = f"s{index + 1:03d}"
@@ -7913,27 +7954,22 @@ def _direct_shots(
     )
     broll_limit_dur = (max_broll_cfg * total_plan_dur) if max_broll_cfg is not None else None
     no_empty_cutaways = broll_limit_dur is not None and broll_limit_dur <= 0.0
-    poly_spans = (
-        _polyphonic_vocal_spans(analysis, lyrics_text)
-        if config.planning.video_style is VideoStyle.LIPSYNC
-        else []
-    )
+    suppress_polyphony = bool(getattr(config.planning, "suppress_polyphonic_lipsync", True))
+    is_ls_poly = config.planning.video_style is VideoStyle.LIPSYNC and suppress_polyphony
+    poly_spans = _polyphonic_vocal_spans(analysis, lyrics_text) if is_ls_poly else []
     enforce_polyphony = (
-        polyphonic_guard_active
-        if (
-            config.planning.video_style is VideoStyle.LIPSYNC
-            and poly_spans
-            and polyphonic_guard_active is not None
-        )
+        False
+        if not (is_ls_poly and poly_spans)
         else (
-            _should_enforce_polyphonic_demotion(
+            polyphonic_guard_active
+            if polyphonic_guard_active is not None
+            else _should_enforce_polyphonic_demotion(
                 manifest.shots, analysis, poly_spans, lyrics_text=lyrics_text
             )
-            if config.planning.video_style is VideoStyle.LIPSYNC and poly_spans
-            else False
         )
     )
     polyphonic_backstop_demoted = 0
+    broll_fallback_counter = 0
     size = config.llm.shots_per_request if llm else max(1, len(manifest.shots))
     creative_by_id: dict[str, ShotCreative] = {}
     unavailable_exc: LLMUnavailableError | None = None
@@ -8028,7 +8064,10 @@ def _direct_shots(
                 has_other_lipsync=any(
                     s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
                 ),
+                broll_fallback_variant=broll_fallback_counter,
             )
+            if shot.type is ShotType.BROLL:
+                broll_fallback_counter += 1
             shot_flashback = _is_flashback_shot(shot, item, manifest.visual_bible)
             shot.is_flashback = shot_flashback
             if shot_flashback:
@@ -8489,6 +8528,18 @@ def _direct_shots(
             ", ".join(prop_stats.regressions_fixed) or "-",
             len(prop_stats.tightened_to_detail),
             ", ".join(prop_stats.tightened_to_detail) or "-",
+        )
+    placement_stats = apply_prop_placement_continuity(manifest)
+    if (
+        placement_stats.placements_inherited
+        or placement_stats.broll_normalized
+        or placement_stats.blips_stabilized
+    ):
+        log.info(
+            "Hero prop placement: %d inherited, %d b-roll normalized, %d blip(s) stabilized.",
+            len(placement_stats.placements_inherited),
+            len(placement_stats.broll_normalized),
+            len(placement_stats.blips_stabilized),
         )
     vocalist_notes = validate_manifest_vocalists(
         manifest,
@@ -9088,6 +9139,9 @@ def _ask_for_batch(
             if len(s.character_wardrobes) > 1:
                 cw = ",".join(f"{cid}={st}" for cid, st in s.character_wardrobes.items())
                 bits.append(f"character_wardrobes={{{cw}}}")
+            if s.prop_placements:
+                pp = ",".join(f"{pid}={pl.value}" for pid, pl in s.prop_placements.items())
+                bits.append(f"prop_placements={{{pp}}}")
             if s.camera_angle:
                 bits.append(f"camera_angle={s.camera_angle!r}")
             if s.camera_side:
@@ -9110,6 +9164,19 @@ def _ask_for_batch(
         )
     if current_wardrobe:
         lines.append(f"CURRENT WARDROBE STATE: {current_wardrobe}")
+    if previous:
+        last_set = (previous[-1].setting or "").strip().casefold()
+        if last_set:
+            active_pp: dict[str, PropPlacement] = {}
+            for prev_s in previous:
+                if not prev_s.is_flashback and prev_s.type is not ShotType.BROLL:
+                    if (prev_s.setting or "").strip().casefold() == last_set:
+                        active_pp.update(prev_s.prop_placements)
+                    else:
+                        active_pp.clear()
+            if active_pp:
+                summary = ", ".join(f"{pid}={pl.value}" for pid, pl in active_pp.items())
+                lines.append(f"ACTIVE PROP PLACEMENTS (set '{previous[-1].setting}'): {summary}")
     if cast_wardrobes and len(manifest.characters) > 1:
         active_states = ", ".join(
             f"{cid}={tracker.current}" for cid, tracker in cast_wardrobes.items() if tracker.current
@@ -9345,6 +9412,7 @@ def _apply_rule_based_with_set(
     raw_props: Sequence[str] = (),
     raw_framing: Framing | None = None,
     characters: dict[str, Character] | None = None,
+    broll_variant: int | None = None,
 ) -> None:
     """Apply rule-based direction while keeping a valid set (and b-roll props) from the bible."""
     if shot.type is ShotType.BROLL:
@@ -9355,6 +9423,7 @@ def _apply_rule_based_with_set(
             raw_props=raw_props,
             preferred_framing=raw_framing,
             characters=characters,
+            variant=broll_variant,
         )
         return
     shot.setting = _resolve_set(bible, raw_setting, shot.id)
@@ -10462,12 +10531,13 @@ def _apply_creative(
     allow_broll_conversion: bool = True,
     characters: dict[str, Character] | None = None,
     has_other_lipsync: bool = True,
+    broll_fallback_variant: int | None = None,
 ) -> None:
     """Copy the model's choices onto a shot, enforcing the rules it must not break."""
     if creative is None:
         if not shot.setting and bible.settings:
             shot.setting = bible.settings[0].name
-        _apply_rule_based(shot)
+        _apply_rule_based(shot, bible=bible, broll_variant=broll_fallback_variant)
         return
     if shot.type is ShotType.BROLL and creative.type is not ShotType.BROLL:
         log.warning(
@@ -10482,6 +10552,7 @@ def _apply_creative(
             raw_props=creative.props,
             raw_framing=creative.framing,
             characters=characters,
+            broll_variant=broll_fallback_variant,
         )
         return
     if shot.type is ShotType.BROLL and _broll_mentions_people(
@@ -10498,6 +10569,7 @@ def _apply_creative(
             raw_props=creative.props,
             raw_framing=creative.framing,
             characters=characters,
+            broll_variant=broll_fallback_variant,
         )
         return
     if shot.type is ShotType.BROLL:
@@ -10517,6 +10589,7 @@ def _apply_creative(
                 raw_props=creative.props,
                 raw_framing=creative.framing,
                 characters=characters,
+                broll_variant=broll_fallback_variant,
             )
             return
     if shot.type is ShotType.PERFORMANCE and creative.type is not ShotType.LIPSYNC:
@@ -10587,6 +10660,9 @@ def _apply_creative(
     shot.allow_cuts = bool(allow_multicut and creative.allow_cuts)
     shot.props = _resolve_props(bible, creative.props, shot.id)
     shot.prop_states = _resolve_prop_states(bible, creative.prop_states, shot.props, shot.id)
+    shot.prop_placements = _resolve_prop_placements(
+        bible, creative.prop_placements, shot.props, is_broll=(shot.type is ShotType.BROLL)
+    )
     shot.camera_angle = creative.camera_angle.value if creative.camera_angle is not None else ""
     shot.camera_side = creative.camera_side
     shot.look_direction = creative.look_direction
@@ -10750,6 +10826,22 @@ def _resolve_prop_states(
             continue
         resolved[prop.id] = prop.states[idx].id
     return resolved
+
+
+def _resolve_prop_placements(
+    bible: VisualBible,
+    raw: Mapping[str, PropPlacement],
+    prop_ids: list[str],
+    *,
+    is_broll: bool = False,
+) -> dict[str, PropPlacement]:
+    if is_broll:
+        return dict.fromkeys(prop_ids, PropPlacement.RESTING)
+    return {
+        prop.id: placement
+        for raw_prop, placement in raw.items()
+        if (prop := bible.find_prop(raw_prop)) is not None and prop.id in prop_ids
+    }
 
 
 def _resolve_props(bible: VisualBible, raw_props: list[str], shot_id: str) -> list[str]:
@@ -10944,17 +11036,49 @@ def _section_allows_anonymous_collective(
     return False
 
 
+_BROLL_FALLBACK_VANTAGES: tuple[str, ...] = (
+    "an atmospheric architectural detail",
+    "weathered surface textures and directional light beams",
+    "quiet corner geometry with soft foreground depth",
+    "layered environmental silhouettes and open negative space",
+)
+_BROLL_ALT_MOTION_LEADS: dict[str, tuple[str, ...]] = {
+    "calm": ("Ambient light settles across fine textures", "Soft haze and reflections breathe"),
+    "moderate": ("Directional light glides over clean lines", "Ambient air and subtle tones shift"),
+    "high": ("High-contrast light sweeps and haze race", "Rhythmic light and sharp shadow travel"),
+}  # fmt: skip
+_BROLL_PACE_MOVE_ROTATION: dict[str, tuple[CameraMove, ...]] = {
+    "calm": (CameraMove.STATIC, CameraMove.SLOW_PUSH_IN, CameraMove.SLOW_PULL_BACK),
+    "moderate": (CameraMove.SLOW_PUSH_IN, CameraMove.PAN_RIGHT, CameraMove.SLOW_PULL_BACK),
+    "high": (CameraMove.SLOW_PUSH_IN, CameraMove.TRACK_LATERAL, CameraMove.SLOW_PULL_BACK),
+}
+_BROLL_FRAMING_ROTATION: tuple[Framing, ...] = (Framing.MEDIUM, Framing.WIDE, Framing.CLOSE_UP)
+
+
 def _build_cutaway_motion(
     pace: str,
     *,
     prop_ref: str | None,
     section_mood: str,
     collective_atmosphere: bool = False,
+    variant: int = 0,
 ) -> str:
     """Grounded b-roll motion matching pace, focal prop, section mood, and crowd atmosphere."""
-    if prop_ref is None and not section_mood and not collective_atmosphere:
+    idx = max(0, int(variant))
+    if prop_ref is None and not section_mood and not collective_atmosphere and idx == 0:
         return _BROLL_PACE_MOTION[pace]
     mood_tail = f", evoking {section_mood}" if section_mood else ""
+    if idx % 3 != 0:
+        alt_leads = _BROLL_ALT_MOTION_LEADS.get(pace, _BROLL_ALT_MOTION_LEADS["moderate"])
+        if collective_atmosphere:
+            space = "distant anonymous silhouettes in the background, no recognizable faces"
+            loc = (
+                f"around {prop_ref} amid {space}" if prop_ref else f"across the scene with {space}"
+            )
+        else:
+            space = "the uninhabited space" if pace == "calm" else "the empty, uninhabited space"
+            loc = f"around {prop_ref} in {space}" if prop_ref else f"across {space}"
+        return f"{alt_leads[(idx - 1) % len(alt_leads)]} {loc}{mood_tail}."
     if collective_atmosphere:
         if pace == "calm":
             loc = (
@@ -11019,6 +11143,7 @@ def apply_rule_based_cutaway(
     characters: dict[str, Character] | None = None,
     allow_bible_prop_lookup: bool = False,
     avoid_prop_ids: Sequence[str] | None = None,
+    variant: int | None = None,
 ) -> None:
     """Populate a face-free ``BROLL`` cutaway grounded in ``bible`` sets, props, and mood.
 
@@ -11092,9 +11217,15 @@ def apply_rule_based_cutaway(
         space_phrase = f"inside the uninhabited {setting_bare}, empty architectural space"
         ambient_space_phrase = f"inside the uninhabited {setting_bare}, empty space"
 
-    cutaway_move = CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN
+    variant_idx = 0 if variant is None else max(0, int(variant))
+    move_ring = _BROLL_PACE_MOVE_ROTATION.get(pace, (CameraMove.STATIC,))
+    if variant is None or variant == 0 or (prop is not None and pace == "calm"):
+        cutaway_move = CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN
+    else:
+        cutaway_move = move_ring[variant_idx % len(move_ring)]
 
     if prop is not None:
+        shot.prop_placements = {prop.id: PropPlacement.RESTING}
         cutaway_framing: Framing = (
             preferred_framing
             if preferred_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
@@ -11113,6 +11244,7 @@ def apply_rule_based_cutaway(
             prop_ref=prop_ref,
             section_mood=section_mood,
             collective_atmosphere=collective_atmosphere,
+            variant=variant_idx,
         )
         update_shot_spec(
             shot,
@@ -11128,45 +11260,61 @@ def apply_rule_based_cutaway(
         )
         return
 
-    cutaway_framing = _default_framing(shot)
-    dressing: list[str] = []
-    if scene is not None and scene.set_dressing:
-        for item in scene.set_dressing:
-            safe_item = _sanitize_cutaway_fragment(item, characters, max_chars=55)
-            if safe_item:
-                dressing.append(_lowercase_lead(safe_item))
-            if len(dressing) >= 2:
-                break
-    motif = ""
-    if not dressing and bible is not None and bible.interpretation is not None:
-        for raw_motif in bible.interpretation.visual_motifs:
-            safe_motif = _sanitize_cutaway_fragment(raw_motif, characters, max_chars=75)
-            if safe_motif:
-                motif = _lowercase_lead(safe_motif)
-                break
-    scene_desc = ""
-    if not dressing and not motif and scene is not None and scene.description:
-        safe_desc = _sanitize_cutaway_fragment(scene.description, characters, max_chars=88)
-        if safe_desc:
-            scene_desc = _lowercase_lead(safe_desc)
-
-    if dressing:
-        subject = " and ".join(dressing)
-        scene_body = f"{subject} {ambient_space_phrase}, {mood_clause}."
-    elif motif:
-        scene_body = f"{motif} {ambient_space_phrase}, {mood_clause}."
-    elif scene_desc:
-        scene_body = (
-            f"an atmospheric architectural detail {ambient_space_phrase}, "
-            f"featuring {scene_desc}, {mood_clause}."
-        )
+    shot.prop_placements = {}
+    if preferred_framing is not None:
+        cutaway_framing = preferred_framing
+    elif variant_idx == 0:
+        cutaway_framing = _default_framing(shot)
     else:
-        scene_body = f"an atmospheric architectural detail {ambient_space_phrase}, {mood_clause}."
+        cutaway_framing = _BROLL_FRAMING_ROTATION[variant_idx % len(_BROLL_FRAMING_ROTATION)]
+    all_dressing = [
+        _lowercase_lead(s)
+        for item in (scene.set_dressing if scene is not None else ())
+        if (s := _sanitize_cutaway_fragment(item, characters, max_chars=55))
+    ]
+    all_motifs = [
+        _lowercase_lead(s)
+        for raw_m in (
+            bible.interpretation.visual_motifs
+            if bible is not None and bible.interpretation is not None
+            else ()
+        )
+        if (s := _sanitize_cutaway_fragment(raw_m, characters, max_chars=75))
+    ]
+    scene_desc = (
+        _lowercase_lead(s)
+        if scene is not None
+        and scene.description
+        and (s := _sanitize_cutaway_fragment(scene.description, characters, max_chars=88))
+        else ""
+    )
+    vantage = _BROLL_FALLBACK_VANTAGES[variant_idx % len(_BROLL_FALLBACK_VANTAGES)]
+    if all_dressing:
+        i0 = variant_idx % len(all_dressing)
+        if len(all_dressing) >= 2:
+            i1 = (i0 + 1) % len(all_dressing)
+            sub = (
+                f"{all_dressing[i0]} and {all_dressing[i1]}"
+                if variant_idx % 2 == 0
+                else all_dressing[i0]
+            )
+        else:
+            sub = all_dressing[0] if variant_idx == 0 else f"{vantage} beside {all_dressing[0]}"
+        scene_body = f"{sub} {ambient_space_phrase}, {mood_clause}."
+    elif all_motifs:
+        m = all_motifs[variant_idx % len(all_motifs)]
+        pre = "" if variant_idx < len(all_motifs) else f"{vantage} highlighting "
+        scene_body = f"{pre}{m} {ambient_space_phrase}, {mood_clause}."
+    elif scene_desc:
+        scene_body = f"{vantage} {ambient_space_phrase}, featuring {scene_desc}, {mood_clause}."
+    else:
+        scene_body = f"{vantage} {ambient_space_phrase}, {mood_clause}."
     motion_raw = _build_cutaway_motion(
         pace,
         prop_ref=None,
         section_mood=section_mood,
         collective_atmosphere=collective_atmosphere,
+        variant=variant_idx,
     )
     update_shot_spec(
         shot,
@@ -11187,9 +11335,12 @@ def _apply_rule_based(
     *,
     bible: VisualBible | None = None,
     preferred_framing: Framing | None = None,
+    broll_variant: int | None = None,
 ) -> None:
     if shot.type is ShotType.BROLL:
-        apply_rule_based_cutaway(shot, bible=bible, preferred_framing=preferred_framing)
+        apply_rule_based_cutaway(
+            shot, bible=bible, preferred_framing=preferred_framing, variant=broll_variant
+        )
         return
 
     pace = pace_label(shot.intensity)
