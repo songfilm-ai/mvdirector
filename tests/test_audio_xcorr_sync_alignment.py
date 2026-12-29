@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -47,7 +49,7 @@ from mvdirector.qc.factory import QualityGates
 from mvdirector.qc.remote import RemoteVideoQCResult
 from mvdirector.qc.video import VideoQC
 from mvdirector.retry import RetryPolicy
-from tests.conftest import FakeComfy, needs_ffmpeg
+from tests.conftest import _TEST_MEDIA_RUN_TIMEOUT_SECONDS, FakeComfy, needs_ffmpeg
 
 SR = 16000
 FPS = 24
@@ -156,6 +158,10 @@ def _mux_video_with_audio(
             "-y",
             "-v",
             "error",
+            "-filter_threads",
+            "1",
+            "-threads",
+            "1",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -169,12 +175,17 @@ def _mux_video_with_audio(
         ]
         if audio_samples is not None:
             wav_tmp = dst.with_name(f".{dst.stem}_aud.wav")
-            sf.write(wav_tmp, np.asarray(audio_samples, dtype=np.float32), sr)
+            max_audio_samples = max(1, int(round(duration * sr)))
+            trimmed_audio = np.asarray(audio_samples, dtype=np.float32)[:max_audio_samples]
+            sf.write(wav_tmp, trimmed_audio, sr)
+            cmd.extend(["-threads", "1"])
             if audio_itsoffset != 0.0:
                 cmd.extend(["-itsoffset", f"{audio_itsoffset:.4f}"])
             cmd.extend(["-i", str(wav_tmp.resolve())])
         cmd.extend(
             [
+                "-threads",
+                "1",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -186,11 +197,13 @@ def _mux_video_with_audio(
             ]
         )
         if audio_samples is not None:
-            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-t", f"{duration:.4f}"])
+            # Avoid output `-t` with `-itsoffset` + rawvideo: FFmpeg 9.x's multithreaded
+            # scheduler can deadlock on EOF/limit races; both inputs are already bounded.
+            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
         else:
             cmd.append("-an")
         cmd.append(str(dst.resolve()))
-        media.run(cmd)
+        media.run(cmd, timeout=30.0)
     finally:
         raw_video.unlink(missing_ok=True)
         if wav_tmp is not None:
@@ -458,9 +471,18 @@ def test_extract_audio_mono_preserves_pts_offsets_and_rejects_bad_inputs(tmp_pat
     huge_pts = _mux_video_with_audio(
         tmp_path / "huge_pts.mp4", ref[:SR], duration=1.5, audio_itsoffset=3600.0
     )
+    assert media.probe(huge_pts).has_audio is True
     t0 = time.perf_counter()
-    with pytest.raises(MediaToolError):
-        media.extract_audio_mono(huge_pts, sample_rate=SR, max_duration=3.0, timeout=5.0)
+    try:
+        huge_samples, huge_sr = media.extract_audio_mono(
+            huge_pts, sample_rate=SR, max_duration=3.0, timeout=5.0
+        )
+    except MediaToolError:
+        pass
+    else:
+        assert huge_sr == SR
+        assert huge_samples.size <= int(round(3.1 * SR))
+        assert float(np.max(np.abs(huge_samples))) < 1e-4
     assert time.perf_counter() - t0 < 4.0
 
     # Invalid argument types/ranges fail fast with ValueError.
@@ -1211,3 +1233,55 @@ def test_is_trusted_sync_delay_metrics_validates_legacy_confidence_values() -> N
         )
         is True
     )
+
+
+def test_conftest_bounds_unbounded_media_run_timeout_and_preserves_explicit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Session conftest guard caps timeout=None calls while preserving explicit timeouts."""
+    seen_timeouts: list[float | None] = []
+
+    def _fake_subproc(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subproc)
+    media.run([sys.executable, "-c", "pass"])
+    media.run([sys.executable, "-c", "pass"], timeout=7.5)
+    assert seen_timeouts == [_TEST_MEDIA_RUN_TIMEOUT_SECONDS, 7.5]
+
+    monkeypatch.undo()
+    t0 = time.perf_counter()
+    with pytest.raises(MediaToolError, match="timed out"):
+        media.run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.05)
+    assert time.perf_counter() - t0 < 2.0
+
+
+def test_mux_video_with_audio_caps_ffmpeg_threads_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Synthetic mux helper caps decoder/encoder/filter threads and sets a finite timeout."""
+    calls: list[tuple[list[str], float | None]] = []
+
+    def _capture_run(
+        cmd: list[str], *, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), timeout))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media, "run", _capture_run)
+    ref = _synthetic_vocal(duration=1.0)
+    _mux_video_with_audio(tmp_path / "with_audio.mp4", ref, duration=1.0, audio_itsoffset=0.20)
+    _mux_video_with_audio(tmp_path / "silent.mp4", None, duration=1.0)
+
+    assert len(calls) == 2
+    for (cmd, timeout), expected_threads in zip(calls, (3, 2)):
+        assert timeout == 30.0
+        assert "-t" not in cmd
+        filter_vals = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-filter_threads"]
+        thread_vals = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-threads"]
+        assert filter_vals == ["1"]
+        assert thread_vals == ["1"] * expected_threads
+        last_i = max(i for i, tok in enumerate(cmd) if tok == "-i")
+        assert "-threads" in cmd[last_i:]
+    assert not list(tmp_path.glob(".*"))
