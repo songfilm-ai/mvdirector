@@ -39,6 +39,17 @@ from mvdirector.audio.lyrics import Transcriber
 from mvdirector.audio.mix_analysis import analyze_mix_project
 from mvdirector.audio.prepare import PrepareResult, prepare_project
 from mvdirector.audio.stems import StemSeparator
+from mvdirector.captions import (
+    DEFAULT_MAX_CHARS_PER_LINE,
+    DEFAULT_MAX_LINES,
+    DEFAULT_MIN_CHAPTER_SECONDS,
+    VALID_CAPTION_FORMATS,
+    CaptionCue,
+    CaptionExportResult,
+    CaptionFormat,
+    SongChapter,
+    write_caption_sidecars,
+)
 from mvdirector.cleanup import CleanupPlan, apply_cleanup, plan_cleanup
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.profiles import ProfileMetadata, ResolvedProfile
@@ -158,6 +169,8 @@ __all__ = [
     "AttemptStatsSummary",
     "BriefResult",
     "BroadcastAudioReport",
+    "CaptionCue",
+    "CaptionExportResult",
     "CleanupPlan",
     "ComfyWiringReport",
     "CoverageFinding",
@@ -173,6 +186,7 @@ __all__ = [
     "ProjectRef",
     "SeedReferenceResult",
     "SetupOptions",
+    "SongChapter",
     "BundledProfileInfo",
     "TuneResult",
     "ValidationCheck",
@@ -190,6 +204,7 @@ __all__ = [
     "check_comfy_wiring",
     "check_llm",
     "clean",
+    "export_captions",
     "export_schemas",
     "export_timeline",
     "edit_plate",
@@ -3552,6 +3567,67 @@ def export_timeline(
         height=height,
     )
     return write_timeline(timeline, target, project_root=project.root)
+
+
+def export_captions(
+    project_dir: ProjectRef,
+    output: Path | None = None,
+    *,
+    formats: Sequence[CaptionFormat] = ("srt", "vtt", "chapters"),
+    intro_offset_seconds: float = 0.0,
+    max_chars_per_line: int = DEFAULT_MAX_CHARS_PER_LINE,
+    max_lines: int = DEFAULT_MAX_LINES,
+    min_chapter_seconds: float = DEFAULT_MIN_CHAPTER_SECONDS,
+    draft: bool = False,
+    review_mode: ReviewMode | None = None,
+) -> CaptionExportResult:
+    """Export optional non-burned ``.srt``/``.vtt`` captions and YouTube ``.chapters.txt``."""
+    requested = {str(fmt).strip().lower() for fmt in formats}
+    invalid = sorted(requested - VALID_CAPTION_FORMATS)
+    if invalid:
+        allowed = ", ".join(sorted(VALID_CAPTION_FORMATS))
+        raise ConfigError(
+            f"Unsupported caption export format(s): {', '.join(invalid)}. Expected: {allowed}."
+        )
+    if not requested:
+        raise ConfigError("At least one format ('srt', 'vtt', 'chapters') must be requested.")
+
+    project = open_project(project_dir, review_mode, pull=False)
+    manifest: Manifest | None = None
+    with suppress(MVDError):
+        manifest = project.load_manifest()
+    analysis: Analysis | None = None
+    with suppress(MVDError):
+        analysis = project.load_analysis()
+    if analysis is None and manifest is None:
+        raise MVDError("No analysis.json or manifest.json found; run analyze or plan first.")
+
+    title_base = manifest.title if manifest is not None else project.config.title
+    safe_title = _safe_title(title_base)
+    suffix = "_draft" if draft else ""
+    target_base = output or (project.output_dir / f"{safe_title}{suffix}.mp4")
+
+    user_lyrics_text: str | None = None
+    if project.config.inputs.lyrics:
+        with suppress(MVDError, OSError):
+            lyrics_file = project.input_path(project.config.inputs.lyrics, "lyrics")
+            if not lyrics_file.is_symlink() and lyrics_file.is_file():
+                user_lyrics_text = lyrics_file.read_text(encoding="utf-8")
+
+    return write_caption_sidecars(
+        target_base,
+        analysis,
+        manifest=manifest,
+        project_root=project.root if output is None else None,
+        intro_offset_seconds=intro_offset_seconds,
+        emit_srt="srt" in requested,
+        emit_vtt="vtt" in requested,
+        emit_chapters="chapters" in requested,
+        max_chars_per_line=max_chars_per_line,
+        max_lines=max_lines,
+        min_chapter_seconds=min_chapter_seconds,
+        user_lyrics=user_lyrics_text,
+    )
 
 
 def post_assemble(

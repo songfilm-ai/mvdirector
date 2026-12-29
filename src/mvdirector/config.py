@@ -915,6 +915,22 @@ class VideoConfig(_Section):
             "downstream post-production hooks and external compositors."
         ),
     )
+    emit_captions: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Write optional non-burned '<output>.srt' and '<output>.vtt' lyric caption sidecars "
+            "during assembly when timed user lyrics are available."
+        ),
+    )
+    emit_chapters: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Write an optional YouTube-compatible '<output>.chapters.txt' sidecar during "
+            "single-song assembly (enforcing >= 10s chapter spacing)."
+        ),
+    )
     driving_video_retime: bool = Field(
         default=True,
         description=(
