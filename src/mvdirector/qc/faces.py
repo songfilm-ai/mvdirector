@@ -11,10 +11,13 @@ libraries (insightface, mediapipe) are needed only when the checks really run.
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import math
 import os
+import stat
 import threading
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +25,7 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 
 import httpx
 import numpy as np
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from mvdirector.errors import DependencyMissing
 from mvdirector.qc.common import download_cached_model
@@ -547,6 +550,18 @@ class MediaPipeMouthTracker:
     def last_mouth_box(self, value: tuple[float, float, float, float] | None) -> None:
         self._local.last_mouth_box = value
 
+    @property
+    def last_track_boxes(self) -> list[tuple[float, float, float, float] | None]:
+        return [m[0] for m in getattr(self._local, "last_track_meta", ())]
+
+    @property
+    def last_track_centers_x(self) -> list[float]:
+        return [m[1] for m in getattr(self._local, "last_track_meta", ())]
+
+    @property
+    def last_track_face_heights(self) -> list[float]:
+        return [m[2] for m in getattr(self._local, "last_track_meta", ())]
+
     def _options(self, path: Path, num_faces: int) -> Any:
         return self._vision.FaceLandmarkerOptions(
             base_options=self._base_options_cls(model_asset_path=str(path)),
@@ -607,10 +622,13 @@ class MediaPipeMouthTracker:
         limit = max(1, max_faces)
         tracks = [np.full(len(frames), np.nan) for _ in range(limit)]
         self.last_mouth_box = None
+        self._local.last_track_meta = []
         if not frames:
             return tracks[:1]
         anchors: list[float | None] = [None] * limit
         slot_boxes: list[list[tuple[float, float, float, float]]] = [[] for _ in range(limit)]
+        slot_centers: list[list[float]] = [[] for _ in range(limit)]
+        slot_heights: list[list[float]] = [[] for _ in range(limit)]
         options = self._options(self._model_path, limit)
         with self._vision.FaceLandmarker.create_from_options(options) as landmarker:
             for index, frame in enumerate(frames):
@@ -624,16 +642,23 @@ class MediaPipeMouthTracker:
                 for face in result.face_landmarks:
                     m = self._mouth_measurement(face)
                     if m is not None:
-                        detections.append((m[0], m[1], self._mouth_box_from_landmarks(face)))
+                        dy = abs(float(face[self._CHIN].y) - float(face[self._FOREHEAD].y))
+                        detections.append(
+                            (m[0], m[1], self._mouth_box_from_landmarks(face), min(1.0, dy))
+                        )
                 detections.sort(key=lambda item: item[0])
                 if limit == 1:
                     if detections:
-                        tracks[0][index] = detections[0][1]
-                        if detections[0][2] is not None:
-                            slot_boxes[0].append(detections[0][2])
+                        x_pos, openness, det_box, fh = detections[0]
+                        anchors[0] = x_pos
+                        tracks[0][index] = openness
+                        slot_centers[0].append(x_pos)
+                        slot_heights[0].append(fh)
+                        if det_box is not None:
+                            slot_boxes[0].append(det_box)
                     continue
                 used: set[int] = set()
-                for x_pos, openness, mbox in detections:
+                for x_pos, openness, mbox, fh in detections:
                     initialized = [
                         (i, anchors[i])
                         for i in range(limit)
@@ -655,20 +680,251 @@ class MediaPipeMouthTracker:
                     used.add(slot)
                     anchors[slot] = x_pos
                     tracks[slot][index] = openness
+                    slot_centers[slot].append(x_pos)
+                    slot_heights[slot].append(fh)
                     if mbox is not None:
                         slot_boxes[slot].append(mbox)
-        primary_boxes = next((boxes for boxes in slot_boxes if boxes), [])
-        if primary_boxes:
-            mx, my, mw, mh = (float(np.median([b[i] for b in primary_boxes])) for i in range(4))
-            cx, cy = max(0.0, min(1.0, mx)), max(0.0, min(1.0, my))
-            self.last_mouth_box = (
-                round(cx, 4),
-                round(cy, 4),
-                round(max(0.01, min(1.0 - cx, mw)), 4),
-                round(max(0.01, min(1.0 - cy, mh)), 4),
-            )
-        active = [t for t, a in zip(tracks, anchors) if a is not None]
+
+        active, meta = [], []
+        for slot, (track, anchor) in enumerate(zip(tracks, anchors)):
+            if anchor is None:
+                continue
+            active.append(track)
+            med_box: tuple[float, float, float, float] | None = None
+            if slot_boxes[slot]:
+                bv = [float(np.median([b[i] for b in slot_boxes[slot]])) for i in range(4)]
+                bx, by = max(0.0, min(1.0, bv[0])), max(0.0, min(1.0, bv[1]))
+                med_box = (
+                    round(bx, 4), round(by, 4),
+                    round(max(0.01, min(1.0 - bx, bv[2])), 4),
+                    round(max(0.01, min(1.0 - by, bv[3])), 4),
+                )
+            rx = float(np.median(slot_centers[slot])) if slot_centers[slot] else anchor
+            rh = float(np.median(slot_heights[slot])) if slot_heights[slot] else 0.0
+            med_x = round(float(np.clip(rx, 0.0, 1.0)), 4)
+            med_h = round(float(np.clip(rh, 0.0, 1.0)), 4)
+            meta.append((med_box, med_x, med_h))
+        self._local.last_track_meta = meta
+        self.last_mouth_box = next((m[0] for m in meta if m[0] is not None), None)
         return active or tracks[:1]
+
+
+DEFAULT_STILL_OPEN_MOUTH_THRESHOLD: float = 0.05
+_MAX_STILL_PREFLIGHT_BYTES: int = 50 * 1024 * 1024
+_MAX_STILL_PREFLIGHT_SIDE: int = 16384
+_SYMLINK_ERRNOS = frozenset(c for c in (errno.ELOOP, getattr(errno, "EMLINK", None)) if c)
+
+
+@dataclass(frozen=True)
+class StillOpenMouthReport:
+    """Pre-flight assessment of whether a starting still depicts an open mouth."""
+
+    is_open: bool
+    max_mouth_openness: float | None = None
+    threshold: float = DEFAULT_STILL_OPEN_MOUTH_THRESHOLD
+    faces_detected: int = 0
+    open_face_indices: tuple[int, ...] = ()
+    face_openness: tuple[float, ...] = ()
+    available: bool = True
+    reason: str = ""
+
+
+def _is_macos_root_alias(parent: Path) -> bool:
+    if parent.parent != Path("/") or parent.name not in ("tmp", "var"):
+        return False
+    try:
+        return parent.resolve() == Path("/private") / parent.name
+    except OSError:
+        return False
+
+
+def _load_preflight_still_rgb(
+    image: Path | str | os.PathLike[str] | np.ndarray,
+) -> tuple[np.ndarray | None, str]:
+    """Safely load and normalize a still image (path or array) into contiguous HxWx3 uint8 RGB."""
+    max_s = _MAX_STILL_PREFLIGHT_SIDE
+    if isinstance(image, np.ndarray):
+        arr = image
+        ok = (
+            arr.size > 0 and arr.dtype != np.bool_ and np.issubdtype(arr.dtype, np.number)
+            and not np.issubdtype(arr.dtype, np.complexfloating)
+            and (arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] in (1, 3, 4)))
+        )
+        if not ok:
+            return None, "invalid still image array"
+        h, w = arr.shape[:2]
+        if not (0 < h <= max_s and 0 < w <= max_s):
+            return None, f"still image dimensions out of bounds: {w}x{h}"
+        if arr.dtype == np.uint8:
+            u8 = arr
+        else:
+            f = np.asarray(arr, dtype=np.float64)
+            if not np.all(np.isfinite(f)):
+                return None, "still image array contains non-finite values"
+            if np.issubdtype(arr.dtype, np.floating) and f.min() >= 0 and f.max() <= 1:
+                f = f * 255.0
+            u8 = np.clip(np.rint(f), 0.0, 255.0).astype(np.uint8)
+        rgb = (
+            np.stack([u8, u8, u8], axis=-1) if u8.ndim == 2
+            else (np.repeat(u8, 3, axis=2) if u8.shape[2] == 1 else u8[:, :, :3])
+        )
+        return np.ascontiguousarray(rgb, dtype=np.uint8), ""
+
+    if isinstance(image, (bytes, bytearray, memoryview)) or not isinstance(
+        image, (Path, str, os.PathLike)
+    ):
+        return None, "still image must be a file path or numpy array"
+    raw_path = os.fspath(image)
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        return None, "invalid still image path"
+    path = Path(raw_path)
+    for parent in path.parents:
+        if parent == parent.parent:
+            continue
+        try:
+            pst = os.lstat(parent)
+        except (OSError, ValueError):
+            return None, f"still image not found: {path}"
+        if stat.S_ISLNK(pst.st_mode) and not _is_macos_root_alias(parent):
+            return None, f"refusing to inspect still inside symlinked directory: {path}"
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return None, f"still image not found: {path}"
+    if stat.S_ISLNK(st.st_mode):
+        return None, f"refusing to inspect symlinked still image: {path}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"still image is not a regular file: {path}"
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno in _SYMLINK_ERRNOS:
+                return None, f"refusing to inspect symlinked still image: {path}"
+            return None, f"could not open still image: {path}"
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_size <= 0:
+            return None, f"still image is empty or not a regular file: {path}"
+        if fd_st.st_size > _MAX_STILL_PREFLIGHT_BYTES:
+            return None, f"still image exceeds {_MAX_STILL_PREFLIGHT_BYTES // (1024 * 1024)} MiB"
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", Image.DecompressionBombWarning)
+                    with Image.open(handle) as opened:
+                        w, h = opened.size
+                        if not (0 < w <= max_s and 0 < h <= max_s):
+                            return None, f"still image dimensions out of bounds: {w}x{h}"
+                        rgb = np.asarray(opened.convert("RGB"), dtype=np.uint8)
+            except (
+                OSError, ValueError, UnidentifiedImageError,
+                Image.DecompressionBombError, Image.DecompressionBombWarning,
+            ) as exc:
+                return None, f"could not decode still image: {exc}"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return np.ascontiguousarray(rgb, dtype=np.uint8), ""
+
+
+def _valid_finite_float(
+    value: Any, lo: float, hi: float, *, inclusive_lo: bool = True
+) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    if not math.isfinite(f) or (f < lo if inclusive_lo else f <= lo) or f > hi:
+        return None
+    return f
+
+
+def check_still_open_mouth(
+    image: Path | str | os.PathLike[str] | np.ndarray,
+    *,
+    landmarker: StillFaceLandmarker | None = None,
+    threshold: float = DEFAULT_STILL_OPEN_MOUTH_THRESHOLD,
+    max_faces: int = 4,
+    min_relative_face_scale: float = 0.40,
+) -> StillOpenMouthReport:
+    """Measure whether a starting still's foreground face(s) depict an open mouth.
+
+    Model-agnostic pre-flight helper for callers deciding whether to warn before animating a
+    non-singing (``Performance`` / ``lock_mouth=True``) clip from an already-approved still.
+    Compares each detected foreground face's inner ``lip_gap / face_height`` ratio against
+    ``threshold`` (default ``0.05``), ignoring background extras below ``min_relative_face_scale``.
+    """
+    eff_threshold = _valid_finite_float(threshold, 0.0, 0.5, inclusive_lo=False)
+    if eff_threshold is None:
+        raise ValueError("threshold must be a finite number in (0.0, 0.5].")
+    if isinstance(max_faces, bool) or not isinstance(max_faces, int) or not (1 <= max_faces <= 8):
+        raise ValueError("max_faces must be an integer between 1 and 8.")
+    eff_rel_scale = _valid_finite_float(min_relative_face_scale, 0.0, 1.0)
+    if eff_rel_scale is None:
+        raise ValueError("min_relative_face_scale must be a finite number in [0.0, 1.0].")
+
+    def _unavail(reason: str) -> StillOpenMouthReport:
+        return StillOpenMouthReport(False, threshold=eff_threshold, available=False, reason=reason)
+
+    rgb, load_error = _load_preflight_still_rgb(image)
+    if rgb is None:
+        return _unavail(load_error)
+
+    owned = (
+        None
+        if landmarker is not None
+        else MediaPipeStillFaceLandmarker(max_faces=min(4, max_faces), require_available=False)
+    )
+    active: StillFaceLandmarker = landmarker if landmarker is not None else owned  # type: ignore[assignment]
+    try:
+        if unavail := getattr(active, "unavailable_reason", None):
+            return _unavail(f"face landmarker unavailable: {unavail}")
+        try:
+            raw_faces = list(active.analyze_still(rgb, max_faces=max_faces))
+        except (RuntimeError, ValueError, OSError, TypeError) as exc:
+            return _unavail(f"face landmarker error: {exc}")
+    finally:
+        if owned is not None:
+            owned.close()
+
+    parsed: list[tuple[float, float]] = []
+    for item in raw_faces[:max_faces]:
+        openness = _valid_finite_float(getattr(item, "mouth_openness", None), 0.0, float("inf"))
+        if openness is not None:
+            fh = _valid_finite_float(getattr(item, "face_height_fraction", 0.0), 0.0, 1.0) or 0.0
+            parsed.append((openness, fh))
+    if not parsed:
+        return StillOpenMouthReport(
+            False, threshold=eff_threshold, faces_detected=0, available=True,
+            reason="no face landmarks detected on still",
+        )
+    if any(h > 0.0 for _, h in parsed):
+        parsed.sort(key=lambda pair: pair[1], reverse=True)
+    lead_h = parsed[0][1]
+    fg = [
+        o for i, (o, h) in enumerate(parsed)
+        if not (i > 0 and eff_rel_scale > 0 and lead_h > 0 and h > 0 and h < lead_h * eff_rel_scale)
+    ]
+    open_indices = tuple(i for i, v in enumerate(fg) if v > eff_threshold)
+    max_open, is_open = max(fg), bool(open_indices)
+    return StillOpenMouthReport(
+        is_open=is_open,
+        max_mouth_openness=round(max_open, 4),
+        threshold=eff_threshold,
+        faces_detected=len(fg),
+        open_face_indices=open_indices,
+        face_openness=tuple(round(v, 4) for v in fg),
+        available=True,
+        reason=(
+            f"mouth open on starting still (lip_gap/face_height={max_open:.3f} > "
+            f"{eff_threshold:.3f})"
+            if is_open
+            else ""
+        ),
+    )
 
 
 def derive_mouth_box_from_face_bbox(

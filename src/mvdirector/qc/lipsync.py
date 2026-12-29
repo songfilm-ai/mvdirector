@@ -91,7 +91,65 @@ class SyncMeasurement:
     lag_frames: int  # positive: the mouth moves after the audio
     face_presence: float  # share of frames where a face was tracked
     eval_fps: float | None = None  # fps used to interpret lag_frames (defaults to clip fps)
-    confidence: float | None = None  # optional peak-vs-median sharpness (SyncNet)
+    confidence: float | None = None  # optional peak-vs-median sharpness
+    face_box: tuple[float, float, float, float] | None = None  # median normalized (x, y, w, h)
+    face_center_x: float | None = None  # median normalized horizontal face center in [0, 1]
+    face_height_fraction: float | None = None  # median face height / frame height in [0, 1]
+
+
+@dataclass(frozen=True)
+class VocalMouthActivity:
+    """Mouth-openness dispersion statistics across active vocal frames for one tracked face."""
+
+    std: float
+    delta: float
+    p95: float
+    valid_frames: int
+    active_frames: int
+    presence: float
+
+
+def measure_vocal_mouth_activity(
+    mouth_series: np.ndarray,
+    envelope: np.ndarray,
+    *,
+    floor: float = 0.01,
+    relative_ratio: float = 0.12,
+) -> VocalMouthActivity | None:
+    """Measure mouth-openness variance/excursion across the contiguous active vocal span."""
+    n = min(len(mouth_series), len(envelope))
+    if n <= 0:
+        return None
+    env_slice = np.asarray(envelope[:n], dtype=np.float64)
+    resolved = _active_vocal_threshold(env_slice, floor, relative_ratio)
+    if resolved is None:
+        return None
+    finite_env, threshold = resolved
+    vocal_mask = finite_env & (env_slice >= threshold)
+    active_idx = np.flatnonzero(vocal_mask)
+    active_frames = int(active_idx.size)
+    if active_frames <= 0:
+        return None
+    mouth_slice = np.asarray(mouth_series[:n], dtype=np.float64)
+    active_mouth = mouth_slice[vocal_mask]
+    active_valid = active_mouth[np.isfinite(active_mouth) & (active_mouth >= 0.0)]
+    if active_valid.size == 0:
+        return None
+    # Span from first vocal onset through final release so interior breath pauses register cleanly
+    # without letting long silent intros or post-vocal tails mask closed-mouth singing.
+    span_mouth = mouth_slice[max(0, int(active_idx[0]) - 3) : min(n, int(active_idx[-1]) + 4)]
+    valid = span_mouth[np.isfinite(span_mouth) & (span_mouth >= 0.0)]
+    if valid.size == 0:
+        return None
+    std = float(np.std(valid))
+    p95, p10 = float(np.percentile(valid, 95)), float(np.percentile(valid, 10))
+    delta, presence = max(0.0, p95 - p10), float(active_valid.size) / float(active_frames)
+    if not all(math.isfinite(v) for v in (std, p95, delta, presence)):
+        return None
+    return VocalMouthActivity(
+        round(std, 4), round(delta, 4), round(p95, 4),
+        int(active_valid.size), active_frames, round(presence, 4),
+    )
 
 
 class LipSyncScorer(Protocol):
