@@ -24,6 +24,10 @@ Minor release: lip-sync, facial vitality and artifacts now outrank minor spec ni
 - **Rule-based b-roll fallbacks** rotate set dressing, motifs, vantages, framing, camera move and motion phrasing across consecutive fallback cutaways instead of repeating one template (#297).
 - **Audio-jargon lint** no longer flags a term that names a declared `visual_bible.props` entry (whole-phrase match) (#297).
 
+### Fixed
+
+- **Polyphonic turn sweep is linear again:** `_polyphonic_spans_from_turns` copied the remaining turn list on every iteration (O(N²)), so 5,000 alternating turns took ~20 ms locally and over 0.5 s on loaded CI runners. It now scans by index with the same early exit.
+
 ## [2.11.0] - 2026-12-28
 
 Minor release: opt-in FLF2V static camera pinning for drifting locked-off shots, start/end framing parity for auto end frames, a structured redesign escalation for complex timing and prop shots, cross-prompt audit findings persisted on shots, and new forensic QC rubric items.

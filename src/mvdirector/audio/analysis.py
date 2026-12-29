@@ -1167,8 +1167,10 @@ def _polyphonic_spans_from_turns(
         else:
             solo_turns.append(turn)
     solo_turns.sort(key=lambda t: (t.start, t.end))
+    n_solo = len(solo_turns)
     for i, t1 in enumerate(solo_turns):
-        for t2 in solo_turns[i + 1 :]:
+        for j in range(i + 1, n_solo):
+            t2 = solo_turns[j]
             if t2.start >= t1.end:
                 break
             if t1.voice == t2.voice:
