@@ -19,6 +19,7 @@ from PIL import Image, UnidentifiedImageError
 from mvdirector.config import QCConfig, VideoConfig
 from mvdirector.models import (
     DEFAULT_OPENING_SECONDS,
+    MOUTH_HIDDEN_VIDEO_ROLES,
     AssetKind,
     CheckResult,
     CheckStatus,
@@ -31,6 +32,7 @@ from mvdirector.models import (
 )
 from mvdirector.planning.compiled import CompiledAttempt, compile_shot_for_qc
 from mvdirector.planning.prompts import has_stylized_proportions
+from mvdirector.qc import lipsync
 from mvdirector.qc.common import (
     dimensions_check,
     hand_crop_check,
@@ -38,7 +40,16 @@ from mvdirector.qc.common import (
     vision_checks,
     vision_identity_check,
 )
-from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, load_rgb
+from mvdirector.qc.faces import (
+    Face,
+    FaceAnalyzer,
+    IdentityReference,
+    InsightFaceAnalyzer,
+    MediaPipeFaceAnalyzer,
+    MediaPipeStillFaceLandmarker,
+    StillFaceLandmarker,
+    load_rgb,
+)
 from mvdirector.qc.hands import HandDetector, MediaPipeHandDetector
 from mvdirector.qc.remote import LocalQCBackends, RemoteImageQCResult, RemoteLocalQCExecutor
 from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
@@ -298,6 +309,7 @@ class ImageQC:
         remote_local_qc: RemoteLocalQCExecutor | None = None,
         local_fallback: Callable[[], LocalQCBackends] | None = None,
         hand_detector: HandDetector | None = None,
+        face_landmarker: StillFaceLandmarker | None = None,
     ) -> None:
         self._qc = qc
         self._cfg = qc.image
@@ -310,11 +322,14 @@ class ImageQC:
         self._hand_detector = hand_detector
         self._owns_hand_detector = hand_detector is None
         self._hand_detector_lock = threading.Lock()
+        self._face_landmarker = face_landmarker
+        self._owns_face_landmarker = face_landmarker is None
+        self._face_landmarker_lock = threading.Lock()
         self._ref_face_cache: dict[tuple[str, int, int], bool] = {}
         self._ref_face_lock = threading.Lock()
 
     def close(self) -> None:
-        """Release any internally-owned hand detector resources."""
+        """Release any internally-owned hand detector and face landmarker resources."""
         with self._hand_detector_lock:
             detector = self._hand_detector if self._owns_hand_detector else None
             if self._owns_hand_detector:
@@ -322,6 +337,13 @@ class ImageQC:
         closer = getattr(detector, "close", None)
         if callable(closer):
             closer()
+        with self._face_landmarker_lock:
+            landmarker = self._face_landmarker if self._owns_face_landmarker else None
+            if self._owns_face_landmarker:
+                self._face_landmarker = None
+        lm_closer = getattr(landmarker, "close", None)
+        if callable(lm_closer):
+            lm_closer()
 
     def _reference_has_detectable_face(self, reference_image: Path | None) -> bool | None:
         """Probe whether the active face detector recognizes a face on the locked reference image.
@@ -496,6 +518,8 @@ class ImageQC:
         margin: float | None = None,
         image: np.ndarray | None = None,
         compiled: CompiledAttempt | None = None,
+        pre_onset_silence: bool | None = None,
+        audio_slice: Path | None = None,
     ) -> RemoteImageQCResult:
         """Run deterministic (non-vision) image QC checks locally."""
         eff_compiled = compiled or compile_shot_for_qc(manifest, shot, kind=AssetKind.STILL)
@@ -532,6 +556,19 @@ class ImageQC:
                 compiled=eff_compiled,
             )
             checks += face_checks
+            if shot.type is ShotType.LIPSYNC and not any(
+                c.name == "face_present" and c.status is CheckStatus.FAILED for c in face_checks
+            ):
+                readiness = self._lipsync_still_readiness_check(
+                    rgb,
+                    shot,
+                    manifest,
+                    compiled=eff_compiled,
+                    pre_onset_silence=pre_onset_silence,
+                    audio_slice=audio_slice,
+                )
+                if readiness is not None:
+                    checks.append(readiness)
         else:
             checks += self._broll_face_checks(rgb)
         return RemoteImageQCResult(checks=checks, deferred_faces=deferred_faces)
@@ -543,7 +580,15 @@ class ImageQC:
         if self._local_fallback is None:
             return reference
         if self._faces is None:
-            self._faces = self._local_fallback().faces
+            backends = self._local_fallback()
+            self._faces = backends.faces
+            if self._face_landmarker is None and callable(
+                getattr(backends.mouth, "analyze_still", None)
+            ):
+                with self._face_landmarker_lock:
+                    if self._face_landmarker is None:
+                        self._face_landmarker = backends.mouth  # type: ignore[assignment]
+                        self._owns_face_landmarker = False
         binder = getattr(reference, "bind_analyzer", None)
         if callable(binder):
             binder(self._faces)
@@ -560,6 +605,8 @@ class ImageQC:
         extra_references: list[tuple[str, Path]] | None = None,
         expected_size: tuple[int, int] | None = None,
         compiled: CompiledAttempt | None = None,
+        pre_onset_silence: bool | None = None,
+        audio_slice: Path | None = None,
     ) -> QCReport:
         eff_compiled = compiled or compile_shot_for_qc(manifest, shot, kind=AssetKind.STILL)
         margin = self._opening_margin(shot)
@@ -593,6 +640,8 @@ class ImageQC:
                 margin=margin,
                 image=image,
                 compiled=eff_compiled,
+                pre_onset_silence=pre_onset_silence,
+                audio_slice=audio_slice,
             )
         checks = list(local_result.checks)
         deferred_faces = local_result.deferred_faces
@@ -1268,6 +1317,172 @@ class ImageQC:
         eff_id_min = min(1.0, self._cfg.identity_hard_min + margin)
         identity = identity_check(similarity, eff_id_min, max(self._cfg.identity_good, eff_id_min))
         return [present, framing, identity], None
+
+    @staticmethod
+    def _finite_nonneg(value: object) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        val = float(value)
+        return val if (math.isfinite(val) and val >= 0.0) else None
+
+    def _resolve_face_landmarker(self) -> StillFaceLandmarker | None:
+        with self._face_landmarker_lock:
+            if self._face_landmarker is None and isinstance(
+                self._faces, (MediaPipeFaceAnalyzer, InsightFaceAnalyzer)
+            ):
+                self._face_landmarker = MediaPipeStillFaceLandmarker(require_available=False)
+                self._owns_face_landmarker = True
+            return self._face_landmarker
+
+    def _resolve_pre_onset_silence(
+        self,
+        shot: Shot,
+        compiled: CompiledAttempt,
+        pre_onset_silence: bool | None,
+        audio_slice: Path | None,
+    ) -> tuple[bool, float | None]:
+        """Resolve whether Frame 1 sits in leading pre-vocal silence (>= configured floor)."""
+        min_silence = self._cfg.lipsync_still_pre_onset_silence_min_seconds
+        known_sec = self._finite_nonneg(compiled.pre_onset_silence_seconds)
+        if known_sec is None and shot.vocal_dynamics is not None:
+            known_sec = self._finite_nonneg(shot.vocal_dynamics.pre_onset_silence_seconds)
+        if pre_onset_silence is not None:
+            return bool(pre_onset_silence), known_sec
+        if known_sec is not None:
+            return known_sec >= min_silence, known_sec
+        if audio_slice is not None:
+            sec = self._finite_nonneg(lipsync.leading_silence_seconds(audio_slice))
+            if sec is not None:
+                return sec >= min_silence, sec
+        return (True, None) if shot.lock_mouth else (False, None)
+
+    def _lipsync_still_readiness_check(
+        self,
+        image: np.ndarray,
+        shot: Shot,
+        manifest: Manifest,
+        *,
+        compiled: CompiledAttempt,
+        pre_onset_silence: bool | None = None,
+        audio_slice: Path | None = None,
+    ) -> CheckResult | None:
+        """Deterministic Frame-1 readiness check (pre-onset mouth closure + frontal head yaw)."""
+        if shot.type is not ShotType.LIPSYNC:
+            return None
+        if shot.video_role in MOUTH_HIDDEN_VIDEO_ROLES or compiled.mouth_hidden:
+            return skipped("lipsync_still_readiness", "mouth hidden or non-vocal video role")
+        if compiled.framing not in self._qc.video.lipsync_framings:
+            return skipped(
+                "lipsync_still_readiness",
+                f"mouth too small to measure in a {compiled.framing.value} shot",
+            )
+        if _has_nonhuman_face(manifest, shot, singing_only=True):
+            return skipped(
+                "lipsync_still_readiness",
+                "non-human/masked/stylized character; human face landmarker skipped",
+            )
+        landmarker = self._resolve_face_landmarker()
+        if landmarker is None:
+            return skipped("lipsync_still_readiness", "face landmarker unavailable")
+        if unavail := getattr(landmarker, "unavailable_reason", None):
+            return skipped("lipsync_still_readiness", f"face landmarker unavailable: {unavail}")
+        needed_singers = max(1, min(4, len(manifest.singing_characters(shot)) or 1))
+        try:
+            measurements = landmarker.analyze_still(image, max_faces=needed_singers)
+        except (RuntimeError, ValueError, OSError) as exc:
+            log.warning("Face landmarker readiness check failed on %s: %s", shot.id, exc)
+            return skipped("lipsync_still_readiness", f"face landmarker error: {exc}")
+        if not measurements:
+            return skipped("lipsync_still_readiness", "no face landmarks detected on still")
+
+        active_faces = measurements[:needed_singers]
+        mouth_values = [
+            v for m in active_faces if (v := self._finite_nonneg(m.mouth_openness)) is not None
+        ]
+        yaw_values = [
+            abs(float(m.yaw_deg))
+            for m in active_faces
+            if m.yaw_deg is not None
+            and not isinstance(m.yaw_deg, bool)
+            and math.isfinite(m.yaw_deg)
+        ]
+        if not mouth_values and not yaw_values:
+            return skipped("lipsync_still_readiness", "no finite landmark measurements on still")
+
+        pre_onset_active, silence_sec = self._resolve_pre_onset_silence(
+            shot, compiled, pre_onset_silence, audio_slice
+        )
+        metrics: dict[str, float] = {
+            "faces_inspected": float(len(active_faces)),
+            "pre_onset_silence": 1.0 if pre_onset_active else 0.0,
+        }
+        if silence_sec is not None:
+            metrics["pre_onset_silence_seconds"] = round(silence_sec, 3)
+
+        issues: list[str] = []
+        hints: list[str] = []
+        sub_scores: list[float] = []
+        mouth_failed = yaw_failed = False
+
+        if mouth_values:
+            max_mouth_open = max(mouth_values)
+            mouth_cap = self._cfg.lipsync_still_pre_onset_max_mouth_open
+            metrics["mouth_openness"] = round(max_mouth_open, 4)
+            if pre_onset_active:
+                metrics["mouth_openness_cap"] = round(mouth_cap, 4)
+                mouth_failed = max_mouth_open > mouth_cap
+                metrics["mouth_open_failed"] = 1.0 if mouth_failed else 0.0
+                sub_scores.append(linear_score(max_mouth_open, mouth_cap * 2.0, mouth_cap))
+                if mouth_failed:
+                    issues.append(
+                        f"mouth open on pre-onset Frame 1 "
+                        f"(lip_gap/face_height={max_mouth_open:.3f} > {mouth_cap:.3f})"
+                    )
+                    hints.append(
+                        "Show the performer with lips gently closed in a relaxed resting "
+                        "expression."
+                    )
+
+        if yaw_values:
+            max_abs_yaw = max(yaw_values)
+            base_yaw_cap = self._cfg.lipsync_still_max_yaw_deg
+            effective_yaw_cap = (
+                max(base_yaw_cap, min(45.0, round(base_yaw_cap * 1.35, 1)))
+                if compiled.is_three_quarter
+                else base_yaw_cap
+            )
+            metrics["head_yaw_deg"] = round(max_abs_yaw, 2)
+            metrics["head_yaw_cap_deg"] = round(effective_yaw_cap, 2)
+            yaw_failed = max_abs_yaw > effective_yaw_cap
+            metrics["head_yaw_failed"] = 1.0 if yaw_failed else 0.0
+            sub_scores.append(linear_score(max_abs_yaw, effective_yaw_cap * 2.0, effective_yaw_cap))
+            if yaw_failed:
+                issues.append(
+                    f"head turned {max_abs_yaw:.1f} deg from camera "
+                    f"(cap {effective_yaw_cap:.1f} deg)"
+                )
+                hints.append(
+                    "Turn the performer's face squarely toward the camera at a near-frontal angle."
+                )
+
+        if not sub_scores:
+            return CheckResult(
+                name="lipsync_still_readiness",
+                status=CheckStatus.SKIPPED,
+                detail="no head-yaw measurement available on mid-phrase still",
+                metrics=metrics,
+            )
+
+        return CheckResult(
+            name="lipsync_still_readiness",
+            status=CheckStatus.FAILED if (mouth_failed or yaw_failed) else CheckStatus.PASSED,
+            hard=self._cfg.lipsync_still_readiness_hard,
+            weight=0.0,
+            score=round(min(sub_scores), 4),
+            detail="; ".join(issues),
+            fix_hint=" ".join(hints) if hints else None,
+            metrics=metrics,
+        )
 
 
 def _to_uint8_rgb_array(img: np.ndarray) -> np.ndarray | None:

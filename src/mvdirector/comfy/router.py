@@ -834,6 +834,7 @@ class ProfileRouter:
                 kind,
                 effective_requires_audio=effective_requires_audio,
                 strict_optional_caps=False,
+                static_pin_active=static_pin_active,
             ):
                 continue
             strict_ok = self.satisfies_shot(
@@ -842,6 +843,7 @@ class ProfileRouter:
                 kind,
                 effective_requires_audio=effective_requires_audio,
                 strict_optional_caps=True,
+                static_pin_active=static_pin_active,
             )
             audio_match = (
                 0
@@ -899,6 +901,7 @@ class ProfileRouter:
         kind: AssetKind,
         *,
         effective_requires_audio: bool,
+        static_pin_active: bool | None = None,
     ) -> ResolvedProfile:
         candidate = self._profiles.get(profile_id)
         if candidate is None:
@@ -914,6 +917,7 @@ class ProfileRouter:
             kind,
             effective_requires_audio=effective_requires_audio,
             strict_optional_caps=True,
+            static_pin_active=static_pin_active,
         ):
             raise ConfigError(
                 f"{label} {profile_id!r} does not satisfy {kind.value} capabilities "
@@ -951,6 +955,7 @@ class ProfileRouter:
                 shot,
                 kind,
                 effective_requires_audio=req_audio,
+                static_pin_active=static_pin_active,
             )
 
         shot_override = (
@@ -963,6 +968,7 @@ class ProfileRouter:
                 shot,
                 kind,
                 effective_requires_audio=req_audio,
+                static_pin_active=static_pin_active,
             )
 
         for rule in self._routing.rules:

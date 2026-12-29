@@ -636,9 +636,9 @@ DIRECTING_SPECS: dict[str, GenreDirectingSpec] = {
         performance_energy=(
             "Assertive, physically alive performance: sharp rhythmic head nods on the backbeat, "
             "leaning into the lens on emphatic lines, pacing or striding with command, shoulder "
-            "groove, and expressive hand/arm cadence gestures kept below chin height so the mouth "
-            "stays unobstructed. Never stage energetic rap sections as motionless standing or "
-            "quiet exhaling."
+            "groove, and expressive waist-level arm cadence on wide/medium shots while keeping "
+            "hands relaxed at the sides out of frame on tight vocal close-ups. Never stage "
+            "energetic rap sections as motionless standing or quiet exhaling."
         ),
         lighting_and_texture=(
             "High-contrast chiaroscuro with crisp rim highlights and gritty 16mm/35mm grain for "
@@ -648,7 +648,8 @@ DIRECTING_SPECS: dict[str, GenreDirectingSpec] = {
         lipsync_delivery=(
             "Direct-to-lens rap/vocal performance with sharp rhythmic head bounce on the pulse, "
             "assertive brow and jaw engagement, leaning toward the lens on emphatic lines, and "
-            "expressive hand cadence below the chin rather than stiff spoken recitation."
+            "grounded shoulders with hands relaxed at the sides out of frame rather than stiff "
+            "spoken recitation."
         ),
         editing_rhythm=(
             "Cut tightly on kick/snare/808 hits, drum mutes, and bar ends; keep performance energy "

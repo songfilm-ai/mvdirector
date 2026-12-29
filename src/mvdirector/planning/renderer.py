@@ -10,6 +10,7 @@ budgeted, contradiction-free still, motion, end-frame, and negative prompts.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -39,12 +40,14 @@ if TYPE_CHECKING:
 
 DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "framing",
+    "mouth_state",
     "scene",
     "rear_crowd",
     "mirror",
     "composited_surface",
     "refs",
     "character",
+    "expression",
     "props",
     "setting",
     "lighting",
@@ -54,6 +57,8 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "rules",
     "cue",
 )
+
+PRE_ONSET_SILENCE_MIN_SECONDS = 0.15
 
 _FRAMING_PHRASES: dict[Framing, str] = {
     Framing.CLOSE_UP: "Close-up",
@@ -732,6 +737,11 @@ def still_ref_role_description(
         return "the spatial spot plate for location lighting and placement"
     if role_name == "grade_ref_image":
         return "the color grade reference (match palette, contrast, and tonal look)"
+    if role_name == "lighting_anchor_image":
+        return (
+            "the preceding shot's approved still for lighting, color temperature, and "
+            "atmosphere continuity"
+        )
     if role_name.startswith("reference_image_") and role_name.endswith("_face"):
         idx_str = role_name.removeprefix("reference_image_").removesuffix("_face")
         slot_num = int(idx_str) - 1 if idx_str.isdigit() else -1
@@ -766,7 +776,9 @@ def still_ref_role_description(
     return None
 
 
-_ENV_REF_ROLES = frozenset({"set_image", "set_spot_image", "previous_frame"})
+_ENV_REF_ROLES = frozenset(
+    {"set_image", "set_spot_image", "previous_frame", "lighting_anchor_image"}
+)
 _CHAR_IMAGE_REF_PREFIXES = (
     "reference_image",
     "reference_face",
@@ -1426,6 +1438,7 @@ def _sanitize_uninhabited_palette(palette: str, active_prop_tokens: set[str]) ->
 
 _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "framing": "governed",
+    "mouth_state": "governed",
     "rear_crowd": "governed",
     "mirror": "governed",
     "composited_surface": "governed",
@@ -1433,6 +1446,7 @@ _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "preservation": "governed",
     "refs": "refs",
     "character": "identity",
+    "expression": "flavor",
     "props": "identity",
     "scene": "action",
     "setting": "setting",
@@ -1512,6 +1526,7 @@ def render_still_prompt_with_report(
     prompt_cue: str | None = None,
     aspect: str = "16:9",
     end_frame_note: str = "",
+    pre_onset_silence_min_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
 ) -> tuple[str, list[ClampRecord]]:
     """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
     base_words = dialect.still_word_budget if dialect is not None else 135
@@ -1765,9 +1780,17 @@ def render_still_prompt_with_report(
         if _should_align_receding_rear_crowd(resolved)
         else ""
     )
+    still_mouth_clause = (
+        ""
+        if cleaned_end_note
+        else _render_pre_onset_still_mouth_clause(
+            resolved, min_silence_seconds=pre_onset_silence_min_seconds
+        )
+    )
 
     sections: dict[str, str] = {
         "framing": framing_clause,
+        "mouth_state": still_mouth_clause,
         "scene": scene_text,
         "rear_crowd": rear_crowd_clause,
         "mirror": (
@@ -1777,6 +1800,9 @@ def render_still_prompt_with_report(
         ),
         "composited_surface": composited_surface_clause(resolved.composited_surface, video=False),
         "character": character_clause,
+        "expression": _render_singing_still_expression_clause(
+            resolved, bound_references=bound_references
+        ),
         "props": props_clause,
         "setting": setting_clause,
         "lighting": lighting_clause,
@@ -1835,6 +1861,7 @@ def render_still_prompt(
     sketch_guidance: str = "",
     prompt_cue: str | None = None,
     aspect: str = "16:9",
+    pre_onset_silence_min_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
 ) -> str:
     """Compile a ``ResolvedShotIntent`` into a budgeted, contradiction-free still prompt."""
     rendered, _ = render_still_prompt_with_report(
@@ -1847,6 +1874,7 @@ def render_still_prompt(
         sketch_guidance=sketch_guidance,
         prompt_cue=prompt_cue,
         aspect=aspect,
+        pre_onset_silence_min_seconds=pre_onset_silence_min_seconds,
     )
     return rendered
 
@@ -1879,6 +1907,38 @@ def _hands_reported_out_of_tight_vocal_frame(resolved: ResolvedShotIntent) -> bo
     )
 
 
+def _render_singing_still_expression_clause(
+    resolved: ResolvedShotIntent,
+    *,
+    bound_references: Sequence[str] | None = None,
+) -> str:
+    """Compact upper-face + poised staging for expressive Frame-1 lip-sync stills.
+
+    Drives brows and eyes according to vocal delivery regime/intensity while keeping
+    the mouth relaxed and poised (avoiding wide-open jaw cues) so vocal-onset and
+    silent-lead-in clips preserve lip-sync alignment.
+    """
+    if (
+        resolved.shot_type is not ShotType.LIPSYNC
+        or resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES
+        or resolved.is_face_obscured
+        or resolved.mouth_state is MouthStateMode.CLOSED
+        or resolved.is_tight_insert
+        or resolved.is_distant_subject
+        or resolved.is_uninhabited_broll
+        or "repair_source" in (bound_references or ())
+    ):
+        return ""
+    vd = resolved.vocal_dynamics
+    intensity = vd.intensity if vd is not None else resolved.shot_intensity
+    regime = vd.delivery_regime if vd is not None else "normal"
+    if regime == "belt" or (regime == "normal" and intensity >= 0.72):
+        return "Lifted brows, alert expressive eyes, poise."
+    if regime == "whisper" or (regime == "normal" and intensity < 0.32):
+        return "Softened brows, intimate gaze, gentle poise."
+    return "Engaged expressive eyes, subtle brow lift."
+
+
 def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
     """Compact governed singing + energy-matched acting clause derived purely from shot state.
 
@@ -1900,6 +1960,66 @@ def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
             return "Performer belts in sync: lifted brows, expressive eyes, breath."
         return "Performer belts in sync: lifted brows, expressive eyes, breath, head drive."
     return f"{base_sync} Engaged eyes, brows."
+
+
+def _needs_pre_onset_resting_mouth(
+    resolved: ResolvedShotIntent,
+    *,
+    min_silence_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
+) -> bool:
+    """True when a LIPSYNC still starts in pre-vocal silence and needs a resting mouth on Frame 1.
+
+    Mid-phrase cuts (``pre_onset_silence_seconds < min_silence_seconds`` or unknown) return
+    ``False`` so expressive Frame-1 staging remains allowed when vocals are already active.
+    """
+    if resolved.shot_type is not ShotType.LIPSYNC:
+        return False
+    if resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES:
+        return False
+    if resolved.mouth_state is MouthStateMode.CLOSED:
+        return True
+    vd = resolved.vocal_dynamics
+    if vd is None or vd.pre_onset_silence_seconds is None:
+        return False
+    eff_min = (
+        float(min_silence_seconds)
+        if (
+            not isinstance(min_silence_seconds, bool)
+            and math.isfinite(min_silence_seconds)
+            and min_silence_seconds >= 0.0
+        )
+        else PRE_ONSET_SILENCE_MIN_SECONDS
+    )
+    return math.isfinite(vd.pre_onset_silence_seconds) and vd.pre_onset_silence_seconds >= eff_min
+
+
+def _render_pre_onset_still_mouth_clause(
+    resolved: ResolvedShotIntent,
+    *,
+    min_silence_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
+) -> str:
+    """Affirmative resting-mouth Frame-1 cue for pre-onset silent LIPSYNC stills."""
+    if not _needs_pre_onset_resting_mouth(resolved, min_silence_seconds=min_silence_seconds):
+        return ""
+    if len(resolved.characters) >= 2:
+        return "All performers' lips gently closed in relaxed resting expressions."
+    return "Lips gently closed in a relaxed resting expression."
+
+
+def _render_sustained_vowel_clause(resolved: ResolvedShotIntent) -> str:
+    """Open-vowel motion cue for on-camera LIPSYNC shots overlapping sustained held vocal notes."""
+    if (
+        resolved.shot_type is not ShotType.LIPSYNC
+        or resolved.mouth_state is not MouthStateMode.SINGING
+        or resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES
+    ):
+        return ""
+    vd = resolved.vocal_dynamics
+    if vd is None or not vd.sustained_vowel:
+        return ""
+    return (
+        "Keep mouth smoothly open through the sustained note without closing early or pursing lips."
+    )
 
 
 def _render_vocal_acting_modifiers(resolved: ResolvedShotIntent) -> str:
@@ -1964,6 +2084,9 @@ def render_motion_prompt_with_report(
                     text="Hands relaxed, out of frame.", tier="action", label="composed_hands"
                 )
             )
+        sustained_cue = _render_sustained_vowel_clause(resolved)
+        if sustained_cue:
+            clauses.append(BudgetClause(text=sustained_cue, tier="action", label="sustained_vowel"))
         acting_mods = _render_vocal_acting_modifiers(resolved)
         if acting_mods:
             clauses.append(BudgetClause(text=acting_mods, tier="action", label="vocal_acting"))

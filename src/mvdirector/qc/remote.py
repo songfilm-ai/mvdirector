@@ -98,6 +98,7 @@ class RemoteLocalQCExecutor(Protocol):
         video_config: VideoConfig,
         qc_check_plugins: Sequence[str],
         compiled: CompiledAttempt | None = None,
+        outputs_audio: bool = False,
     ) -> RemoteVideoQCResult | None: ...
 
 

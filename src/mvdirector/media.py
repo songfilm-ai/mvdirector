@@ -531,6 +531,75 @@ def extract_frames(video: Path, width: int, fps: float | None = None) -> list[np
     return frames
 
 
+def extract_audio_mono(
+    video: Path,
+    *,
+    sample_rate: int = 16000,
+    max_duration: float | None = 120.0,
+    timeout: float = 30.0,
+) -> tuple[np.ndarray, int]:
+    """Decode the first embedded audio stream of ``video`` to mono float64 samples.
+
+    Uses ``aresample=async=1:first_pts=0`` so container audio presentation offsets stay aligned
+    to video frame 0, and bounds decoded duration with ``max_duration``.
+    """
+    if (
+        isinstance(sample_rate, bool)
+        or not isinstance(sample_rate, int)
+        or not (1000 <= sample_rate <= 192000)
+    ):
+        raise ValueError(f"sample_rate must be an integer in [1000, 192000], got {sample_rate!r}")
+    if max_duration is not None and (
+        isinstance(max_duration, bool) or not math.isfinite(max_duration) or max_duration <= 0.0
+    ):
+        raise ValueError(f"max_duration must be a finite positive number, got {max_duration!r}")
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0.0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+    if not video.is_file() or video.stat().st_size < 64:
+        raise MediaToolError(f"Video file not found or empty: {video}")
+
+    with tempfile.TemporaryDirectory(prefix="mvd_aud_") as tmp:
+        wav_path = Path(tmp) / "embedded.wav"
+        dur_args = ["-t", f"{float(max_duration):.4f}"] if max_duration is not None else []
+        run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                str(video.resolve()),
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-af",
+                "aresample=async=1:first_pts=0",
+                "-ac",
+                "1",
+                "-ar",
+                str(sample_rate),
+                *dur_args,
+                "-c:a",
+                "pcm_f32le",
+                str(wav_path.resolve()),
+            ],
+            timeout=float(timeout),
+        )
+        if not wav_path.is_file() or wav_path.stat().st_size == 0:
+            raise MediaToolError(f"No audio could be decoded from {video}")
+        try:
+            samples, decoded_sr = sf.read(str(wav_path), dtype="float64", always_2d=False)
+        except (sf.LibsndfileError, OSError) as exc:
+            raise MediaToolError(f"Could not read decoded audio from {video}: {exc}") from exc
+    arr = np.asarray(samples, dtype=np.float64)
+    arr = arr.mean(axis=1) if arr.ndim > 1 else arr
+    if arr.size == 0 or int(decoded_sr) <= 0:
+        raise MediaToolError(f"Decoded embedded audio stream is empty for {video}")
+    return arr, int(decoded_sr)
+
+
 def mirror_pad_audio(samples: np.ndarray, target_length: int) -> np.ndarray:
     """Extend ``samples`` to ``target_length`` using a periodic triangle-wave mirror gather.
 

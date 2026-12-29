@@ -51,9 +51,11 @@ from mvdirector.planning.glitch_guard import (
     rewrite_flagged_shots,
 )
 from mvdirector.planning.prompt_audit import (
+    PromptAuditReport,
     PromptConflict,
     audit_composed_prompts,
     conflict_to_glitch_finding,
+    persist_audit_findings,
 )
 from mvdirector.planning.prompt_intent import PromptLabels
 from mvdirector.planning.prompt_lint import (
@@ -851,6 +853,7 @@ def repair_manifest_prompts(
 
     # Optional composed-prompt audit extraction (never runs its own separate rewrite pass).
     audit_mode = config.planning.audit_composed_prompts if config is not None else "off"
+    audit_report: PromptAuditReport | None = None
     audit_conflicts: list[PromptConflict] = []
     if audit_mode != "off" and llm is not None:
         audit_report = audit_composed_prompts(
@@ -1016,6 +1019,15 @@ def repair_manifest_prompts(
             findings_by_shot = next_findings
             if not findings_by_shot:
                 break
+
+    if audit_report is not None and pass_b_repaired:
+        persist_audit_findings(
+            manifest.shots,
+            audit_report.conflicts,
+            audit_report.advisory_warnings,
+            rewritten_ids=pass_b_repaired,
+            audited_shot_ids=audit_report.audited_shot_ids,
+        )
 
     # 4. Final lint + telemetry emission (only re-lint if Pass B accepted any changes).
     if pass_b_repaired:

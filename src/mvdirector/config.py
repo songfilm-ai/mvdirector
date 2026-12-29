@@ -631,11 +631,11 @@ class VideoConfig(_Section):
         default=False,
         description=(
             "Apply measured per-take lip-sync lag (clamped within handles) to clip in-points at "
-            "assembly (inspired by VisualFrisson/ComfyUI-OneShotMV). Opt-in: the default "
-            "MediaPipe lag estimate is noisy on sung vocals, and a wrong shift of up to a handle "
-            "length (0.25 s by default) is clearly visible. Enable it once lag estimates are "
-            "trustworthy, e.g. qc.lipsync_backend: stable_syncnet with a "
-            "qc.video.lipsync_min_confidence floor."
+            "assembly (inspired by VisualFrisson/ComfyUI-OneShotMV). Opt-in: driven only by "
+            "high-confidence embedded-audio cross-correlation (for audio-outputting workflows "
+            "with outputs_audio: true) or a high-confidence neural sync scorer "
+            "(qc.lipsync_backend: stable_syncnet); raw visual mouth-opening vs. vocal-RMS lag "
+            "never drives automatic offset compensation."
         ),
     )
     phrase_dp_slicing: bool = Field(
@@ -749,6 +749,15 @@ class VideoConfig(_Section):
         description=(
             "Measure post-AAC true peak via ebur128 and apply bounded linear PCM gain trims "
             "(max 2 passes, zero AAC-to-AAC transcoding) so final audio stays <= -1.0 dBTP."
+        ),
+    )
+    hit_aligned_ending: bool = Field(
+        default=False,
+        description=(
+            "Cut decaying non-vocal outro tails cleanly on the song's final musical hit "
+            "during assembly instead of holding lingering static outro frames (never clips "
+            "active vocal tails or full-energy endings). Opt-in: this shortens the song's own "
+            "audio, so the master no longer matches the uploaded track's full length."
         ),
     )
     encoder: Literal["libx264", "auto", "h264_nvenc", "h264_videotoolbox"] = Field(
@@ -963,6 +972,16 @@ class VideoConfig(_Section):
         default=0.20, ge=0.0, le=1.0, allow_inf_nan=False,
         description="Maximum share of shots allowed to use FLF2V same-frame static camera pinning.",
     )  # fmt: skip
+    lipsync_rescue_feathered_mouth_composite: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Opt-in feathered lower-face (mouth and chin) composite pass for lipsync_rescue "
+            "takes: overlays only the rescued mouth/chin motion onto the best prior video take "
+            "with Gaussian feathering and local RGB affine matching so original eyes, hair, and "
+            "upper-face detail remain sharp."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -1836,9 +1855,13 @@ class ImageQCConfig(_Section):
         ),
     )
     hand_crop_hard: bool = Field(
-        default=True,
+        default=False,
         strict=True,
-        description="Treat a failed 100% hand-crop anatomy trace as a hard still QC gate.",
+        description=(
+            "Make the hand_anatomy_crop check (100% native-resolution hand-crop VLM anatomy "
+            "trace) a hard still QC failure. Off by default: the check is advisory (weight 0) "
+            "and only reported until calibrated."
+        ),
     )
     hand_crop_hard_min: float = Field(
         default=0.60,
@@ -1859,11 +1882,52 @@ class ImageQCConfig(_Section):
         le=8,
         description="Maximum native-resolution hand crops batched per still check.",
     )
+    lipsync_still_readiness_hard: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Treat a failed deterministic Frame-1 lip-sync still readiness check (pre-onset "
+            "mouth openness or steep head yaw) as a hard still QC gate. Off by default: the "
+            "check is advisory (weight 0) and only reported until calibrated."
+        ),
+    )
+    lipsync_still_pre_onset_silence_min_seconds: float = Field(
+        default=0.15,
+        ge=0.0,
+        le=5.0,
+        allow_inf_nan=False,
+        description=(
+            "Minimum leading pre-vocal silence (seconds) at Frame 1 before requiring a resting "
+            "closed mouth on LIPSYNC stills."
+        ),
+    )
+    lipsync_still_pre_onset_max_mouth_open: float = Field(
+        default=0.05,
+        gt=0.0,
+        le=0.5,
+        allow_inf_nan=False,
+        description=(
+            "Maximum allowed inner lip_gap / face_height ratio on pre-onset silent LIPSYNC "
+            "stills before flagging an open/mid-shout Frame 1."
+        ),
+    )
+    lipsync_still_max_yaw_deg: float = Field(
+        default=28.0,
+        gt=0.0,
+        le=90.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum allowed absolute horizontal head yaw in degrees on frontal LIPSYNC stills."
+        ),
+    )
 
     @field_validator(
         "hand_crop_hard_min",
         "hand_crop_min_box_px",
         "hand_crop_max_crops",
+        "lipsync_still_pre_onset_silence_min_seconds",
+        "lipsync_still_pre_onset_max_mouth_open",
+        "lipsync_still_max_yaw_deg",
         mode="before",
     )
     @classmethod
@@ -1889,8 +1953,9 @@ class VideoQCConfig(_Section):
         ge=0.0,
         le=1.0,
         description=(
-            "Minimum SyncNet confidence required before applying automatic sync_delay offset "
-            "compensation at assembly."
+            "Minimum confidence required before applying automatic sync_delay_seconds offset "
+            "compensation from a neural sync scorer or embedded-audio cross-correlation at "
+            "assembly."
         ),
     )
     desync_face_fraction_min: float = Field(
@@ -2485,6 +2550,12 @@ class RetryConfig(_Section):
             "the next attempt rewrites the prompt with a structural simplification (one "
             "continuous action consistent with the opening frame, cast-aware staging, and "
             "restrained camera_move) instead of re-seeding. Null turns the rule off."
+        ),
+    )
+    complex_motion_redesign: bool = Field(
+        default=True,
+        description=(
+            "Escalate complex multi-actor/prop video shots to cut redesign after 2 visual failures."
         ),
     )
     diminishing_return_min_delta: float = Field(

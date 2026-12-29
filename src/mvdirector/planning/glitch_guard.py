@@ -451,9 +451,9 @@ GLITCH_RULES: tuple[GlitchRule, ...] = (
             "audio-driven lip tracking and causes lip-sync QC failure."
         ),
         rewrite_guidance=(
-            "Keep the singer facing the camera (frontal or gentle three-quarter angle) with both "
-            "eyes and mouth fully unobstructed; keep hands, props, and microphones below chin "
-            "level."
+            "Keep the singer facing the camera (frontal or gentle three-quarter angle) in a clear "
+            "open portrait; rest hands relaxed at the sides out of frame, and hold any "
+            "microphone or handheld prop low at chest height."
         ),
         lipsync_only=True,
     ),

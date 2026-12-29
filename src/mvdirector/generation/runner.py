@@ -23,9 +23,10 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
@@ -51,10 +52,12 @@ from mvdirector.errors import (
     ComfyJobError,
     ConfigError,
     MediaToolError,
+    MVDError,
     WorkflowBindingError,
 )
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
+from mvdirector.generation.cutout import resolve_conditioning_asset_path
 from mvdirector.generation.driving_retiming import retime_driving_video_for_shot
 from mvdirector.llm.base import CallTelemetry, collect_call_telemetry
 from mvdirector.models import (
@@ -108,11 +111,14 @@ from mvdirector.planning.renderer import render_reference_legend
 from mvdirector.planning.resolver import (
     ResolveContext,
     ResolvedShotIntent,
+    compute_pre_onset_silence_seconds,
     effective_retry_override,
     effective_shot_motion_action,
     effective_shot_still_scene,
     resolve_shot_intent,
+    shot_overlaps_vocal_sustain,
 )
+from mvdirector.planning.section_lock import _section_key
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.planning.telemetry import (
     PromptEventSink,
@@ -152,7 +158,7 @@ from mvdirector.retry import (
     model_limit_info,
     select_escalation_profile,
 )
-from mvdirector.store import atomic_write
+from mvdirector.store import atomic_write, path_is_file
 
 log = logging.getLogger(__name__)
 
@@ -426,6 +432,77 @@ class RunEvent:
 
 
 RunObserver = Callable[[RunEvent], None]
+VideoParamsHook = Callable[[Shot, WorkflowTemplate, Mapping[str, Any]], Mapping[str, Any] | None]
+
+_RESERVED_VIDEO_PARAM_KEYS: frozenset[str] = frozenset(
+    {
+        "positive_prompt",
+        "negative_prompt",
+        "nag_enabled",
+        "lyrics",
+        "seed",
+        "image",
+        "width",
+        "height",
+        "latent_width",
+        "latent_height",
+        "num_frames",
+        "duration",
+        "fps",
+        "audio",
+        "audio_2",
+        "audio_video",
+        "end_image",
+        "driving_video",
+        "previz_video",
+        "previz_depth_video",
+        "set_spot_image",
+        "grade_ref_image",
+        "set_image",
+        "draft_grid_image",
+        "mask_1",
+        "mask_2",
+        "context_video",
+        "lock_mouth",
+        "detect_face",
+        "speaker_mode",
+        "motion_speed",
+        "steps",
+        "skip_inline_upscale",
+    }
+)
+_RESERVED_VIDEO_PARAM_PREFIXES: tuple[str, ...] = ("reference_", "prop_image")
+
+
+def _is_numeric_template_param(template: WorkflowTemplate, key: str) -> bool:
+    """True when ``key`` binds to a numeric (int/float, non-bool) default or graph input."""
+    bindings = getattr(template, "bindings", None)
+    if bindings is None:
+        return False
+    defaults = getattr(bindings, "defaults", None)
+    if isinstance(defaults, Mapping):
+        default_val = defaults.get(key)
+        if isinstance(default_val, (int, float)) and not isinstance(default_val, bool):
+            return True
+    inputs = getattr(bindings, "inputs", None)
+    graph = getattr(template, "graph", None)
+    if not isinstance(inputs, Mapping) or not isinstance(graph, Mapping):
+        return False
+    for target in inputs.get(key, ()):
+        node_id = getattr(target, "node", None)
+        field_name = getattr(target, "field", None)
+        if node_id is None or field_name is None:
+            continue
+        node = graph.get(str(node_id))
+        if not isinstance(node, Mapping):
+            continue
+        node_inputs = node.get("inputs")
+        if not isinstance(node_inputs, Mapping):
+            continue
+        bound_val = node_inputs.get(field_name)
+        if isinstance(bound_val, (int, float)) and not isinstance(bound_val, bool):
+            return True
+    return False
 
 
 def _validate_optional_positive_seconds(value: float | None, name: str) -> float | None:
@@ -933,6 +1010,7 @@ class ShotRunner:
         shot_video_profiles: Mapping[str, ResolvedProfile] | None = None,
         on_phase_complete: Callable[[AssetKind, Sequence[str], Callable[[], Any]], None]
         | None = None,
+        video_params_hook: VideoParamsHook | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -953,6 +1031,7 @@ class ShotRunner:
         self._content_safety_checker = content_safety_checker
         self._prompt_event_sink = prompt_event_sink
         self._on_phase_complete = on_phase_complete
+        self._video_params_hook = video_params_hook
         self._attempt_cost_estimator = attempt_cost_estimator
         self._qc_llm_cost_estimator = qc_llm_cost_estimator
         self._pre_escalation_tie_breaker = pre_escalation_tie_breaker
@@ -1750,18 +1829,23 @@ class ShotRunner:
                 item_kind is AssetKind.VIDEO
                 and self._project.config.retry.lipsync_fallback
                 and shot.type is ShotType.LIPSYNC
+                and self._has_evaluated_failed_clip(shot, state)
                 and not self._shot_failed_on_background_drift(shot, state)
-                and self._can_fall_back_from_lipsync(shot)
+                and self._can_fall_back_from_lipsync(shot, state)
             ):
-                prefer_broll = (
-                    self._project.config.retry.lipsync_fallback_mode == "broll"
-                    or self._is_lead_vocal_lipsync_shot(shot)
-                ) and self._can_become_cutaway(shot)
-                if prefer_broll:
-                    rescue = self._begin_cutaway_rescue(
-                        shot,
-                        state,
-                        on_fail="exhaust",
+                if self._project.config.retry.lipsync_fallback_mode == "broll":
+                    rescue = (
+                        self._begin_cutaway_rescue(
+                            shot,
+                            state,
+                            on_fail=(
+                                "fallback_to_performance"
+                                if self._project.config.planning.max_broll_share is not None
+                                else "exhaust"
+                            ),
+                        )
+                        if self._can_become_cutaway(shot)
+                        else None
                     )
                     if rescue is not None:
                         return (
@@ -1781,7 +1865,9 @@ class ShotRunner:
                 item_kind,
                 state,
                 model_limit=inferred_limit,
-                suggest_rescue=True,
+                suggest_rescue=(
+                    item_kind is AssetKind.VIDEO and self._has_evaluated_failed_clip(shot, state)
+                ),
             )
             if (
                 item_kind is AssetKind.STILL
@@ -1815,7 +1901,7 @@ class ShotRunner:
                 return None, shot.id
             if (
                 ctx.on_fail == "fallback_to_performance"
-                and not self._is_lead_vocal_lipsync_shot(shot)
+                and self._has_evaluated_failed_clip(shot, ctx.video_state)
                 and not self._shot_failed_on_background_drift(shot, ctx.video_state)
                 and self._fall_back_to_performance(shot, ctx.video_state)
             ):
@@ -3009,6 +3095,8 @@ class ShotRunner:
             path = self._project.path(prop.plate)
             if not path.is_file():
                 continue
+            if not for_qc:
+                path = resolve_conditioning_asset_path(self._project, path)
             terms = [
                 t
                 for t in dict.fromkeys(
@@ -3227,6 +3315,95 @@ class ShotRunner:
             path = self._project.path(rel)
             if path.is_file():
                 return path
+        return None
+
+    def _preceding_lighting_anchor_for(
+        self,
+        shot: Shot,
+        template: WorkflowTemplate,
+        *,
+        used_targets: set[tuple[str, str]] | None = None,
+        existing_paths: Collection[Path] | None = None,
+    ) -> tuple[str, str, Path] | None:
+        """Return ``(slot_param, "lighting_anchor_image", path)`` from the nearest prior shot.
+
+        Active only when ``planning.section_continuity_lock`` is enabled, keeping lighting,
+        color temperature, and atmosphere consistent across cuts within one section run.
+        """
+        if not self._project.config.planning.section_continuity_lock:
+            return None
+        if shot.is_flashback or shot.continuity is ContinuityMode.CONTINUE:
+            return None
+        if shot.still.retry_override and shot.still.retry_override.drop_plate:
+            return None
+        anchors_enforced = self._project.config.routing.enforce_approved_anchors or bool(
+            shot.anchor_asset_ids
+        )
+        if anchors_enforced and shot.anchor_asset_ids:
+            return None
+
+        cur_section = _section_key(shot)
+        if not cur_section:
+            return None
+        shots = self._manifest.shots
+        pos = next((i for i, item in enumerate(shots) if item.id == shot.id), None)
+        if pos is None or pos <= 0:
+            return None
+
+        cur_setting = unicodedata.normalize("NFKC", shot.setting or "").strip().casefold()
+        dedup_paths: set[Path] = set()
+        if existing_paths:
+            for existing in existing_paths:
+                with suppress(OSError, RuntimeError, ValueError):
+                    dedup_paths.add(existing.resolve())
+
+        anchor_path: Path | None = None
+        for prev in reversed(shots[:pos]):
+            if prev.is_flashback:
+                continue
+            if _section_key(prev) != cur_section:
+                break
+            prev_setting = unicodedata.normalize("NFKC", prev.setting or "").strip().casefold()
+            if prev_setting != cur_setting:
+                continue
+            if prev.still.status is not AssetStatus.PASSED and not prev.still.is_reviewer_approved:
+                continue
+            attempt = (
+                prev.still.selected
+                if (prev.still.selected is not None and prev.still.selected.path)
+                else (prev.still.best_attempt() or prev.still.active_attempt())
+            )
+            if attempt is None or not attempt.path:
+                continue
+            try:
+                candidate = self._project.path(attempt.path)
+            except ConfigError as exc:
+                log.warning(
+                    "%s: skipping unsafe preceding lighting anchor path %r from %s: %s",
+                    shot.id,
+                    attempt.path,
+                    prev.id,
+                    exc,
+                )
+                continue
+            if not path_is_file(candidate):
+                continue
+            if candidate.resolve() in dedup_paths:
+                return None
+            anchor_path = candidate
+            break
+
+        if anchor_path is None:
+            return None
+
+        candidate_slots = (
+            "lighting_anchor_image",
+            "grade_ref_image",
+            *(f"reference_image_{idx}" for idx in range(2, 11)),
+        )
+        for slot in candidate_slots:
+            if self._has_distinct_ref_target(template, slot, used_targets=used_targets):
+                return (slot, "lighting_anchor_image", anchor_path)
         return None
 
     def _driving_video_for(self, shot: Shot, template: WorkflowTemplate) -> Path | None:
@@ -4647,7 +4824,9 @@ class ShotRunner:
                         kind,
                         state,
                         model_limit=inferred_limit,
-                        suggest_rescue=True,
+                        suggest_rescue=(
+                            kind is AssetKind.VIDEO and self._has_evaluated_failed_clip(shot, state)
+                        ),
                     )
                     break
                 can_repair = (
@@ -4975,6 +5154,7 @@ class ShotRunner:
             if kind is AssetKind.STILL
             else ()
         )
+        pre_onset_sec, sustained_vowel = self._shot_vocal_timing_context(shot)
         pre_ctx = ResolveContext(
             capabilities=capabilities,
             dialect=effective_dialect,
@@ -4982,6 +5162,8 @@ class ShotRunner:
             lipsync_widest_framing=lipsync_widest,
             extra_learned_rules=self._project.config.planning.learned_rules,
             suppressed_prop_ids=suppressed_prop_ids,
+            pre_onset_silence_seconds=pre_onset_sec,
+            sustained_vowel=sustained_vowel,
             content_safety_checker=self._content_safety_checker,
         )
         resolved_pre = resolve_shot_intent(
@@ -5079,6 +5261,9 @@ class ShotRunner:
                     reference_notation=notation,
                     prompt_cue=self._project.config.comfy.still_prompt_cue,
                     extra_negative_terms=self._still_extra_negative_terms(shot, resolved_pre),
+                    pre_onset_silence_min_seconds=(
+                        self._project.config.qc.image.lipsync_still_pre_onset_silence_min_seconds
+                    ),
                 )
                 cleaned_instruction = (repair_instruction or "").strip()
                 if cleaned_instruction:
@@ -5296,7 +5481,18 @@ class ShotRunner:
                         *still_refs,
                         ("set_spot_image", "set_spot_image", still_spot_plate),
                     ]
-                    still_targets.update(self._targets_for_params(still_tpl, ("set_spot_image",)))
+                    spot_targets = self._targets_for_params(still_tpl, ("set_spot_image",))
+                    still_targets.update(spot_targets)
+                    still_all_targets.update(spot_targets)
+                lighting_anchor = self._preceding_lighting_anchor_for(
+                    shot,
+                    still_tpl,
+                    used_targets=still_all_targets,
+                    existing_paths=[path for _, _, path in still_refs],
+                )
+                if lighting_anchor is not None:
+                    still_refs = [*still_refs, lighting_anchor]
+                    still_targets.update(self._targets_for_params(still_tpl, (lighting_anchor[0],)))
                 # Align prompt role order with the workflow graph's compacted autogrow
                 # ``images.image*`` slot indices so Picture 1..N never scrambles on 2-3 char
                 # shots with set plates or props.
@@ -5314,6 +5510,8 @@ class ShotRunner:
                     lipsync_widest_framing=lipsync_widest,
                     extra_learned_rules=self._project.config.planning.learned_rules,
                     suppressed_prop_ids=suppressed_prop_ids,
+                    pre_onset_silence_seconds=pre_onset_sec,
+                    sustained_vowel=sustained_vowel,
                     content_safety_checker=self._content_safety_checker,
                 )
                 resolved_still = resolve_shot_intent(
@@ -5353,6 +5551,9 @@ class ShotRunner:
                     sketch_guidance=sketch_guidance_text,
                     prompt_cue=self._project.config.comfy.still_prompt_cue,
                     extra_negative_terms=self._still_extra_negative_terms(shot, resolved_still),
+                    pre_onset_silence_min_seconds=(
+                        self._project.config.qc.image.lipsync_still_pre_onset_silence_min_seconds
+                    ),
                 )
                 prompt = compiled.generator_prompt
         else:
@@ -5452,6 +5653,8 @@ class ShotRunner:
                 pin_character_details=self._project.config.planning.pin_character_details,
                 lipsync_widest_framing=lipsync_widest,
                 extra_learned_rules=self._project.config.planning.learned_rules,
+                pre_onset_silence_seconds=pre_onset_sec,
+                sustained_vowel=sustained_vowel,
                 content_safety_checker=self._content_safety_checker,
             )
             resolved_motion = resolve_shot_intent(
@@ -5583,6 +5786,9 @@ class ShotRunner:
                         profile=profile,
                         compiled=prepared.compiled,
                     )
+                    self._maybe_apply_feathered_mouth_composite(
+                        shot, attempt, prepared.destination, profile=profile
+                    )
         except ConfigError:
             if plan.strategy is RetryStrategy.REPAIR_STILL:
                 with self._manifest_lock:
@@ -5689,12 +5895,19 @@ class ShotRunner:
 
     @staticmethod
     def _extract_sync_delay(shot: Shot, report: QCReport) -> float:
-        """Clamp measured lip-sync playback offset safely within the shot's audio handles."""
+        """Clamp trusted lip-sync playback offset safely within the shot's audio handles."""
+        from mvdirector.qc import lipsync as lipsync_mod
+
         sync_check = next((c for c in report.checks if c.name == "lipsync"), None)
-        if sync_check is None:
+        if sync_check is None or not lipsync_mod.is_trusted_sync_delay_metrics(sync_check.metrics):
             return 0.0
         raw_delay = sync_check.metrics.get("sync_delay_seconds")
-        if raw_delay is None:
+        if (
+            raw_delay is None
+            or isinstance(raw_delay, bool)
+            or not isinstance(raw_delay, (int, float))
+            or not math.isfinite(float(raw_delay))
+        ):
             return 0.0
         head = max(0.0, shot.audio_slice.head_handle)
         tail = max(0.0, shot.audio_slice.end - shot.end)
@@ -5995,7 +6208,11 @@ class ShotRunner:
                     if require_primary_reference or candidate_front.is_file():
                         front_path = candidate_front
                         lead_ref_idx = len(refs)
-                        _append_ref("reference_image", "reference_image", front_path)
+                        _append_ref(
+                            "reference_image",
+                            "reference_image",
+                            resolve_conditioning_asset_path(self._project, front_path),
+                        )
 
             visible = list(visible_chars)
             if len(visible) > MAX_SIMULTANEOUS_MEMBERS:
@@ -6040,7 +6257,11 @@ class ShotRunner:
                             candidate = self._project.path(sec_panel)
                             if candidate.is_file():
                                 sec_path = candidate
-                                _append_ref(param, param, sec_path)
+                                _append_ref(
+                                    param,
+                                    param,
+                                    resolve_conditioning_asset_path(self._project, sec_path),
+                                )
                     secondary_bound.append((idx, sec_ref, sec_path))
 
             # --- Tier 2: Set plate ---
@@ -6117,7 +6338,11 @@ class ShotRunner:
                             front_path is not None and panel_path.resolve() == front_path.resolve()
                         )
                         if panel_path.is_file() and not same_as_primary:
-                            _append_face_ref(param, param, panel_path)
+                            _append_face_ref(
+                                param,
+                                param,
+                                resolve_conditioning_asset_path(self._project, panel_path),
+                            )
                             if name == "face":
                                 has_face_ref = True
 
@@ -6145,7 +6370,9 @@ class ShotRunner:
                             p_param, _, p_path = refs[lead_ref_idx]
                             refs[lead_ref_idx] = (p_param, "reference_face", p_path)
                         _append_face_ref(
-                            "reference_image_2", "reference_image", wardrobe_front_path
+                            "reference_image_2",
+                            "reference_image",
+                            resolve_conditioning_asset_path(self._project, wardrobe_front_path),
                         )
                 elif not has_face_ref:
                     face = reference.panel("face")
@@ -6155,7 +6382,11 @@ class ShotRunner:
                             front_path is not None and face_path.resolve() == front_path.resolve()
                         )
                         if not same_as_front and face_path.is_file():
-                            _append_face_ref("reference_image_2", "reference_face", face_path)
+                            _append_face_ref(
+                                "reference_image_2",
+                                "reference_face",
+                                resolve_conditioning_asset_path(self._project, face_path),
+                            )
 
             for idx, sec_ref, sec_path in secondary_bound:
                 face_param = f"reference_image_{idx}_face"
@@ -6177,7 +6408,11 @@ class ShotRunner:
                             sec_path is not None and sec_face_path.resolve() == sec_path.resolve()
                         )
                         if not same_as_primary and sec_face_path.is_file():
-                            _append_face_ref(face_param, face_param, sec_face_path)
+                            _append_face_ref(
+                                face_param,
+                                face_param,
+                                resolve_conditioning_asset_path(self._project, sec_face_path),
+                            )
         else:
             if not set_first:
                 _append_set_plate()
@@ -6332,7 +6567,11 @@ class ShotRunner:
                                 semantic_role = (
                                     "reference_image" if idx == 1 else f"reference_image_{idx}"
                                 )
-                                _append_ref(slot, semantic_role, cand)
+                                _append_ref(
+                                    slot,
+                                    semantic_role,
+                                    resolve_conditioning_asset_path(self._project, cand),
+                                )
                                 body_path = cand
                                 break
                 bound_char_bodies.append((idx, ref_set, body_path))
@@ -6377,7 +6616,11 @@ class ShotRunner:
                 face_path = self._project.path(face_rel)
                 same_as_body = body_path is not None and face_path.resolve() == body_path.resolve()
                 if face_path.is_file() and not same_as_body:
-                    _append_ref(face_param, face_param, face_path)
+                    _append_ref(
+                        face_param,
+                        face_param,
+                        resolve_conditioning_asset_path(self._project, face_path),
+                    )
 
         return template.order_reference_triples(refs), bound_prop_names
 
@@ -6536,6 +6779,7 @@ class ShotRunner:
                             kind,
                             effective_requires_audio=req_audio,
                             allow_audio_only=req_audio,
+                            static_pin_active=False,
                         )
                     ):
                         effective_override = prev.profile_id
@@ -6543,6 +6787,10 @@ class ShotRunner:
         draft = getattr(self, "_draft", False)
         style_ctx = self._style_tags_context()
         pin_active = kind is AssetKind.VIDEO and self._is_static_pin_active(shot)
+        if pin_active and effective_override is not None:
+            ov_prof = router.profiles.get(effective_override)
+            if ov_prof is None or "first_last_frame" not in ov_prof.capabilities.inputs:
+                pin_active = False
         if (
             kind is AssetKind.VIDEO
             and effective_override is None
@@ -7880,6 +8128,54 @@ class ShotRunner:
                 params["steps"] = max(current_steps, floor_steps)
             if template.bindings.single_pass_chain and template.accepts("skip_inline_upscale"):
                 params["skip_inline_upscale"] = True
+        if self._video_params_hook is not None:
+            try:
+                extra_params = self._video_params_hook(shot, template, dict(params))
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "video_params_hook failed for shot %s (%s); continuing with defaults.",
+                    shot.id,
+                    exc,
+                )
+                extra_params = None
+            if extra_params is not None and not isinstance(extra_params, Mapping):
+                log.warning(
+                    "video_params_hook for shot %s returned %s instead of Mapping; ignoring.",
+                    shot.id,
+                    type(extra_params).__name__,
+                )
+                extra_params = None
+            if extra_params:
+                for key, val in extra_params.items():
+                    if not isinstance(key, str) or not key:
+                        continue
+                    if (
+                        key in params
+                        or key in _RESERVED_VIDEO_PARAM_KEYS
+                        or key.startswith(_RESERVED_VIDEO_PARAM_PREFIXES)
+                    ):
+                        continue
+                    if not template.accepts(key) or val is None:
+                        continue
+                    if isinstance(val, float) and not math.isfinite(val):
+                        log.warning(
+                            "video_params_hook for shot %s emitted non-finite float %r for %r; "
+                            "ignoring.",
+                            shot.id,
+                            val,
+                            key,
+                        )
+                        continue
+                    if isinstance(val, bool) and _is_numeric_template_param(template, key):
+                        log.warning(
+                            "video_params_hook for shot %s emitted boolean %r for numeric "
+                            "parameter %r; ignoring.",
+                            shot.id,
+                            val,
+                            key,
+                        )
+                        continue
+                    params[key] = val
         self._run_comfy(
             template.render(params),
             template.bindings.output,
@@ -7887,6 +8183,67 @@ class ShotRunner:
             client=client,
             job_timeout=template.bindings.job_timeout,
         )
+
+    def _best_prior_video_for_mouth_composite(self, shot: Shot, current_num: int) -> Path | None:
+        """Select the strongest current-pass non-rescue video take on disk as upper-face base."""
+        best: tuple[float, int, Path] | None = None
+        for prev in shot.video._current_pass():
+            if prev.number == current_num or not prev.path or prev.error is not None:
+                continue
+            if prev.regressed or str(prev.profile_id or "").strip().lower() == "lipsync_rescue":
+                continue
+            if prev.qc and any(
+                c.status is CheckStatus.FAILED and c.name not in ("lipsync", "mouth_leak")
+                for c in prev.qc.checks
+            ):
+                continue
+            try:
+                resolved = self._project.path(prev.path)
+            except MVDError:
+                continue
+            if not resolved.is_file() or resolved.is_symlink():
+                continue
+            v_sc = [
+                c.score
+                for c in (prev.qc.checks if prev.qc else ())
+                if c.name.startswith("vision_") and c.score is not None and math.isfinite(c.score)
+            ]
+            rank = sum(v_sc) / len(v_sc) if v_sc else (prev.qc.score if prev.qc else 0.0)
+            if best is None or (rank, prev.number) > best[:2]:
+                best = (rank, prev.number, resolved)
+        return best[2] if best else None
+
+    def _maybe_apply_feathered_mouth_composite(
+        self, shot: Shot, attempt: Attempt, dest: Path, *, profile: ResolvedProfile | None = None
+    ) -> None:
+        """Apply opt-in feathered mouth/chin rescue compositing onto the best prior clip."""
+        if not getattr(
+            self._project.config.video, "lipsync_rescue_feathered_mouth_composite", False
+        ):
+            return
+        pid = (profile.profile_id if profile else (attempt.profile_id or "")).strip().lower()
+        if pid != "lipsync_rescue" or not dest.is_file():
+            return
+        base_path = self._best_prior_video_for_mouth_composite(shot, attempt.number)
+        if base_path is None:
+            return
+        from mvdirector.errors import DependencyMissing
+        from mvdirector.qc.mouth_composite import composite_lipsync_rescue_video
+
+        try:
+            res = composite_lipsync_rescue_video(base_path, dest, dest, preserve_audio_from=dest)
+            if not res.used_fallback_only and res.frames_composited > 0:
+                attempt.params["feathered_mouth_composite"] = True
+                attempt.params["feathered_mouth_composite_frames"] = res.frames_composited
+                log.info(
+                    "%s: feathered mouth composite (%d/%d frames) over %s",
+                    shot.id,
+                    res.frames_composited,
+                    res.frames_total,
+                    base_path.name,
+                )
+        except (DependencyMissing, MediaToolError, OSError, ValueError) as exc:
+            log.warning("%s: mouth composite failed (%s); keeping rescue clip.", shot.id, exc)
 
     def _with_audio(self, video_path: Path) -> Path:
         """``video_path``, or a cached copy of it with a silent audio track to upload instead."""
@@ -7997,11 +8354,14 @@ class ShotRunner:
                     if sec_path.is_file():
                         label = sec_char.name or sec_id or "performer"
                         extras.append((f"Character: {label}", sec_path))
-        active_props = (
-            list(prop_refs)
-            if prop_refs is not None
-            else self._prop_paths(shot, suppress_retry_conflicts=True)
-        )
+        if prop_refs is not None:
+            qc_by_name = dict(self._prop_paths(shot, for_qc=True, suppress_retry_conflicts=False))
+            active_props = [
+                (prop_name, qc_by_name.get(prop_name, prop_path))
+                for prop_name, prop_path in prop_refs
+            ]
+        else:
+            active_props = self._prop_paths(shot, for_qc=True, suppress_retry_conflicts=True)
         for prop_name, prop_path in active_props:
             extras.append((f"Prop: {prop_name}", prop_path))
         referenced = {name for name, _ in active_props}
@@ -8079,6 +8439,24 @@ class ShotRunner:
         else:
             expected_size = self._video_expected_size(profile)
         if kind is AssetKind.STILL:
+            still_extra_kw: dict[str, Any] = {}
+            if shot.type is ShotType.LIPSYNC:
+                has_compiled_onset = (
+                    compiled is not None and compiled.pre_onset_silence_seconds is not None
+                )
+                if not has_compiled_onset:
+                    pre_onset_sec, _ = self._shot_vocal_timing_context(shot)
+                    min_sil = (
+                        self._project.config.qc.image.lipsync_still_pre_onset_silence_min_seconds
+                    )
+                    if pre_onset_sec is not None and math.isfinite(pre_onset_sec):
+                        still_extra_kw["pre_onset_silence"] = pre_onset_sec >= min_sil
+                slice_rel = (shot.audio_slice.path or "").strip() if shot.audio_slice else ""
+                if slice_rel:
+                    with suppress(ConfigError):
+                        cand = self._project.path(slice_rel)
+                        if cand.is_file():
+                            still_extra_kw["audio_slice"] = cand
             with collect_call_telemetry() as llm_records:
                 try:
                     return self._gates.image.evaluate(
@@ -8090,12 +8468,16 @@ class ShotRunner:
                         extra_references=extra_references or None,
                         expected_size=expected_size,
                         compiled=compiled,
+                        **still_extra_kw,
                     )
                 finally:
                     self._record_qc_llm_spend(shot, kind, llm_records)
         tempo_bpm, genre_name = self._analysis_tempo_and_genre()
         profile_supports_camera_motion = (
             profile.capabilities.supports_camera_motion if profile is not None else True
+        )
+        profile_outputs_audio = (
+            bool(profile.capabilities.outputs_audio) if profile is not None else False
         )
         keep_vision: AbstractContextManager[Any] = (
             keep_vision_after_lipsync_failure()
@@ -8109,7 +8491,7 @@ class ShotRunner:
                     path,
                     shot,
                     self._manifest,
-                    self._ensure_audio_slice(shot, profile=profile),
+                    self._ensure_qc_audio_slice(shot, profile=profile),
                     identity,
                     reference_image=reference_image,
                     extra_references=extra_references or None,
@@ -8121,6 +8503,7 @@ class ShotRunner:
                     genre=genre_name,
                     supports_camera_motion=profile_supports_camera_motion,
                     compiled=compiled,
+                    outputs_audio=profile_outputs_audio,
                 )
             finally:
                 self._record_qc_llm_spend(shot, kind, llm_records)
@@ -8156,7 +8539,7 @@ class ShotRunner:
             log.warning("%s: skipping pre-escalation lip-sync tie-breaker (%s)", shot.id, reason)
             return prior_report
         try:
-            audio_slice = self._ensure_audio_slice(shot, profile=profile)
+            audio_slice = self._ensure_qc_audio_slice(shot, profile=profile)
         except (MediaToolError, ConfigError, OSError) as exc:
             log.debug("%s: tie-breaker skipped (audio slice unavailable: %s)", shot.id, exc)
             return prior_report
@@ -8270,6 +8653,23 @@ class ShotRunner:
             return None
         end_idx = min(len(frames), last_index + 1)
         return frames[max(0, end_idx - 4) : end_idx] or None
+
+    def _shot_vocal_timing_context(self, shot: Shot) -> tuple[float | None, bool | None]:
+        """Resolve ``(pre_onset_silence_seconds, sustained_vowel)`` for LIPSYNC shots."""
+        if shot.type is not ShotType.LIPSYNC:
+            return None, None
+        vd = shot.vocal_dynamics
+        pre_onset = vd.pre_onset_silence_seconds if vd is not None else None
+        if vd is not None and vd.pre_onset_silence_seconds is not None:
+            return pre_onset, vd.sustained_vowel
+        sustained: bool | None = True if (vd is not None and vd.sustained_vowel) else None
+        analysis = self._load_analysis_cached()
+        if analysis is not None:
+            if pre_onset is None:
+                pre_onset = compute_pre_onset_silence_seconds(shot, analysis)
+            if sustained is None:
+                sustained = shot_overlaps_vocal_sustain(shot, analysis)
+        return pre_onset, sustained
 
     def _analysis_tempo_and_genre(self) -> tuple[float | None, str | None]:
         """Return cached ``(tempo_bpm, genre)`` from ``analysis.json`` / ``music.genre``."""
@@ -8458,13 +8858,25 @@ class ShotRunner:
                     return True
         return False
 
+    @staticmethod
+    def _has_evaluated_failed_clip(shot: Shot, state: AssetState) -> bool:
+        """True when the current pass has at least one produced, QC-evaluated failed clip."""
+        after_fallback = shot.fallback_from is not None
+        return any(
+            a.number > state.strategy_reset_through
+            and a.error is None
+            and a.qc is not None
+            and not a.qc.passed
+            for a in state.pass_attempts(after_fallback=after_fallback)
+        )
+
     def _shot_failed_on_background_drift(self, shot: Shot, state: AssetState) -> bool:
         """True when the latest evaluated pass attempt failed purely on background drift."""
         after_fallback = shot.fallback_from is not None
         evaluated = [
             a
             for a in state.pass_attempts(after_fallback=after_fallback)
-            if a.error is None and a.qc is not None
+            if a.number > state.strategy_reset_through and a.error is None and a.qc is not None
         ]
         if not evaluated:
             return False
@@ -8480,7 +8892,7 @@ class ShotRunner:
         evaluated = [
             a
             for a in state.pass_attempts(after_fallback=after_fallback)
-            if a.error is None and a.qc is not None
+            if a.number > state.strategy_reset_through and a.error is None and a.qc is not None
         ]
         if not evaluated:
             return None
@@ -8508,13 +8920,13 @@ class ShotRunner:
                 return model_limit_info("complex_timing_or_prop_manipulation")
         return None
 
-    def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:
-        if self._conversion_lock_reason(shot) is not None:
+    def _can_fall_back_from_lipsync(self, shot: Shot, state: AssetState | None = None) -> bool:
+        video_state = shot.video if state is None else state
+        if self._conversion_lock_reason(shot) is not None or not self._has_evaluated_failed_clip(
+            shot, video_state
+        ):
             return False
-        wants_broll = (
-            self._project.config.retry.lipsync_fallback_mode == "broll"
-            or self._is_lead_vocal_lipsync_shot(shot)
-        )
+        wants_broll = self._project.config.retry.lipsync_fallback_mode == "broll"
         if wants_broll and self._can_become_cutaway(shot):
             return self._can_fall_back_to_broll(shot) and self._can_afford_fallback_conversion(
                 shot, prefer_broll=True
@@ -8556,10 +8968,7 @@ class ShotRunner:
             if best is not None
             else list(conversion_options)
         )
-        wants_broll = (
-            self._project.config.retry.lipsync_fallback_mode == "broll"
-            or self._is_lead_vocal_lipsync_shot(shot)
-        )
+        wants_broll = self._project.config.retry.lipsync_fallback_mode == "broll"
         if best is not None:
             recommended: RescueOption = "keep_best_take"
         elif wants_broll and "convert_to_cutaway" in options and self._cutaway_slot_available(shot):
@@ -8858,20 +9267,19 @@ class ShotRunner:
         *,
         client: ComfyClient | None = None,
     ) -> bool:
-        """Convert an exhausted singing shot to b-roll (or performance when non-lead-vocal)."""
+        """Convert an exhausted singing shot to b-roll or performance per fallback config."""
         if (
             not self._project.config.retry.lipsync_fallback
             or shot.type is not ShotType.LIPSYNC
+            or not self._has_evaluated_failed_clip(shot, state)
             or self._shot_failed_on_background_drift(shot, state)
-            or not self._can_fall_back_from_lipsync(shot)
+            or not self._can_fall_back_from_lipsync(shot, state)
         ):
             return False
-        prefer_broll = (
-            self._project.config.retry.lipsync_fallback_mode == "broll"
-            or self._is_lead_vocal_lipsync_shot(shot)
-        ) and self._can_become_cutaway(shot)
-        if prefer_broll:
-            if self._convert_lipsync_to_broll(shot, state, client=client):
+        if self._project.config.retry.lipsync_fallback_mode == "broll":
+            if self._can_become_cutaway(shot) and self._convert_lipsync_to_broll(
+                shot, state, client=client
+            ):
                 return True
             if self._project.config.planning.max_broll_share is not None:
                 return self._fall_back_to_performance(shot, state)
@@ -9409,13 +9817,10 @@ class ShotRunner:
                 merged.append([a, b])
         return [(round(a, 4), round(b, 4)) for a, b in merged if b - a >= 0.01]
 
-    def _ensure_audio_slice(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> Path:
-        """The shot's audio slice, cut again whenever its timing or its source audio changed.
-
-        A sidecar next to the slice records what it was cut from. A slice left over from an
-        earlier plan (other start and end), or from another mix, is not reused: it would feed
-        the lip-sync workflow and the lip-sync check audio from the wrong part of the song.
-        """
+    def _resolve_audio_slice_params(
+        self, shot: Shot, *, profile: ResolvedProfile | None = None
+    ) -> tuple[Path, Path | None, ConfigError | None, list[tuple[float, float]], float, float]:
+        """Resolve slice path, source audio, mute spans, VAE offset, and target duration."""
         path = self._project.path(shot.audio_slice.path)
         inputs, source = (
             self._project.config.inputs,
@@ -9442,13 +9847,12 @@ class ShotRunner:
             )
         chosen_rel = inputs.vocals if use_vocals else inputs.mix
         chosen_label = "vocals" if use_vocals else "mix"
+        source_path: Path | None = None
+        source_err: ConfigError | None = None
         try:
             source_path = self._project.input_path(chosen_rel, chosen_label)
-        except ConfigError:
-            if path.is_file():
-                return path  # the source audio is gone; keep the slice that was already cut
-            raise
-        source_stat = source_path.stat()
+        except ConfigError as exc:
+            source_err = exc
         mute_spans = [] if profile_audio_source == "mix" else self._effective_mute_spans(shot)
         if active_profile is not None:
             is_lipsync = (
@@ -9473,6 +9877,25 @@ class ShotRunner:
             )
             vae_offset = video_cfg.audio_vae_offset_seconds
         target_dur = round(gen_frames / max(gen_fps, 1), 6)
+        return path, source_path, source_err, mute_spans, float(vae_offset), target_dur
+
+    def _ensure_audio_slice(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> Path:
+        """The shot's audio slice, cut again whenever its timing or its source audio changed.
+
+        A sidecar next to the slice records what it was cut from. A slice left over from an
+        earlier plan (other start and end), or from another mix, is not reused: it would feed
+        the lip-sync workflow and the lip-sync check audio from the wrong part of the song.
+        """
+        path, source_path, source_err, mute_spans, vae_offset, target_dur = (
+            self._resolve_audio_slice_params(shot, profile=profile)
+        )
+        if source_path is None:
+            if path.is_file():
+                return path  # the source audio is gone; keep the slice that was already cut
+            assert source_err is not None
+            raise source_err
+        video_cfg = self._project.config.video
+        source_stat = source_path.stat()
         stamp: dict[str, Any] = {
             "source": source_path.name,
             "source_size": source_stat.st_size,
@@ -9516,6 +9939,61 @@ class ShotRunner:
                     media.mute_audio_spans(path, rel_mutes)
                 atomic_write(marker, json.dumps(stamp))
         return path
+
+    def _ensure_qc_audio_slice(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> Path:
+        """Unshifted master-timeline audio slice for video QC and sync-delay estimation.
+
+        Generation slices may be pre-shifted by ``audio_vae_offset_seconds`` so the workflow's
+        output lands on the master timeline. QC must evaluate clips against unshifted master
+        timing (``vae_offset_seconds=0.0``, ``mirror_pad=False``) so 0-lag clips measure 0.0s
+        rather than ``+vae_offset``. When ``abs(vae_offset) <= 1e-6``, reuses ``shot.audio_slice``
+        directly without extra I/O; otherwise caches a stamped ``<stem>.qc.wav`` sidecar.
+        """
+        path, source_path, source_err, mute_spans, vae_offset, _ = self._resolve_audio_slice_params(
+            shot, profile=profile
+        )
+        if abs(vae_offset) <= 1e-6:
+            return self._ensure_audio_slice(shot, profile=profile)
+        qc_path = path.with_name(f"{path.stem}.qc{path.suffix or '.wav'}")
+        if source_path is None:
+            if qc_path.is_file():
+                return qc_path
+            if path.is_file():
+                return path
+            assert source_err is not None
+            raise source_err
+        source_stat = source_path.stat()
+        stamp: dict[str, Any] = {
+            "source": source_path.name,
+            "source_size": source_stat.st_size,
+            "source_mtime_ns": source_stat.st_mtime_ns,
+            "start": round(shot.audio_slice.start, 4),
+            "end": round(shot.audio_slice.end, 4),
+            "vae_offset": 0.0,
+            "mirror_pad": False,
+        }
+        if mute_spans:
+            stamp["mute_spans"] = [list(span) for span in mute_spans]
+        marker = qc_path.with_name(f"{qc_path.name}.json")
+        with self._media_cache_lock:
+            if not qc_path.is_file() or _read_stamp(marker) != stamp:
+                media.prepare_audio_slice(
+                    source_path,
+                    qc_path,
+                    shot.audio_slice.start,
+                    shot.audio_slice.end,
+                    target_duration=None,
+                    vae_offset_seconds=0.0,
+                    mirror_pad=False,
+                )
+                if mute_spans:
+                    rel_mutes = [
+                        (a - shot.audio_slice.start, b - shot.audio_slice.start)
+                        for a, b in mute_spans
+                    ]
+                    media.mute_audio_spans(qc_path, rel_mutes)
+                atomic_write(marker, json.dumps(stamp))
+        return qc_path
 
     def _ensure_conditioning_audio(
         self, shot: Shot, *, profile: ResolvedProfile | None = None

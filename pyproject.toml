@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mvdirector"
-version = "2.8.0"
+version = "2.10.0"
 description = "Manifest-driven pipeline that plans, generates, quality-checks and assembles lip-synced music videos with ComfyUI."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -16,7 +16,9 @@ requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.6,<3",
     "pyyaml>=6.0,<7",
-    "numpy>=1.26,<3",
+    # <2.6 until a stable numba supports numpy 2.6: numba 0.68.1 caps numpy<2.6, and resolvers
+    # otherwise fall back to a numba pre-release that breaks `import librosa` (np.row_stack).
+    "numpy>=1.26,<2.6",
     "librosa>=0.10,<2",
     "soundfile>=0.12,<1",
     "httpx>=0.27,<1",
@@ -41,7 +43,7 @@ stems = ["demucs>=4.0,<5"]
 ui = ["streamlit>=1.33,<2"]
 # Core DSP, ITU-R BS.1770-4 loudness, MoSQITo psychoacoustics, and blind RT60 (permissive CPU).
 core-dsp = [
-    "numpy>=1.26,<3",
+    "numpy>=1.26,<2.6",
     "scipy>=1.11,<2",
     "soundfile>=0.12,<1",
     "soxr>=0.3",
@@ -70,6 +72,10 @@ dev = ["anthropic>=0.40,<3", "pytest>=8.0,<10", "pytest-xdist>=3.6,<4", "ruff>=0
 [project.scripts]
 mvd = "mvdirector.cli:app"
 mvdirector = "mvdirector.cli:app"
+
+[project.entry-points."mvdirector.post_assemble"]
+framing_overlays = "mvdirector.framing_post:framing_overlays_hook"
+device_transitions = "mvdirector.framing_post:device_transitions_hook"
 
 [project.urls]
 Homepage = "https://github.com/songfilm-ai/mvdirector"

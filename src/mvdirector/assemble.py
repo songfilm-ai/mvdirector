@@ -50,6 +50,7 @@ from mvdirector.planning.resolver import _infer_camera_move_from_text_optional
 from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc import dedup as dedup_mod
+from mvdirector.qc import lipsync as lipsync_mod
 from mvdirector.qc.color_drift import (
     ColorAffine,
     fit_color_drift_affine,
@@ -775,6 +776,16 @@ def source_frame_index(
     return idx
 
 
+def _attempt_sync_delay_is_trusted(video: Attempt) -> bool:
+    """True unless ``video.qc`` proves the recorded lag came only from raw mouth-vs-RMS tracking."""
+    if video.qc is None:
+        return True
+    sync_check = next((c for c in video.qc.checks if c.name == "lipsync"), None)
+    if sync_check is None:
+        return True
+    return lipsync_mod.is_trusted_sync_delay_metrics(sync_check.metrics)
+
+
 def clip_timing(
     shot: Shot, video: Attempt, still: Attempt | None, *, sync_delay_compensation: bool
 ) -> ClipTiming:
@@ -803,7 +814,11 @@ def clip_timing(
     if used_handoff:
         raw_offset = 0.0
     elif shot.type is ShotType.LIPSYNC:
-        raw_offset = video.sync_delay_seconds if sync_delay_compensation else 0.0
+        raw_offset = (
+            video.sync_delay_seconds
+            if (sync_delay_compensation and _attempt_sync_delay_is_trusted(video))
+            else 0.0
+        )
     else:
         raw_offset = video.optimal_in_offset
     if not math.isfinite(raw_offset):
@@ -1124,6 +1139,136 @@ def _apply_upscaled_sources(
     return resolved
 
 
+def _last_vocal_end_seconds(analysis: Analysis) -> float:
+    """Latest finite vocal/lyric/word timestamp in ``analysis`` (0.0 if instrumental)."""
+    word_spans = analysis.cut_features.word_spans if analysis.cut_features is not None else ()
+    vocal_ends = [
+        float(sp.end)
+        for sp in (*analysis.vocal_windows, *analysis.vocal_turns, *word_spans)
+        if math.isfinite(sp.start) and math.isfinite(sp.end) and sp.end > sp.start
+    ] + [
+        float(ln.end)
+        for ln in analysis.lyric_lines
+        if ln.start is not None
+        and ln.end is not None
+        and math.isfinite(ln.start)
+        and math.isfinite(ln.end)
+        and ln.end > ln.start
+        and ln.text.strip()
+    ]
+    return max(vocal_ends, default=0.0)
+
+
+def resolve_hit_aligned_end_seconds(
+    analysis: Analysis | None,
+    planned_duration: float,
+    *,
+    min_trim_seconds: float = 0.5,
+    vocal_tail_clearance: float = 0.35,
+) -> float | None:
+    """Resolve a hit-aligned ending timestamp for songs with a decaying non-vocal outro tail."""
+    if (
+        analysis is None
+        or analysis.cut_features is None
+        or analysis.cut_features.tail_start is None
+        or not math.isfinite(planned_duration)
+        or planned_duration <= 0.5
+    ):
+        return None
+    tail_start = float(analysis.cut_features.tail_start)
+    if not math.isfinite(tail_start) or tail_start <= 0.0 or tail_start >= planned_duration:
+        return None
+
+    last_vocal = _last_vocal_end_seconds(analysis)
+    min_safe = (last_vocal + max(0.0, vocal_tail_clearance)) if last_vocal > 0.0 else 0.0
+    if min_safe >= planned_duration - min_trim_seconds + 1e-6:
+        return None
+
+    cf = analysis.cut_features
+    floor_t = max(tail_start - 0.1, min_safe)
+    beats = [
+        (idx, float(b))
+        for idx, b in enumerate(analysis.beats)
+        if math.isfinite(b) and floor_t <= float(b) < planned_duration
+    ]
+    cadences = [float(c) for c in cf.cadences if math.isfinite(c)]
+    strong = [
+        b
+        for idx, b in beats
+        if (
+            idx < len(cf.beat_strength)
+            and math.isfinite(cf.beat_strength[idx])
+            and cf.beat_strength[idx] >= 0.35
+        )
+        or (
+            idx < len(cf.beat_crash)
+            and math.isfinite(cf.beat_crash[idx])
+            and cf.beat_crash[idx] >= 0.35
+        )
+        or any(abs(b - c) <= 0.15 for c in cadences)
+    ]
+    if strong:
+        target = max(strong)
+    else:
+        tail_beats = [b for _, b in beats if b >= max(tail_start, min_safe) - 1e-3]
+        target = tail_beats[0] if tail_beats else max(tail_start, min_safe)
+
+    target = max(target, min_safe)
+    if target < 0.5 or (planned_duration - target) < min_trim_seconds - 1e-6:
+        return None
+    return round(target, 4)
+
+
+def _apply_hit_aligned_ending(
+    active_plans: Sequence[ClipPlan],
+    analysis: Analysis | None,
+    timeline_rate: Fraction,
+    *,
+    enabled: bool = True,
+) -> tuple[list[ClipPlan], int]:
+    """Trim trailing dead outro frames to land cleanly on the song's final musical hit."""
+    plans = list(active_plans)
+    total_frames = sum(p.frames for p in plans)
+    if not enabled or not plans or analysis is None or total_frames <= 1:
+        return plans, 0
+    planned_dur = float(Fraction(total_frames, 1) / timeline_rate)
+    target_end = resolve_hit_aligned_end_seconds(analysis, planned_dur)
+    if target_end is None:
+        return plans, 0
+    target_frames = seconds_to_frames(target_end, timeline_rate)
+    if target_frames <= 0 or target_frames >= total_frames:
+        return plans, 0
+
+    min_tail_frames = max(2, round(0.25 * float(timeline_rate)))
+    last_vocal = _last_vocal_end_seconds(analysis)
+    min_safe = (last_vocal + 0.35) if last_vocal > 0.0 else 0.0
+    trimmed: list[ClipPlan] = []
+    remaining = target_frames
+    for plan in plans:
+        if remaining <= 0:
+            break
+        if plan.frames <= remaining:
+            trimmed.append(plan)
+            remaining -= plan.frames
+        else:
+            if trimmed and remaining < min_tail_frames:
+                prev_dur = float(Fraction(sum(p.frames for p in trimmed), 1) / timeline_rate)
+                if prev_dur >= max(0.5, min_safe):
+                    break
+            trimmed.append(replace(plan, frames=remaining))
+            break
+    trimmed_frames = total_frames - sum(p.frames for p in trimmed)
+    if not trimmed or trimmed_frames <= 0:
+        return plans, 0
+    log.info(
+        "Hit-aligned ending trimmed %d trailing outro frame(s) (%.2fs -> %.2fs)",
+        trimmed_frames,
+        planned_dur,
+        float(Fraction(sum(p.frames for p in trimmed), 1) / timeline_rate),
+    )
+    return trimmed, trimmed_frames
+
+
 def _apply_mix_tail_extension(
     active_plans: Sequence[ClipPlan],
     mix: Path | None,
@@ -1340,7 +1485,8 @@ def plan_upscale_windows(
         else None
     )
 
-    plans = plan_clips(project, manifest, force=True, draft=True)
+    base_plans = plan_clips(project, manifest, force=True, draft=True)
+    plans = list(base_plans)
     if _will_intercut(video_cfg, manifest, analysis):
         plans = intercut_plans(
             plans,
@@ -1350,13 +1496,26 @@ def plan_upscale_windows(
             anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
             fps_rate=timeline_rate,
         )
+    plans = apply_tail_cutaway_plans(
+        plans,
+        manifest,
+        fps_rate=timeline_rate,
+        cover_pool=base_plans,
+    )
     active_plans = [p for p in plans if p.frames > 0]
     mix_path: Path | None = None
     with suppress(ConfigError, OSError):
         candidate_mix = project.input_path(project.config.inputs.mix, "mix")
         if candidate_mix.is_file():
             mix_path = candidate_mix
-    active_plans, _, _ = _apply_mix_tail_extension(active_plans, mix_path, timeline_rate)
+    active_plans, hit_trimmed_frames = _apply_hit_aligned_ending(
+        active_plans,
+        analysis,
+        timeline_rate,
+        enabled=video_cfg.hit_aligned_ending,
+    )
+    if hit_trimmed_frames == 0:
+        active_plans, _, _ = _apply_mix_tail_extension(active_plans, mix_path, timeline_rate)
     overlaps = _compute_xfade_overlaps(
         active_plans,
         video_cfg,
@@ -2203,6 +2362,123 @@ def intercut_plans(
     return result
 
 
+_MIN_TAIL_CUTAWAY_KEEP_FRAMES = 6
+_MIN_TAIL_CUTAWAY_COVER_FRAMES = 6
+
+
+def _select_tail_cutaway_cover(
+    target: Shot, target_idx: int, tail_frames: int, manifest: Manifest, pool: Sequence[ClipPlan]
+) -> ClipPlan | None:
+    """Choose a B-roll/non-lipsync cover ``ClipPlan`` for ``target``'s trailing tail."""
+    shots_by_id = {s.id: (i, s) for i, s in enumerate(manifest.shots)}
+    by_shot: dict[str, ClipPlan] = {}
+    for c in pool:
+        k = c.source_shot_id or c.shot_id
+        if k not in by_shot and c.is_video and c.source and c.frames > 0:
+            by_shot[k] = c
+    explicit = (target.tail_cutaway_source_shot_id or "").strip()
+    if explicit:
+        return None if explicit == target.id else by_shot.get(explicit)
+    t_set = (target.setting or "").strip().casefold()
+    ranked: list[tuple[int, int, int, int, ClipPlan]] = []
+    for cid, cp in by_shot.items():
+        meta = shots_by_id.get(cid)
+        if cid == target.id or meta is None or meta[1].type is ShotType.LIPSYNC:
+            continue
+        c_idx, c_shot = meta
+        same_set = bool(t_set and (c_shot.setting or "").strip().casefold() == t_set)
+        ranked.append((
+            0 if c_shot.type is ShotType.BROLL else 1,
+            0 if cp.frames >= tail_frames else 1,
+            0 if same_set else 1,
+            abs(c_idx - target_idx),
+            cp,
+        ))  # fmt: skip
+    return min(ranked, key=lambda x: x[:4])[4] if ranked else None
+
+
+def apply_tail_cutaway_plans(
+    plans: list[ClipPlan],
+    manifest: Manifest,
+    *,
+    fps_rate: int | Fraction | None = None,
+    cover_pool: Sequence[ClipPlan] | None = None,
+) -> list[ClipPlan]:
+    """Apply opt-in early B-roll tail covers on shots with ``tail_cutaway_at_seconds`` set."""
+    cutaway_shots = {
+        s.id: (i, s) for i, s in enumerate(manifest.shots) if s.tail_cutaway_at_seconds is not None
+    }
+    if not cutaway_shots or not plans:
+        return list(plans)
+    rate = as_frame_rate(fps_rate) if fps_rate is not None else effective_frame_rate(manifest)
+    pool, used_ids = cover_pool if cover_pool is not None else plans, {p.shot_id for p in plans}
+
+    def _uid(base: str) -> str:
+        name, n = base, 2
+        while name in used_ids:
+            name, n = f"{base}_{n}", n + 1
+        used_ids.add(name)
+        return name
+
+    out: list[ClipPlan] = []
+    min_total = _MIN_TAIL_CUTAWAY_KEEP_FRAMES + _MIN_TAIL_CUTAWAY_COVER_FRAMES
+    for pos, plan in enumerate(plans):
+        meta = cutaway_shots.get(plan.shot_id) if plan.source_shot_id is None else None
+        next_cont = pos + 1 < len(plans) and plans[pos + 1].continuity is ContinuityMode.CONTINUE
+        if not meta or not plan.is_video or not plan.source or plan.frames < min_total or next_cont:
+            out.append(plan)
+            continue
+        shot_idx, shot = meta
+        cut_s = shot.tail_cutaway_at_seconds
+        cut_f = (
+            seconds_to_frames(cut_s, rate)
+            if (cut_s is not None and math.isfinite(cut_s) and cut_s > 0)
+            else 0
+        )
+        tail_f = plan.frames - cut_f
+        if cut_f < _MIN_TAIL_CUTAWAY_KEEP_FRAMES or tail_f < _MIN_TAIL_CUTAWAY_COVER_FRAMES:
+            out.append(plan)
+            continue
+        cover = _select_tail_cutaway_cover(shot, shot_idx, tail_f, manifest, pool)
+        if cover is None:
+            log.warning("Shot %s tail cutaway at %.2fs skipped: no B-roll cover.", shot.id, cut_s)
+            out.append(plan)
+            continue
+        off = round((cover.frames - tail_f) / float(rate), 4) if cover.frames >= 2 * tail_f else 0.0
+        head_id = _uid(f"{plan.shot_id}_head")
+        out.append(
+            replace(
+                plan,
+                shot_id=head_id,
+                frames=cut_f,
+                tail_handle=0.0,
+                has_end_frame=False,
+                source_shot_id=plan.shot_id,
+            )
+        )
+        rem_tail = cover.tail_handle + (cover.frames - tail_f) / float(rate) - off
+        tail_h = (
+            round(max(0.0, min(cover.tail_handle, rem_tail)), 4) if cover.frames > tail_f else 0.0
+        )  # noqa: E501
+        out.append(
+            replace(
+                cover,
+                shot_id=_uid(f"{plan.shot_id}_tail_cutaway"),
+                frames=tail_f,
+                head_handle=_truncate_seek_seconds(max(0.0, cover.head_handle + off)),
+                tail_handle=tail_h,
+                drop_first_frame=cover.drop_first_frame and off == 0.0,
+                continuity=ContinuityMode.CUT,
+                transition_in="cut",
+                source_shot_id=cover.source_shot_id or cover.shot_id,
+                section=plan.section,
+                intensity=plan.intensity,
+                has_end_frame=False,
+            )  # fmt: skip
+        )
+    return out
+
+
 def _truncate_seek_seconds(seconds: float) -> float:
     """Truncate a non-negative seek timestamp down to 0.1 ms precision.
 
@@ -2780,11 +3056,27 @@ def _measure_true_peak_dbtp(audio_path: Path, *, ffmpeg_threads: int | None = No
     return val if math.isfinite(val) else None
 
 
+def _audio_trim_fade_filter(trim_end_seconds: float | None) -> str | None:
+    """Build a click-free ``atrim`` + micro-``afade`` audio filter for hit-aligned ending cuts."""
+    if (
+        trim_end_seconds is None
+        or isinstance(trim_end_seconds, bool)
+        or not math.isfinite(trim_end_seconds)
+        or trim_end_seconds <= 0.05
+    ):
+        return None
+    end_s = float(trim_end_seconds)
+    fade_d = min(0.08, max(0.02, end_s * 0.2))
+    fade_st = max(0.0, end_s - fade_d)
+    return f"atrim=0:{end_s:.6f},afade=t=out:st={fade_st:.6f}:d={fade_d:.6f}"
+
+
 def _encode_aac_from_source(
     source_audio: Path,
     dst_m4a: Path,
     *,
     gain_db: float | None = None,
+    trim_end_seconds: float | None = None,
     ffmpeg_threads: int | None = None,
 ) -> Path:
     """Encode original PCM/master audio directly to AAC 320k with optional fixed linear gain."""
@@ -2806,8 +3098,13 @@ def _encode_aac_from_source(
         "-map_metadata",
         "-1",
     ]
+    af_parts: list[str] = []
     if gain_db is not None and math.isfinite(gain_db) and gain_db < 0.0:
-        cmd.extend(["-af", f"volume={gain_db:.3f}dB"])
+        af_parts.append(f"volume={gain_db:.3f}dB")
+    if trim_af := _audio_trim_fade_filter(trim_end_seconds):
+        af_parts.append(trim_af)
+    if af_parts:
+        cmd.extend(["-af", ",".join(af_parts)])
     cmd.extend([*thread_args, "-c:a", "aac", "-b:a", "320k", str(dst_m4a.resolve())])
     media.run(cmd)
     return dst_m4a
@@ -2819,6 +3116,7 @@ def _encode_guarded_aac(
     *,
     max_true_peak_dbtp: float = _TRUE_PEAK_CEILING_DBTP,
     target_dbtp: float = _TRUE_PEAK_TARGET_DBTP,
+    trim_end_seconds: float | None = None,
     ffmpeg_threads: int | None = None,
 ) -> Path:
     """Encode ``mux_audio`` to AAC 320k and keep post-encode true peak <= ``max_true_peak_dbtp``.
@@ -2828,19 +3126,28 @@ def _encode_guarded_aac(
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     thread_kw = {"ffmpeg_threads": ffmpeg_threads} if ffmpeg_threads is not None else {}
-    pass0 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass0.m4a", **thread_kw)
+
+    def _encode(dst: Path, *, gain_db: float | None = None) -> Path:
+        if trim_end_seconds is not None:
+            return _encode_aac_from_source(
+                mux_audio,
+                dst,
+                gain_db=gain_db,
+                trim_end_seconds=trim_end_seconds,
+                **thread_kw,
+            )
+        if gain_db is not None:
+            return _encode_aac_from_source(mux_audio, dst, gain_db=gain_db, **thread_kw)
+        return _encode_aac_from_source(mux_audio, dst, **thread_kw)
+
+    pass0 = _encode(work_dir / "mix_aac_pass0.m4a")
     tp0 = _measure_true_peak_dbtp(pass0, **thread_kw)
     if tp0 is None or tp0 <= max_true_peak_dbtp:
         return pass0
 
     # Pass 1 trim directly from original PCM source: -(tp0 - target_dbtp), e.g. +0.2 -> -1.4 dB
     gain1 = min(-0.1, -(tp0 - target_dbtp))
-    pass1 = _encode_aac_from_source(
-        mux_audio,
-        work_dir / "mix_aac_pass1.m4a",
-        gain_db=gain1,
-        **thread_kw,
-    )
+    pass1 = _encode(work_dir / "mix_aac_pass1.m4a", gain_db=gain1)
     tp1 = _measure_true_peak_dbtp(pass1, **thread_kw)
     if tp1 is None or tp1 <= max_true_peak_dbtp:
         if tp1 is None:
@@ -2861,12 +3168,7 @@ def _encode_guarded_aac(
     # Pass 2 bounded corrective trim (still from original PCM source)
     extra_trim = max(_TRUE_PEAK_PASS2_MIN_TRIM_DB, tp1 - target_dbtp)
     gain2 = gain1 - extra_trim
-    pass2 = _encode_aac_from_source(
-        mux_audio,
-        work_dir / "mix_aac_pass2.m4a",
-        gain_db=gain2,
-        **thread_kw,
-    )
+    pass2 = _encode(work_dir / "mix_aac_pass2.m4a", gain_db=gain2)
     tp2 = _measure_true_peak_dbtp(pass2, **thread_kw)
     if tp2 is not None and tp2 > max_true_peak_dbtp:
         log.warning(
@@ -2908,6 +3210,7 @@ class ResolvedAssemblyPlan:
     mix_path: Path | None
     analysis: Analysis | None
     assembly_tempo: float | None = None
+    hit_trimmed_frames: int = 0
 
 
 def resolve_assembly_plan(
@@ -2929,7 +3232,8 @@ def resolve_assembly_plan(
     refresh_reviews(manifest, project.config)
     # Build raw-source plans first so intercut_plans always sees identical clip geometry between
     # draft preview, pre-upscale window planning, and final upscaled assembly.
-    plans = plan_clips(project, manifest, force, draft=True)
+    base_plans = plan_clips(project, manifest, force, draft=True)
+    plans = list(base_plans)
     out_w, out_h = _resolve_output_size(
         project, draft=draft, width=width, height=height, plans=plans
     )
@@ -2970,6 +3274,12 @@ def resolve_assembly_plan(
                 before_count,
                 len(plans),
             )
+    plans = apply_tail_cutaway_plans(
+        plans,
+        manifest,
+        fps_rate=timeline_rate,
+        cover_pool=base_plans,
+    )
     mix: Path | None
     if require_mix:
         mix = project.input_path(project.config.inputs.mix, "mix")
@@ -2982,9 +3292,28 @@ def resolve_assembly_plan(
     active_plans = [p for p in plans if p.frames > 0]
     if not active_plans:
         raise MVDError("No shots with frames to assemble.")
-    active_plans, extra_tail_frames, mix_duration = _apply_mix_tail_extension(
-        active_plans, mix, timeline_rate
+    active_plans, hit_trimmed_frames = _apply_hit_aligned_ending(
+        active_plans,
+        resolved_analysis,
+        timeline_rate,
+        enabled=video_cfg.hit_aligned_ending,
     )
+    if hit_trimmed_frames > 0:
+        extra_tail_frames = 0
+        mix_duration = None
+        if mix is not None:
+            with suppress(MVDError, OSError, AttributeError):
+                mix_info = media.probe(mix) if mix.is_file() and mix.stat().st_size >= 64 else None
+                if (
+                    mix_info is not None
+                    and mix_info.duration > 0.0
+                    and math.isfinite(mix_info.duration)
+                ):
+                    mix_duration = mix_info.duration
+    else:
+        active_plans, extra_tail_frames, mix_duration = _apply_mix_tail_extension(
+            active_plans, mix, timeline_rate
+        )
     if not draft:
         active_plans = _apply_upscaled_sources(active_plans, project, manifest, timeline_rate)
     overlaps = _compute_xfade_overlaps(
@@ -3005,6 +3334,7 @@ def resolve_assembly_plan(
         mix_path=mix,
         analysis=resolved_analysis,
         assembly_tempo=assembly_tempo,
+        hit_trimmed_frames=hit_trimmed_frames,
     )
 
 
@@ -3516,7 +3846,8 @@ def assemble(
         os.close(fd_out)
         out_part = Path(out_tmp)
         final_video_dur = float(Fraction(sum(p.frames for p in active_plans), 1) / timeline_rate)
-        use_shortest = not (
+        hit_trimmed = resolved.hit_trimmed_frames > 0
+        use_shortest = hit_trimmed or not (
             extra_tail_frames > 0
             or (mix_duration is not None and abs(final_video_dur - mix_duration) <= 0.25)
         )
@@ -3524,8 +3855,15 @@ def assemble(
             audio_input = mux_audio
             audio_codec_args = ["-c:a", "aac", "-b:a", "320k"]
             if video_cfg.audio_true_peak_guard:
-                audio_input = _encode_guarded_aac(mux_audio, work, **thread_kw)
+                audio_input = _encode_guarded_aac(
+                    mux_audio,
+                    work,
+                    trim_end_seconds=final_video_dur if hit_trimmed else None,
+                    **thread_kw,
+                )
                 audio_codec_args = ["-c:a", "copy"]
+            elif hit_trimmed and (trim_af := _audio_trim_fade_filter(final_video_dur)):
+                audio_codec_args = ["-af", trim_af, "-c:a", "aac", "-b:a", "320k"]
             mux_cmd = [
                 "ffmpeg",
                 "-y",

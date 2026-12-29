@@ -499,3 +499,171 @@ def test_planner_strips_prose_axis_trespass_into_clean_shot_spec() -> None:
     assert _clean_spec_motion_action("Slow push-in. Static camera.") == (
         "Natural, subtle movement in frame."
     )
+
+
+def test_vocal_closeups_and_guidance_emit_zero_chin_collar_face_hand_prohibitions() -> None:
+    import re
+
+    from mvdirector.audio.genre import DIRECTING_SPECS
+    from mvdirector.models import MotionFacts, shot_prose_fingerprint, update_shot_spec
+    from mvdirector.planning import glitch_guard, planner, prompt_lint, prompt_repair
+    from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE
+
+    forbidden_re = re.compile(
+        r"\b(?:"
+        r"below[- ]?(?:the\s+)?(?:chin|collar)(?:\s+(?:height|level))?"
+        r"|no\s+hands?\s+(?:near|at|by|touching)\s+(?:the\s+)?(?:face|chin|collar|mouth)"
+        r"|hands?\s+(?:near|away\s+from)\s+(?:the\s+)?(?:face|chin|collar)"
+        r"|keep\s+hands?[^.;\n]{0,35}\b(?:chin|collar|face)\b"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    # 1. Compiled still and motion prompts across all canary genres/styles on vocal close-ups.
+    for track in CANARY_TRACKS:
+        manifest = build_canary_manifest(track, include_typed_fields=True)
+        for shot in manifest.shots:
+            if shot.type is not ShotType.LIPSYNC:
+                continue
+            for framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+                for hands_in_frame in (False, True):
+                    probe = shot.model_copy(deep=True)
+                    probe.framing = framing
+                    assert probe.spec is not None
+                    probe.spec.framing = framing
+                    probe.spec.face_visibility = FaceVisibilityMode.FRONTAL
+                    probe.spec.motion_facts = MotionFacts(
+                        prose_hash=shot_prose_fingerprint(
+                            probe.spec.still_scene, probe.spec.motion_action
+                        ),
+                        people_visible=True,
+                        action_zone="face",
+                        hands_in_frame=hands_in_frame,
+                        head_moves=False,
+                        rhythmic_gesture=False,
+                        travel="none",
+                        speaks=True,
+                    )
+                    resolved = resolve_shot_intent(manifest, probe, context=ResolveContext())
+                    still = render_still_prompt(resolved)
+                    motion = render_motion_prompt(resolved)
+                    assert not forbidden_re.search(still), f"{track.id} {shot.id} still: {still}"
+                    assert not forbidden_re.search(motion), f"{track.id} {shot.id} motion: {motion}"
+                    if hands_in_frame:
+                        assert "hands relaxed, out of frame" not in motion.lower()
+                    else:
+                        assert "hands relaxed, out of frame" in motion.lower()
+
+    # 2. Turnaround sheet prompts (grid, row, derived, state, seed) use affirmative posture cues.
+    base_manifest = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
+    for layout in ("grid", "row"):
+        for text in (
+            prompts.sheet_prompt(base_manifest, layout),
+            prompts.derived_sheet_prompt(base_manifest, layout),
+            prompts.state_sheet_prompt(
+                base_manifest, base_manifest.character.wardrobe[0].id, layout
+            ),
+            prompts.seed_sheet_prompt(base_manifest, layout, include_grid_back=False),
+        ):
+            assert not forbidden_re.search(text), f"{layout}: {text}"
+            assert "arms relaxed at sides, hands out of frame" in text.lower()
+
+    # 3. Genre directing specs carry zero chin/collar/face-hand prohibitions and avoid
+    # close-up lower-body/waist-prop lint clashes on lip-sync delivery guidance.
+    for genre_name, spec in DIRECTING_SPECS.items():
+        combined = f"{spec.performance_energy} {spec.lipsync_delivery}"
+        assert not forbidden_re.search(combined), f"{genre_name}: {combined}"
+        assert not _CLOSEUP_LOWER_BODY_STAGING_RE.search(spec.lipsync_delivery), genre_name
+        assert not prompt_lint._CLOSEUP_WAIST_PROP_RE.search(spec.lipsync_delivery), genre_name
+    assert "out of frame" in DIRECTING_SPECS["hiphop"].performance_energy.lower()
+    assert "hands relaxed at the sides out of frame" in (
+        DIRECTING_SPECS["hiphop"].lipsync_delivery.lower()
+    )
+
+    # 4. Glitch guard lipsync_mouth_obstruction rewrite guidance is strictly affirmative and
+    # must not instruct close-up rewrites to emit lower-body/waist-prop lint triggers.
+    mouth_rule = next(
+        r for r in glitch_guard.GLITCH_RULES if r.rule_id == "lipsync_mouth_obstruction"
+    )
+    assert not forbidden_re.search(mouth_rule.rewrite_guidance)
+    assert "hands relaxed at the sides out of frame" in mouth_rule.rewrite_guidance.lower()
+    assert not _CLOSEUP_LOWER_BODY_STAGING_RE.search(mouth_rule.rewrite_guidance)
+    assert not prompt_lint._CLOSEUP_WAIST_PROP_RE.search(mouth_rule.rewrite_guidance)
+
+    # 5. End-to-end Pass B repair accepts a close-up rewrite following mouth-obstruction guidance.
+    repair_manifest = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
+    repair_shot = next(s for s in repair_manifest.shots if s.type is ShotType.LIPSYNC)
+    update_shot_spec(
+        repair_shot,
+        framing=Framing.CLOSE_UP,
+        still_scene="Lead covers her mouth with one hand while turning away from the lens.",
+        motion_action="Lead sings into the beat.",
+    )
+    repair_manifest.shots = [repair_shot]
+
+    class _RewriteFollowingGuidanceLLM:
+        def complete_json(self, *, system: str, content: object, schema: Any, **kwargs: Any) -> Any:
+            del system, content, kwargs
+            return schema.model_validate(
+                {
+                    "shots": [
+                        {
+                            "id": repair_shot.id,
+                            "still_prompt": (
+                                "Lead faces the camera in a clear open portrait, "
+                                "hands relaxed at the sides out of frame."
+                            ),
+                            "motion_prompt": (
+                                "Lead sings directly to camera with hands relaxed at the sides "
+                                "out of frame."
+                            ),
+                        }
+                    ]
+                }
+            )
+
+    repair_report = prompt_repair.repair_manifest_prompts(
+        repair_manifest,
+        llm=_RewriteFollowingGuidanceLLM(),  # type: ignore[arg-type]
+        include_bible=False,
+        include_asset_prompts=False,
+    )
+    assert repair_report.pass_b_repaired_shot_ids == [repair_shot.id]
+    assert repair_report.pass_b_rolled_back_shot_ids == []
+
+    # 6. Rapid vocal delivery + hip-hop batch guidance uses affirmative lower-frame posture cues.
+    captured_prompts: list[str] = []
+
+    class _CaptureLLM:
+        def complete_json(self, *, system: str, content: list[dict[str, object]], schema, **kwargs):
+            del system, kwargs
+            captured_prompts.append(
+                "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+            )
+            return schema.model_validate({"shots": []})
+
+    rapid_manifest = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
+    rapid_shot = next(s for s in rapid_manifest.shots if s.type is ShotType.LIPSYNC)
+    rapid_shot.lyrics = (
+        "running through the static every millisecond spitting rhythm automatic tonight"
+    )
+    rapid_shot.end = rapid_shot.start + 3.0
+    planner._ask_for_batch(
+        rapid_manifest,
+        [rapid_shot],
+        0,
+        None,
+        None,
+        _CaptureLLM(),  # type: ignore[arg-type]
+        style_text="high-energy hiphop rap performance",
+    )
+    assert len(captured_prompts) == 1
+    batch_prompt = captured_prompts[0]
+    assert "RAPID VOCAL DELIVERY GUIDANCE" in batch_prompt
+    assert not forbidden_re.search(batch_prompt)
+    assert "hands relaxed at the sides out of frame" in batch_prompt.lower()
+    rapid_line = next(
+        line for line in batch_prompt.splitlines() if "RAPID VOCAL DELIVERY GUIDANCE" in line
+    )
+    assert not _CLOSEUP_LOWER_BODY_STAGING_RE.search(rapid_line)
+    assert not prompt_lint._CLOSEUP_WAIST_PROP_RE.search(rapid_line)

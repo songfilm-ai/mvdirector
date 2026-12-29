@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-28
+
+Minor release: audio-to-audio sync alignment, a Frame-1 lip-sync readiness check, background-cutout conditioning, viewer-retention pacing, lip-sync tail cutaways with an opt-in mouth-rescue composite, framing-device post hooks, a section lighting anchor, and expressive singing stills with a `video_params_hook`.
+
+### Added
+
+- **Audio-to-audio sync alignment** (`qc.lipsync.measure_audio_xcorr`, `media.extract_audio_mono`): for profiles that output their own audio, lip-sync QC cross-correlates the clip's embedded audio with the shot's audio slice (vocal-band GCC-PHAT with decoy checks, plus an envelope fallback for vocoder output). `sync_delay_seconds` now comes only from a trusted source: audio xcorr, then the neural sync scorer, else `0.0`. A raw mouth-vs-loudness lag never drives `sync_delay_compensation`, older manifests included (`is_trusted_sync_delay_metrics`). New metrics: `sync_delay_source`, `audio_xcorr_lag_seconds`, `audio_xcorr_confidence` (#285).
+- **Frame-1 lip-sync readiness check** (`lipsync_still_readiness`, `qc.image.lipsync_still_readiness_hard`, default `false`): flags `lipsync` stills whose singer's mouth is open before a vocal onset of at least `lipsync_still_pre_onset_silence_min_seconds` (`0.15`), above `lipsync_still_pre_onset_max_mouth_open` (`0.05`), or whose head yaw exceeds `lipsync_still_max_yaw_deg` (`28`). It's advisory until made hard. `VocalDynamics.pre_onset_silence_seconds` and `sustained_vowel` drive a closed-mouth Frame-1 cue and an open-vowel motion cue (#286).
+- **Background-cutout conditioning** (`generation.cutout`): a model-agnostic `BackgroundRemovalHook` protocol, neutral-grey compositing, a perimeter clutter detector, and contained derived cutouts at `<asset>/cutouts/<stem>_cutout.png`. Generation conditioning prefers the cutout, while display, provenance and QC keep the original. Each cutout records the SHA-256 of its source in the PNG, and the resolver uses it only while it matches the current source bytes, so a replaced reference never conditions through a stale cutout. `ComfyClient.node_supports_input` and friends feature-detect optional node inputs (#287).
+- **Lip-sync tail cutaway** (`Shot.tail_cutaway_at_seconds`, `Shot.tail_cutaway_source_shot_id`): when a caller sets them, assembly cuts to a B-roll cover at that shot-relative time. QC records `tail_cutaway_recommended_at_seconds` from the post-vocal tail score but never sets the fields itself. Also added: outer-lip mouth boxes (`mouth_box_*` metrics) and `extract_bilabial_phoneme_anchors()` for M/B/P closure and W lip-rounding reviewer anchors (English spelling rules) (#289).
+- **Opt-in feathered mouth-rescue composite** (`video.lipsync_rescue_feathered_mouth_composite`, default `false`): blends the lower face of a lip-sync rescue take onto the best prior take, with colour matching and an eye-line ceiling (#289).
+- **Framing-device post hooks** (`framing_overlays`, `device_transitions` on `mvdirector.post_assemble`): `clock`, `countdown` and `counter` timeline overlays rendered as alpha badges over the master, plus `grid_tile_flip`, `phone_swipe_up`, `crt_channel_snap` and `strip_scan_reveal` device transitions (`TimelineTransition.params`). Text is sanitized and rendered by Pillow, audio is stream-copied, and transitions split at the real cut even in clamped windows (#292).
+- **Section lighting anchor** (`lighting_anchor_image`): under `planning.section_continuity_lock`, a still receives the nearest earlier passed or approved still from the same contiguous section and setting as an environment and lighting reference. Flashbacks, `CONTINUE` handoffs, explicit anchors and `REPAIR_STILL` are skipped (#293).
+- **Expressive singing stills and `video_params_hook`**: `lipsync` stills get an upper-face expression clause matched to the delivery regime (belt, whisper, normal), keeping the mouth relaxed and excluding hidden or obscured faces, locked mouths, inserts, distant subjects and repairs. `api.generate(..., video_params_hook=...)` lets a caller add sampler inputs per shot. Existing and retry params always win, reserved structural and media keys are blocked, bad values are rejected, and a failing hook is logged and ignored (#294).
+
+### Changed
+
+- **Viewer-retention pacing** for lip-sync and narrative videos (visual videos exempt): planning puts a visible face on screen by 0:05 and on-camera singing by 0:10 when vocals start before then. It caps pre-chorus B-roll cutaways at 2.5 s and replaces the lingering outro hold with a cut on the final beat. A faceless opening shot may be promoted to a character shot unless `user_locked_type` is set (#288).
+- **`video.hit_aligned_ending`** (opt-in, default `false`): trims a decaying non-vocal outro to the song's final strong beat with a short fade. This shortens the song's own audio, so the master no longer matches the uploaded track's length (#288).
+- Static-check waivers for passing lip-sync now require that upper-face vitality checks didn't fail or alert (#286).
+
+### Fixed
+
+- **Fresh installs broke `import librosa`:** numpy 2.6.0 (released 2026-12-28) is newer than every stable numba, so resolvers paired it with a numba pre-release that calls the removed `np.row_stack`. `numpy` is now capped at `<2.6` until a stable numba supports it.
+
+## [2.9.0] - 2026-12-28
+
+Minor release: section-vocalist resolution with a post-plan vocalist validator, safer exhausted lip-sync fallback, budget-aware lip-sync run-breaking, affirmative hand-posture prompts, and an advisory default for the hand-crop gate.
+
+### Added
+
+- **`planning.planner.resolve_section_vocalists()`, `resolve_shot_singers()` and `validate_manifest_vocalists()`**: deterministic section-header vocalist resolution and an idempotent post-plan validator. It syncs `Shot.singers`, guards solo-verse spillover and expands unison/full-cast sections and finales to the active cast. Ensemble header cues are composed from words, not an enumerated phrase list (#284).
+
+### Changed
+
+- **`qc.image.hand_crop_hard` now defaults to `false`**: enabling `qc.image.hand_crop_check` runs `hand_anatomy_crop` as an advisory check until it is calibrated. Set `hand_crop_hard: true` to keep it a hard, repairable gate (#280).
+- Exhausted `lipsync` shots convert per `retry.lipsync_fallback_mode` only after a QC-evaluated failed clip in the current reset cycle. Lead-vocal shots no longer force `broll`, and advisory checks no longer feed retry prompt rewrites (#282).
+- `_thin_lipsync` run-breaking only runs while over budget and below `max_lipsync_share` 0.90. It stops once back within budget, never mouth-locks chorus/hook/drop landings or frontal close-ups, and keeps automatic mouth-locked inserts wide or three-quarter (#283).
+- Vocal close-up, turnaround-sheet, genre-directing, glitch-guard and rapid-vocal prompts replace chin/collar/face-hand prohibitions with affirmative lower-frame posture cues. The mouth-obstruction rewrite keeps a microphone low at chest height (#281).
+
 ## [2.8.0] - 2026-12-28
 
 Minor release: source-photo ground-truth identity audit for reference sheets and an FFmpeg thread cap for assembly.

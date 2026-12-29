@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import re
@@ -49,7 +50,13 @@ from mvdirector.qc.common import (
     vision_checks,
     vision_identity_check,
 )
-from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, MouthTracker
+from mvdirector.qc.faces import (
+    Face,
+    FaceAnalyzer,
+    IdentityReference,
+    MouthTracker,
+    derive_mouth_box_from_face_bbox,
+)
 from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, RemoteVideoQCResult
 from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
 from mvdirector.qc.tiebreaker import vision_kept_after_lipsync_failure
@@ -371,6 +378,96 @@ def upper_face_motion_median(
     return float(max(scores[:pool_limit]))
 
 
+_UPPER_FACE_VITALITY_CHECK_NAMES = frozenset(
+    {
+        "upper_face_vitality",
+        "upper_face_motion",
+        "brow_vitality",
+        "eye_brow_vitality",
+        "face_vitality",
+        "vitality",
+    }
+)
+_FROZEN_UPPER_FACE_FLAG_KEYS = ("advisory_alert", "upper_face_frozen", "frozen_upper_face")
+_UPPER_FACE_FLOOR_METRIC_PAIRS: tuple[tuple[str, str], ...] = (
+    ("upper_face_std", "upper_face_min_std"),
+    ("upper_face_vitality", "upper_face_vitality_min"),
+)
+_BROW_FLOOR_METRIC_PAIRS: tuple[tuple[str, str], ...] = (
+    ("brow_squint_std", "brow_squint_min_std"),
+    ("brow_std", "brow_min_std"),
+)
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _below_metric_floor(
+    metrics: dict[str, float], pairs: Sequence[tuple[str, str]]
+) -> tuple[float, float] | None:
+    for val_key, floor_key in pairs:
+        val, floor = _finite_number(metrics.get(val_key)), _finite_number(metrics.get(floor_key))
+        if val is not None and floor is not None and floor > 0.0 and val < floor:
+            return val, floor
+    return None
+
+
+def _upper_face_vitality_block_reason(checks: Sequence[CheckResult]) -> str | None:
+    """Return a concise block reason when any vitality check flags a frozen upper face."""
+    external_blink_alive = any(
+        c.name == "blink_rate"
+        and c.status is CheckStatus.PASSED
+        and (_finite_number(c.metrics.get("advisory_alert")) or 0.0) < 0.5
+        and (_finite_number(c.metrics.get("blink_count")) or 0.0) >= 1.0
+        for c in checks
+    )
+    for check in checks:
+        if check.status is CheckStatus.SKIPPED:
+            continue
+        m = check.metrics
+        if check.name in _UPPER_FACE_VITALITY_CHECK_NAMES:
+            if check.status is CheckStatus.FAILED:
+                return f"{check.name} failed"
+            if any((_finite_number(m.get(k)) or 0.0) >= 0.5 for k in _FROZEN_UPPER_FACE_FLAG_KEYS):
+                return f"{check.name} flagged frozen upper face"
+            if low := _below_metric_floor(m, _UPPER_FACE_FLOOR_METRIC_PAIRS):
+                return f"{check.name} below floor ({low[0]:.4f} < {low[1]:.4f})"
+            blink_val, blink_floor = (
+                _finite_number(m.get("eye_blink_std")),
+                _finite_number(m.get("eye_blink_min_std")),
+            )
+            blink_alive = external_blink_alive or (
+                blink_val is not None
+                and blink_floor is not None
+                and blink_floor > 0.0
+                and blink_val >= blink_floor
+            )
+            if not blink_alive and (brow_low := _below_metric_floor(m, _BROW_FLOOR_METRIC_PAIRS)):
+                return (
+                    f"{check.name} brow motion below floor ({brow_low[0]:.4f} < {brow_low[1]:.4f})"
+                )
+        elif check.name == "blink_rate":
+            flagged = check.status is CheckStatus.FAILED or (
+                (_finite_number(m.get("advisory_alert")) or 0.0) >= 0.5
+            )
+            blink_count = _finite_number(m.get("blink_count"))
+            unblinking = (blink_count is not None and blink_count <= 0.0) or (
+                "unblinking" in (check.detail or "").lower()
+            )
+            if flagged and unblinking:
+                return "blink_rate flagged unblinking stare"
+        elif any(
+            (_finite_number(m.get(k)) or 0.0) >= 0.5
+            for k in ("upper_face_frozen", "frozen_upper_face")
+        ):
+            return f"{check.name} flagged frozen upper face"
+    return None
+
+
 def _waive_static_for_passing_lipsync(
     checks: list[CheckResult],
     *,
@@ -381,22 +478,22 @@ def _waive_static_for_passing_lipsync(
 
     In a lip-sync close-up the background may be locked, keeping whole-frame motion near
     ``static_max_motion``. However, waiving blindly on mouth-only lip-sync correlation lets
-    "frozen statue / karaoke" takes pass where only the jaw moves. We therefore refuse the waiver
-    when:
-    1. An active ``upper_face_vitality`` plugin check failed, OR
+    "frozen statue / talking photograph" takes pass where only the jaw moves. We therefore refuse
+    the waiver when:
+    1. An active upper-face vitality plugin check failed or flagged a frozen upper face (including
+       advisory alerts and separated brow/blink vitality checks), OR
     2. The generic OSS ``upper_face_motion`` measurement sits below ``min_upper_face_motion``.
     """
     sync = next((c for c in checks if c.name == "lipsync"), None)
     if sync is None or sync.status is not CheckStatus.PASSED:
         return checks
-    vitality_failed = any(
-        c.name == "upper_face_vitality" and c.status is CheckStatus.FAILED for c in checks
+    vitality_reason = _upper_face_vitality_block_reason(checks)
+    motion_val = _finite_number(upper_face_motion)
+    floor_val = _finite_number(min_upper_face_motion)
+    eff_floor = (
+        floor_val if (floor_val is not None and floor_val >= 0.0) else _UPPER_FACE_DEFAULT_FLOOR
     )
-    upper_frozen = (
-        upper_face_motion is not None
-        and math.isfinite(upper_face_motion)
-        and upper_face_motion < min_upper_face_motion
-    )
+    upper_frozen = motion_val is not None and motion_val < eff_floor
     waived: list[CheckResult] = []
     for check in checks:
         if (
@@ -405,21 +502,18 @@ def _waive_static_for_passing_lipsync(
             and check.detail == _STATIC_DETAIL
         ):
             extra_metrics = dict(check.metrics)
-            if upper_face_motion is not None and math.isfinite(upper_face_motion):
-                extra_metrics["upper_face_motion"] = round(float(upper_face_motion), 5)
-                extra_metrics["upper_face_floor"] = round(float(min_upper_face_motion), 5)
-            if vitality_failed or upper_frozen:
-                if vitality_failed:
+            if motion_val is not None:
+                extra_metrics["upper_face_motion"] = round(motion_val, 5)
+                extra_metrics["upper_face_floor"] = round(eff_floor, 5)
+            if vitality_reason is not None or upper_frozen:
+                if vitality_reason is not None:
                     extra_metrics["vitality_blocked_waiver"] = 1.0
                 if upper_frozen:
                     extra_metrics["upper_face_blocked_waiver"] = 1.0
                 reason = (
-                    "upper_face_vitality failed"
-                    if vitality_failed
-                    else (
-                        f"upper face remained frozen ({upper_face_motion:.5f} < "
-                        f"{min_upper_face_motion:.5f})"
-                    )
+                    vitality_reason
+                    if vitality_reason is not None
+                    else f"upper face remained frozen ({motion_val:.5f} < {eff_floor:.5f})"
                 )
                 waived.append(
                     check.model_copy(
@@ -635,6 +729,22 @@ def _maybe_soften_marginal_video_spec(
         checks[spec_idx] = softened
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """True when ``fn`` accepts keyword argument ``name`` directly or via ``**kwargs``."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            p.name == name
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for p in params
+    )
+
+
 class VideoQC:
     def __init__(
         self,
@@ -701,6 +811,7 @@ class VideoQC:
         margin: float | None = None,
         effective_pass: float | None = None,
         compiled: CompiledAttempt | None = None,
+        outputs_audio: bool = False,
     ) -> RemoteVideoQCResult:
         """Run deterministic (non-vision) video QC checks and sample keyframes locally."""
         eff_compiled = compiled or compile_shot_for_qc(manifest, shot, kind=AssetKind.VIDEO)
@@ -800,6 +911,9 @@ class VideoQC:
                 pass_score=eff_pass,
                 tempo_bpm=tempo_bpm,
                 compiled=eff_compiled,
+                clip_path=path,
+                clip_has_audio=bool(getattr(info, "has_audio", False)),
+                outputs_audio=outputs_audio,
             )
         elif self._cfg.mouth_leak_enabled and shot.lock_mouth and shot.type.shows_singer:
             leak_check = self._mouth_leak_check(frames, shot, compiled=eff_compiled)
@@ -895,6 +1009,7 @@ class VideoQC:
         genre: str | None = None,
         supports_camera_motion: bool = True,
         compiled: CompiledAttempt | None = None,
+        outputs_audio: bool = False,
     ) -> QCReport:
         eff_compiled = compiled or compile_shot_for_qc(
             manifest,
@@ -907,6 +1022,11 @@ class VideoQC:
         effective_pass = min(1.0, self._qc.pass_score + margin)
         local_result: RemoteVideoQCResult | None = None
         if self._remote_local_qc is not None:
+            extra_remote = (
+                {"outputs_audio": outputs_audio}
+                if _accepts_kwarg(self._remote_local_qc.evaluate_video_local, "outputs_audio")
+                else {}
+            )
             local_result = self._remote_local_qc.evaluate_video_local(
                 path=path,
                 shot=shot,
@@ -932,6 +1052,7 @@ class VideoQC:
                 video_config=self._video,
                 qc_check_plugins=self._qc_check_plugins,
                 compiled=eff_compiled,
+                **extra_remote,
             )
         if local_result is None:
             reference = self._ensure_local_backends(reference)
@@ -950,6 +1071,7 @@ class VideoQC:
                 margin=margin,
                 effective_pass=effective_pass,
                 compiled=eff_compiled,
+                outputs_audio=outputs_audio,
             )
         checks = list(local_result.checks)
         if local_result.early_technical_fail:
@@ -1475,6 +1597,103 @@ class VideoQC:
             )
         ]
 
+    def _measure_clip_audio_xcorr(
+        self,
+        clip_path: Path | None,
+        clip_has_audio: bool,
+        ref_mono: np.ndarray,
+        sample_rate: int,
+        max_lag_seconds: float,
+    ) -> lipsync.AudioXcorrMeasurement | None:
+        """Cross-correlate a clip's embedded audio stream against the reference vocal slice."""
+        if (
+            clip_path is None
+            or not clip_has_audio
+            or sample_rate <= 0
+            or not math.isfinite(max_lag_seconds)
+            or max_lag_seconds <= 0.0
+        ):
+            return None
+        work_sr = sample_rate if 8000 <= sample_rate <= 48000 else 16000
+        ref_work = np.asarray(ref_mono, dtype=np.float64)
+        if work_sr != sample_rate:
+            try:
+                import librosa  # lazy: core dependency, only needed for exotic sample rates
+
+                ref_work = librosa.resample(
+                    ref_work, orig_sr=sample_rate, target_sr=work_sr
+                ).astype(np.float64)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Audio xcorr resample failed for %s: %s", clip_path, exc)
+                return None
+        ref_duration = len(ref_mono) / float(sample_rate)
+        max_dur = min(120.0, max(1.0, ref_duration + max_lag_seconds + 2.0))
+        try:
+            clip_mono, decoded_sr = media.extract_audio_mono(
+                clip_path, sample_rate=work_sr, max_duration=max_dur
+            )
+        except (MediaToolError, OSError, sf.LibsndfileError, ValueError) as exc:
+            log.debug("Skipping embedded-audio xcorr for %s: %s", clip_path, exc)
+            return None
+        if decoded_sr != work_sr:
+            return None
+        min_conf = max(
+            lipsync.DEFAULT_AUDIO_XCORR_MIN_CONFIDENCE,
+            float(self._cfg.lipsync_min_confidence),
+        )
+        return lipsync.measure_audio_xcorr(
+            clip_mono,
+            ref_work,
+            work_sr,
+            max_lag_seconds=max_lag_seconds,
+            min_confidence=min_conf,
+        )
+
+    def _apply_sync_delay_metrics(
+        self,
+        sync_metrics: dict[str, float],
+        *,
+        outputs_audio: bool,
+        clip_path: Path | None,
+        clip_has_audio: bool,
+        mono: np.ndarray,
+        sample_rate: int,
+        neural_result: lipsync.SyncMeasurement | None = None,
+        neural_lag_seconds: float = 0.0,
+        beats_decoys: bool = True,
+    ) -> None:
+        """Populate ``sync_delay_seconds``, ``sync_delay_source``, and audio-xcorr diagnostics."""
+        xcorr = (
+            self._measure_clip_audio_xcorr(
+                clip_path, clip_has_audio, mono, sample_rate, self._cfg.lipsync_max_lag_seconds
+            )
+            if outputs_audio
+            else None
+        )
+        if xcorr is not None:
+            sync_metrics["audio_xcorr_lag_seconds"] = round(xcorr.lag_seconds, 4)
+            sync_metrics["audio_xcorr_confidence"] = round(xcorr.confidence, 4)
+        if xcorr is not None and xcorr.accepted:
+            sync_metrics["sync_delay_seconds"] = round(xcorr.lag_seconds, 4)
+            sync_metrics["sync_delay_source"] = lipsync.SYNC_DELAY_SOURCE_AUDIO_XCORR
+            return
+        if neural_result is not None and self._lipsync_scorer is not None:
+            conf = neural_result.confidence
+            neural_ok = (
+                conf is not None
+                and math.isfinite(conf)
+                and conf > 0.0
+                and conf >= self._cfg.lipsync_min_confidence
+                and neural_result.correlation >= self._cfg.lipsync_bad
+                and beats_decoys
+            )
+            if neural_ok:
+                sync_metrics["sync_delay_seconds"] = neural_lag_seconds
+                sync_metrics["sync_delay_source"] = lipsync.SYNC_DELAY_SOURCE_NEURAL
+                return
+        sync_metrics["sync_delay_seconds"] = 0.0
+        sync_metrics["sync_delay_source"] = lipsync.SYNC_DELAY_SOURCE_NONE
+
     def _lipsync_checks(
         self,
         frames: list[np.ndarray],
@@ -1486,6 +1705,9 @@ class VideoQC:
         pass_score: float | None = None,
         tempo_bpm: float | None = None,
         compiled: CompiledAttempt | None = None,
+        clip_path: Path | None = None,
+        clip_has_audio: bool = False,
+        outputs_audio: bool = False,
     ) -> list[CheckResult]:
         names = ("face_presence", "lipsync")
         eff_framing = compiled.framing if compiled is not None else shot.framing
@@ -1494,7 +1716,7 @@ class VideoQC:
                 skipped(n, f"mouth too small to measure in a {eff_framing.value} shot")
                 for n in names
             ]
-        if self._lipsync_scorer is None and self._mouth is None:
+        if self._lipsync_scorer is None and self._mouth is None and not outputs_audio:
             return [skipped(n, "lip-sync scorer unavailable") for n in names]
 
         try:
@@ -1512,6 +1734,26 @@ class VideoQC:
             self._cfg.lipsync_min_active_vocal_ratio > 0.0
             and vocal_ratio < self._cfg.lipsync_min_active_vocal_ratio
         )
+        if self._lipsync_scorer is None and self._mouth is None:
+            sync_metrics_only: dict[str, float] = {}
+            self._apply_sync_delay_metrics(
+                sync_metrics_only,
+                outputs_audio=outputs_audio and not sparse_vocal,
+                clip_path=clip_path,
+                clip_has_audio=clip_has_audio,
+                mono=mono,
+                sample_rate=sample_rate,
+            )
+            return [
+                skipped("face_presence", "lip-sync scorer unavailable"),
+                CheckResult(
+                    name="lipsync",
+                    status=CheckStatus.SKIPPED,
+                    hard=False,
+                    detail="lip-sync scorer unavailable",
+                    metrics=sync_metrics_only,
+                ),
+            ]
 
         singing_count = len(manifest.singing_characters(shot))
         needed_singers = min(singing_count, 2) if singing_count >= 2 else 1
@@ -1662,28 +1904,95 @@ class VideoQC:
             in_sync = in_sync and beats_decoys
         if result.confidence is not None:
             sync_metrics["sync_confidence"] = round(result.confidence, 4)
-        # Compute recommended playback offset compensation (sync_delay_seconds) and viewer-visible
-        # face-fraction desync_risk (inspired by VisualFrisson/ComfyUI-OneShotMV &
-        # JavaDerek/music-video-pipeline).
-        conf_ok = result.confidence is None or result.confidence >= self._cfg.lipsync_min_confidence
-        if conf_ok and result.correlation >= self._cfg.lipsync_bad:
-            sync_metrics["sync_delay_seconds"] = lag_seconds
-        else:
-            sync_metrics["sync_delay_seconds"] = 0.0
+        # Compute recommended playback offset compensation (audio xcorr > neural sync scorer;
+        # raw visual mouth-opening vs. vocal-RMS lag never drives sync_delay_seconds).
+        self._apply_sync_delay_metrics(
+            sync_metrics,
+            outputs_audio=outputs_audio,
+            clip_path=clip_path,
+            clip_has_audio=clip_has_audio,
+            mono=mono,
+            sample_rate=sample_rate,
+            neural_result=result,
+            neural_lag_seconds=lag_seconds,
+            beats_decoys=beats_decoys,
+        )
+        face_mouth_boxes: list[tuple[float, float, float, float]] = []
         if self._faces is not None and frames:
-            sample_step = max(1, len(frames) // 5)
-            face_fracs = [
-                f[0].height_fraction for fr in frames[::sample_step] if (f := self._faces.faces(fr))
-            ]
+            step = max(1, len(frames) // 5)
+            face_fracs: list[float] = []
+            for fr in frames[::step]:
+                face_hits = self._faces.faces(fr)
+                if not face_hits:
+                    continue
+                face_fracs.append(face_hits[0].height_fraction)
+                if mbox := derive_mouth_box_from_face_bbox(
+                    face_hits[0].bbox, fr.shape[1], fr.shape[0]
+                ):
+                    face_mouth_boxes.append(mbox)
             if face_fracs:
                 med_face = float(np.median(face_fracs))
                 sync_metrics["median_face_fraction"] = round(med_face, 4)
-                visible_weight = (
+                vis_w = (
                     1.0
                     if med_face >= self._cfg.desync_face_fraction_min
                     else med_face / max(self._cfg.desync_face_fraction_min, 1e-6)
                 )
-                sync_metrics["desync_risk"] = round(abs(lag_seconds) * visible_weight, 4)
+                sync_metrics["desync_risk"] = round(abs(lag_seconds) * vis_w, 4)
+
+        # Resolve mouth track before reading last_mouth_box so it reflects this shot only.
+        tail_series: np.ndarray | None = None
+        mouth_ran = bool(mouth_tracks and mouth_tracks[0])
+        if mouth_ran:
+            tail_series = max(
+                mouth_tracks[0], key=lambda s: float(np.mean(~np.isnan(s))) if len(s) else -1.0
+            )
+        elif self._mouth is not None and frames:
+            try:
+                tail_series = self._mouth.track(frames)
+                mouth_ran = True
+            except Exception:  # noqa: BLE001
+                tail_series = None
+
+        tbox = getattr(self._mouth, "last_mouth_box", None) if mouth_ran else None
+        if isinstance(tbox, tuple) and len(tbox) == 4:
+            mouth_box: tuple[float, ...] | None = tbox
+        elif face_mouth_boxes:
+            mouth_box = tuple(
+                round(float(np.median([b[i] for b in face_mouth_boxes])), 4) for i in range(4)
+            )
+        else:
+            mouth_box = None
+        if mouth_box is not None:
+            for k, v in zip(
+                ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h"), mouth_box
+            ):  # noqa: E501
+                sync_metrics[k] = v
+
+        # Slice to played shot window [head_handle : head_handle + duration] (shot-relative).
+        tail_assessment = None
+        if tail_series is not None and len(tail_series) >= 6 and fps > 0:
+            head_idx = max(0, int(round(shot.audio_slice.head_handle * fps)))
+            win_end = min(
+                len(tail_series), len(envelope), head_idx + max(1, int(round(shot.duration * fps)))
+            )  # noqa: E501
+            if win_end - head_idx >= 6:
+                tail_assessment = lipsync.assess_lipsync_tail_quality(
+                    tail_series[head_idx:win_end],
+                    envelope[head_idx:win_end],
+                    fps,
+                    max_lag_frames=max(1, round(eff_max_lag * fps)),
+                    smooth_width=smooth_width,
+                    min_core_correlation=self._cfg.lipsync_min,
+                )
+        if tail_assessment is not None:
+            sync_metrics["vocal_core_correlation"] = tail_assessment.vocal_core_correlation
+            sync_metrics["post_vocal_tail_seconds"] = tail_assessment.tail_duration_seconds
+            sync_metrics["tail_mouth_drift"] = tail_assessment.tail_mouth_drift
+            if tail_assessment.tail_cutaway_recommended_at_seconds is not None:
+                sync_metrics["tail_cutaway_recommended_at_seconds"] = (
+                    tail_assessment.tail_cutaway_recommended_at_seconds
+                )
         if in_sync:
             sync_detail, sync_hint = "", None
         elif not beats_decoys and result.correlation >= self._cfg.lipsync_min:
@@ -1712,6 +2021,10 @@ class VideoQC:
                 "Keep the face frontal with the mouth unobstructed, and simplify body and "
                 "camera movement so the mouth can follow the vocal."
             )
+        if not in_sync and tail_assessment and tail_assessment.tail_cutaway_recommended_at_seconds:
+            cut_s = tail_assessment.tail_cutaway_recommended_at_seconds
+            suffix = f" (vocal core passed; consider early B-roll tail cutaway at {cut_s:.2f}s)"
+            sync_detail = f"{sync_detail}{suffix}" if sync_detail else suffix.strip()
         if in_sync:
             # A passing lip-sync check must score at least pass_score so its heavy weight cannot
             # drag an otherwise-passing clip below the overall pass mark and waste retry renders.
@@ -1734,7 +2047,7 @@ class VideoQC:
             hard=blocking,
             score=sync_score,
             detail=sync_detail,
-            fix_hint=sync_hint,
+            fix_hint=sync_hint if blocking else None,
             metrics=sync_metrics,
         )
         return [presence, sync]

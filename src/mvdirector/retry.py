@@ -447,15 +447,10 @@ _LIPSYNC_TRACKING_RE = re.compile(
     r"face\s+not\s+tracked|no\s+face\s+detected)\b",
     re.IGNORECASE,
 )
-_CANONICAL_DRIFT_TERMS: tuple[str, ...] = (
-    "camera drift",
-    "framing drift",
-    "scale drift",
-    "unintended zoom",
-    "unintended pan",
-    "camera drifted",
-    "camera wandered",
-)
+_CANONICAL_DRIFT_TERMS = (
+    "camera drift", "framing drift", "scale drift", "unintended zoom",
+    "unintended pan", "camera drifted", "camera wandered",
+)  # fmt: skip
 
 
 def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
@@ -470,9 +465,9 @@ def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
         if c.name not in ("vision_spec", "vision_artifacts", "temporal"):
             continue
         low = f"{c.detail or ''} {c.fix_hint or ''}".lower()
-        if "remained static" in low or "stayed static" in low:
-            continue
-        if any(term in low for term in _CANONICAL_DRIFT_TERMS):
+        if "remained static" not in low and "stayed static" not in low and any(
+            t in low for t in _CANONICAL_DRIFT_TERMS
+        ):  # fmt: skip
             return True
     return False
 
@@ -484,13 +479,13 @@ def is_visual_motion_failure(qc: QCReport | None) -> bool:
     hard = [c for c in qc.failed_checks if c.hard and not is_vision_unverified_check(c)]
     if not hard:
         return False
-    if classify_video_lipsync_failure(qc) == "lipsync_tracking":
-        return any(
-            c.name not in ("lipsync", "face_present")
-            and not _LIPSYNC_TRACKING_RE.search(f"{c.detail or ''} {c.fix_hint or ''}")
-            for c in hard
-        )
-    return True
+    if classify_video_lipsync_failure(qc) != "lipsync_tracking":
+        return True
+    return any(
+        c.name not in ("lipsync", "face_present")
+        and not _LIPSYNC_TRACKING_RE.search(f"{c.detail or ''} {c.fix_hint or ''}")
+        for c in hard
+    )
 
 
 def max_static_pinned_shots(total_shots: int, max_share: float = 0.20) -> int:
@@ -538,28 +533,45 @@ def evaluate_flf2v_static_pin(
     return True, "ok"
 
 
+def _trailing_visual_failed_run(cycle_prior: Sequence[Attempt]) -> int:
+    """Trailing visual/motion failed attempts since last pass, profile change, or rewrite."""
+    run, profile = 0, None
+    for a in reversed(cycle_prior):
+        if a.error is not None or _only_vision_unverified_failures(a):
+            continue
+        if a.qc is None or a.qc.passed or not is_visual_motion_failure(a.qc):
+            break
+        if profile is None:
+            profile = a.profile_id
+        elif a.profile_id != profile:
+            break
+        if a.strategy is RetryStrategy.REWRITE_PROMPT:
+            break
+        run += 1
+    return run
+
+
 def is_complex_timing_or_prop_motion(shot: Shot) -> tuple[bool, str | None]:
     """Detect multi-actor timing or fine-motor prop manipulation from structured shot facts."""
     sp = shot.spec
-    raw_still = shot.still.prompt_override or (sp.still_scene if sp else "") or shot.still_prompt
-    raw_motion = (
-        shot.video.prompt_override or (sp.motion_action if sp else "") or shot.motion_prompt
-    )
+    raw_s = shot.still.prompt_override or (sp.still_scene if sp else "") or shot.still_prompt
+    raw_m = shot.video.prompt_override or (sp.motion_action if sp else "") or shot.motion_prompt
     facts = current_motion_facts(
-        sp,
-        still_scene=(raw_still or "").strip(),
-        motion_action=(raw_motion or "").strip(),
+        sp, still_scene=(raw_s or "").strip(), motion_action=(raw_m or "").strip()
     )
     if facts is not None and facts.complex_prop_or_timing is not None:
-        if facts.complex_prop_or_timing:
-            return True, "complex_timing_or_prop_manipulation"
+        return (
+            (True, "complex_timing_or_prop_manipulation")
+            if facts.complex_prop_or_timing
+            else (False, None)
+        )
+    if shot.type is ShotType.BROLL:
         return False, None
-    hands = bool(facts is not None and facts.hands_in_frame)
-    char_count = len([c for c in shot.characters if c and c.strip()])
-    prop_count = len([p for p in shot.props if p and p.strip()])
-    if char_count >= 2 and (prop_count >= 1 or hands):
+    chars = sum(1 for c in shot.characters if c and c.strip())
+    props = sum(1 for p in shot.props if p and p.strip())
+    if chars >= 2 and props >= 1:
         return True, "multi_actor_timing"
-    if prop_count >= 2 and hands:
+    if props >= 2 and bool(facts is not None and facts.hands_in_frame):
         return True, "complex_prop_manipulation"
     return False, None
 
@@ -618,6 +630,22 @@ def classify_video_lipsync_failure(
 def is_vision_unverified_check(check: CheckResult) -> bool:
     """True when a vision check failed only because the vision model could not verify the asset."""
     return check.metrics.get("vision_unverified", 0.0) >= 0.5
+
+
+def is_advisory_check(check: CheckResult) -> bool:
+    """True when a non-hard check is purely advisory and never blocks passing."""
+    if check.hard:
+        return False
+    if check.name == "lipsync":
+        return True
+    return (
+        check.score is None
+        or isinstance(check.score, bool)
+        or not math.isfinite(check.score)
+        or isinstance(check.weight, bool)
+        or not math.isfinite(check.weight)
+        or check.weight <= 0.0
+    )
 
 
 def is_vision_unretryable_failure(qc: QCReport | None) -> bool:
@@ -1110,7 +1138,7 @@ def is_conditioning_or_structural_failure(qc: QCReport | None, kind: AssetKind) 
     if kind is AssetKind.VIDEO and is_background_drift_failure(qc):
         return True
     for check in qc.failed_checks:
-        if is_vision_unverified_check(check):
+        if is_vision_unverified_check(check) or is_advisory_check(check):
             continue
         if check.metrics.get("conditioning_defect", 0.0) >= 0.5:
             return True
@@ -1128,6 +1156,7 @@ _PROMPT_FAILURE_CHECKS = frozenset(
         "face_present",
         "face_presence",
         "lipsync",
+        "lipsync_still_readiness",
         "motion_smoothness",
         "color_exposure_drift",
         "mouth_leak",
@@ -1137,7 +1166,9 @@ _PROMPT_FAILURE_CHECKS = frozenset(
 
 def _is_prompt_failure_check(check: CheckResult) -> bool:
     """True when a failed check is best fixed by rewriting the prompt before new seeds."""
-    if is_vision_unverified_check(check):
+    if is_vision_unverified_check(check) or is_advisory_check(check):
+        return False
+    if not check.hard and check.weight <= 0.0:
         return False
     if check.name in _PROMPT_FAILURE_CHECKS:
         return True
@@ -1443,17 +1474,19 @@ class RetryPolicy:
             and sum(shot.field_edit_counts.values()) < self._config.max_qc_retries_per_shot
         ):
             identical_run = _identical_failed_prompt_run(cycle_prior)
-            complex_motion, complex_kind = is_complex_timing_or_prop_motion(shot)
-            visual_failed_tries = sum(
-                1 for a in cycle_prior if not a.error and is_visual_motion_failure(a.qc)
+            complex_motion, complex_kind = (
+                is_complex_timing_or_prop_motion(shot)
+                if self._config.complex_motion_redesign
+                else (False, None)
             )
+            visual_streak = _trailing_visual_failed_run(cycle_prior) if complex_motion else 0
             identical_hit = identical_limit is not None and identical_run >= identical_limit
-            complex_hit = complex_motion and visual_failed_tries >= 2
+            complex_hit = complex_motion and visual_streak >= 2
             if identical_hit or complex_hit:
                 log.info(
                     "%s video: escalating after %d failed attempt(s) (%s) to structural simplify",
                     shot.id,
-                    max(identical_run, visual_failed_tries) if complex_hit else identical_run,
+                    max(identical_run, visual_streak) if complex_hit else identical_run,
                     complex_kind if complex_hit else "identical_prompt",
                 )
                 return AttemptPlan(
@@ -1941,16 +1974,17 @@ class RetryPolicy:
             if a.number > state.strategy_reset_through
         ]
         last_report = next((a.qc for a in reversed(prior) if a.qc is not None), None)
-        issues = (
+        actionable_checks = (
             [
-                f"{c.name}: {c.detail}" if c.detail else c.name
+                c
                 for c in last_report.failed_checks
-                if not is_vision_unverified_check(c)
+                if not is_vision_unverified_check(c) and not is_advisory_check(c)
             ]
             if last_report
             else []
         )
-        hints = list(last_report.fix_hints) if last_report else []
+        issues = [f"{c.name}: {c.detail}" if c.detail else c.name for c in actionable_checks]
+        hints = [c.fix_hint.strip() for c in actionable_checks if c.fix_hint and c.fix_hint.strip()]
         if _has_actionable_director_note(state.director_note):
             assert state.director_note is not None
             hints = [state.director_note.strip(), *hints]

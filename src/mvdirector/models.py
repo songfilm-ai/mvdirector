@@ -1154,7 +1154,7 @@ class CutFeatures(StrictModel):
         default=None,
         ge=0.0,
         allow_inf_nan=False,
-        description="Start of the outro's final decaying energy tail, held as one uncut shot.",
+        description="Start of the outro's final decaying energy tail.",
     )
     word_spans: list[TimeSpan] = Field(
         default_factory=list,
@@ -1670,6 +1670,20 @@ class MotionFacts(StrictModel):
     def describes(self, still_scene: str, motion_action: str) -> bool:
         """True when these facts were reported for exactly this prose."""
         return self.prose_hash == shot_prose_fingerprint(still_scene, motion_action)
+
+
+class PromptAuditFinding(StrictModel):
+    """Persisted structured finding from LLM-as-parser composed-prompt audit."""
+
+    code: str = Field(description="Finding rule code (e.g. 'multi_spinner_scene').")
+    detail: str = Field(description="Concise description of the audited prompt issue.")
+    snippet: str = Field(default="", description="Verbatim matched prompt excerpt.")
+    severity: Literal["high", "medium", "low"] = Field(
+        default="medium", description="Advisory severity level."
+    )
+    prose_hash: str = Field(
+        default="", description="shot_prose_fingerprint() of the audited shot prose."
+    )
 
 
 class ShotSpec(StrictModel):
@@ -2800,16 +2814,42 @@ class VocalDynamics(StrictModel):
     breath_intake: bool = False
     vulnerability_peak: bool = False
     intensity: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
+    pre_onset_silence_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Leading silent duration (seconds) at the start of audio_slice before the first "
+            "unmuted vocal onset (None when unmeasured; 0.0 when vocals are active at Frame 1)."
+        ),
+    )
+    sustained_vowel: bool = Field(
+        default=False,
+        description=(
+            "True when this shot overlaps a sustained held vocal note in Analysis.vocal_sustains."
+        ),
+    )
 
-    @field_validator("intensity", mode="before")
+    @field_validator("intensity", "pre_onset_silence_seconds", mode="before")
     @classmethod
     def _no_bool_intensity(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None and info.field_name == "pre_onset_silence_seconds":
+            return None
         return _reject_bool_number(value, info)
 
-    @field_validator("breath_intake", "vulnerability_peak", mode="before")
+    @field_validator("breath_intake", "vulnerability_peak", "sustained_vowel", mode="before")
     @classmethod
     def _strict_bool_flags(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_non_bool(value, info)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.pre_onset_silence_seconds is None:
+            data.pop("pre_onset_silence_seconds", None)
+        if not self.sustained_vowel:
+            data.pop("sustained_vowel", None)
+        return data
 
 
 class Shot(StrictModel):
@@ -3166,6 +3206,22 @@ class Shot(StrictModel):
             "downstream 4-corner planar post-production compositing."
         ),
     )
+    tail_cutaway_at_seconds: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional opt-in clip-relative cutaway timestamp (seconds from shot start) where "
+            "assembly covers a trailing post-vocal tail with a B-roll shot."
+        ),
+    )
+    tail_cutaway_source_shot_id: str | None = Field(
+        default=None,
+        description=(
+            "Optional explicit B-roll/non-lipsync shot id used to cover the trailing tail after "
+            "tail_cutaway_at_seconds; when null, assembly picks the nearest eligible B-roll clip."
+        ),
+    )
     audio_slice: AudioSlice
     num_frames: int = Field(ge=0)
     still: AssetState = Field(default_factory=AssetState)
@@ -3207,6 +3263,10 @@ class Shot(StrictModel):
         default_factory=list,
         description="History of applied structural QC field-edit fingerprints to prevent cycles.",
     )
+    prompt_audit_findings: list[PromptAuditFinding] = Field(
+        default_factory=list,
+        description="Persisted composed-prompt audit findings and advisories for this shot.",
+    )
     qc_retry_cost_usd: float = Field(
         default=0.0,
         ge=0.0,
@@ -3221,6 +3281,7 @@ class Shot(StrictModel):
         "motion_speed",
         "driving_video_bpm",
         "driving_video_beat_offset",
+        "tail_cutaway_at_seconds",
         mode="before",
     )
     @classmethod
@@ -3228,6 +3289,16 @@ class Shot(StrictModel):
         if isinstance(value, bool):
             raise ValueError(f"{info.field_name} must be a number, not a boolean.")
         return value
+
+    @field_validator("tail_cutaway_source_shot_id")
+    @classmethod
+    def _check_tail_cutaway_source_shot_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_safe_id(cleaned, "tail_cutaway_source_shot_id")
 
     @field_validator("coverage_group")
     @classmethod
@@ -3366,6 +3437,8 @@ class Shot(StrictModel):
             "raw_override",
             "vocal_dynamics",
             "composited_surface",
+            "tail_cutaway_at_seconds",
+            "tail_cutaway_source_shot_id",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
@@ -3379,12 +3452,15 @@ class Shot(StrictModel):
             data.pop("anchor_asset_ids", None)
         if not data.get("prop_states"):
             data.pop("prop_states", None)
+        if not data.get("prompt_audit_findings"):
+            data.pop("prompt_audit_findings", None)
         for key in (
             "requires_audio_input",
             "requires_multi_image_ref",
             "requires_first_last_frame",
             "requires_layout_sketch",
             "user_locked_type",
+            "flf2v_static_pin",
         ):
             if not data.get(key):
                 data.pop(key, None)

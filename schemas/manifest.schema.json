@@ -1198,6 +1198,51 @@
       "title": "ProjectMode",
       "type": "string"
     },
+    "PromptAuditFinding": {
+      "additionalProperties": false,
+      "description": "Persisted structured finding from LLM-as-parser composed-prompt audit.",
+      "properties": {
+        "code": {
+          "description": "Finding rule code (e.g. 'multi_spinner_scene').",
+          "title": "Code",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Concise description of the audited prompt issue.",
+          "title": "Detail",
+          "type": "string"
+        },
+        "snippet": {
+          "default": "",
+          "description": "Verbatim matched prompt excerpt.",
+          "title": "Snippet",
+          "type": "string"
+        },
+        "severity": {
+          "default": "medium",
+          "description": "Advisory severity level.",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Severity",
+          "type": "string"
+        },
+        "prose_hash": {
+          "default": "",
+          "description": "shot_prose_fingerprint() of the audited shot prose.",
+          "title": "Prose Hash",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "detail"
+      ],
+      "title": "PromptAuditFinding",
+      "type": "object"
+    },
     "PropDesign": {
       "additionalProperties": false,
       "properties": {
@@ -2691,6 +2736,33 @@
           "description": "Reserve a visible screen, mirror, or sign surface as cleanly blank/neutral for downstream 4-corner planar post-production compositing.",
           "title": "Composited Surface"
         },
+        "tail_cutaway_at_seconds": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional opt-in clip-relative cutaway timestamp (seconds from shot start) where assembly covers a trailing post-vocal tail with a B-roll shot.",
+          "title": "Tail Cutaway At Seconds"
+        },
+        "tail_cutaway_source_shot_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional explicit B-roll/non-lipsync shot id used to cover the trailing tail after tail_cutaway_at_seconds; when null, assembly picks the nearest eligible B-roll clip.",
+          "title": "Tail Cutaway Source Shot Id"
+        },
         "audio_slice": {
           "$ref": "#/$defs/AudioSlice"
         },
@@ -2760,6 +2832,14 @@
             "type": "string"
           },
           "title": "Applied Edit Fingerprints",
+          "type": "array"
+        },
+        "prompt_audit_findings": {
+          "description": "Persisted composed-prompt audit findings and advisories for this shot.",
+          "items": {
+            "$ref": "#/$defs/PromptAuditFinding"
+          },
+          "title": "Prompt Audit Findings",
           "type": "array"
         },
         "qc_retry_cost_usd": {
@@ -3444,6 +3524,26 @@
           "minimum": 0.0,
           "title": "Intensity",
           "type": "number"
+        },
+        "pre_onset_silence_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Leading silent duration (seconds) at the start of audio_slice before the first unmuted vocal onset (None when unmeasured; 0.0 when vocals are active at Frame 1).",
+          "title": "Pre Onset Silence Seconds"
+        },
+        "sustained_vowel": {
+          "default": false,
+          "description": "True when this shot overlaps a sustained held vocal note in Analysis.vocal_sustains.",
+          "title": "Sustained Vowel",
+          "type": "boolean"
         }
       },
       "title": "VocalDynamics",

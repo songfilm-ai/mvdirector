@@ -1215,7 +1215,7 @@ def hand_crop_check(
     hand_boxes: Sequence[HandBox],
     *,
     stylized: bool = False,
-    hard: bool = True,
+    hard: bool = False,
     hard_min: float = 0.60,
     min_box_px: int = 32,
     max_crops: int = 4,
