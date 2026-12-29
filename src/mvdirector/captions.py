@@ -17,12 +17,15 @@ import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from mvdirector.audio import lyrics as lyrics_mod
 from mvdirector.errors import ConfigError, MVDError
 from mvdirector.models import Analysis, LyricLine, Manifest
 from mvdirector.store import atomic_write
+
+if TYPE_CHECKING:
+    from mvdirector.project import Project
 
 DEFAULT_MAX_CHARS_PER_LINE = 42
 DEFAULT_MAX_LINES = 2
@@ -34,17 +37,14 @@ VALID_CAPTION_FORMATS: frozenset[str] = frozenset({"srt", "vtt", "chapters"})
 
 _STRIP_CATS = frozenset({"Cc", "Cf", "Cs"})
 _SPACE_CATS = frozenset({"Zl", "Zp"})
+_COMB_CATS = frozenset({"Mn", "Mc", "Me"})
+_VARIATION_SELECTORS = frozenset({"\ufe0e", "\ufe0f"})
 _PUNCT_BREAKS = frozenset(",;:.!?—–，。")
 _ASCII_SNAKE_RE = re.compile(r"^[a-z0-9][a-z0-9_\- ]*$")
 _SPECIAL_SECTIONS = {
-    "pre chorus": "Pre-Chorus",
-    "pre-chorus": "Pre-Chorus",
-    "prechorus": "Pre-Chorus",
-    "post chorus": "Post-Chorus",
-    "post-chorus": "Post-Chorus",
-    "postchorus": "Post-Chorus",
-    "anti drop": "Anti-Drop",
-    "anti-drop": "Anti-Drop",
+    **dict.fromkeys(("pre chorus", "pre-chorus", "prechorus"), "Pre-Chorus"),
+    **dict.fromkeys(("post chorus", "post-chorus", "postchorus"), "Post-Chorus"),
+    **dict.fromkeys(("anti drop", "anti-drop"), "Anti-Drop"),
 }
 _GENERIC_SECTIONS = frozenset({"", "scene", "section", "shot", "part", "segment"})
 
@@ -107,6 +107,27 @@ def chapters_sidecar_path(output: Path) -> Path:
     return output.with_name(f"{output.stem}.chapters.txt")
 
 
+def read_project_user_lyrics(project: Project) -> str | None:
+    """Read non-starter user lyrics safely, ignoring symlinks and undecodable files."""
+    rel = (project.config.inputs.lyrics or "").strip()
+    if not rel or Path(rel).is_absolute():
+        return None
+    root_res = project.root.resolve()
+    cur = project.root / rel
+    while cur != project.root and cur != root_res and cur.parent != cur:
+        if cur.is_symlink():
+            return None
+        cur = cur.parent
+    try:
+        lyrics_file = project.input_path(rel, "lyrics")
+        text = lyrics_file.read_text(encoding="utf-8-sig")
+    except (MVDError, OSError, UnicodeDecodeError):
+        return None
+    from mvdirector.tuning import is_starter_input_text
+
+    return None if is_starter_input_text(text, "lyrics.txt") else text
+
+
 def _nonneg_float(value: float, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{name} must be a finite non-negative number.")
@@ -135,6 +156,44 @@ def _clean_text(raw: str) -> str:
     return cleaned if cleaned.replace("\u200d", "").strip() else ""
 
 
+def _grapheme_clusters(text: str) -> list[str]:
+    """Segment text into clusters keeping combining marks, selectors, skin tones, and ZWJ intact."""
+    clusters: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        j = i + 1
+        while j < n:
+            ch = text[j]
+            if ch == "\u200d":
+                j += 2 if (j + 1 < n) else 1
+                continue
+            is_ext = (
+                unicodedata.category(ch) in _COMB_CATS
+                or ch in _VARIATION_SELECTORS
+                or "\U0001f3fb" <= ch <= "\U0001f3ff"
+            )
+            if is_ext:
+                j += 1
+                continue
+            break
+        clusters.append(text[i:j])
+        i = j
+    return clusters
+
+
+def _split_long_token(tok: str, max_chars: int) -> list[str]:
+    parts, cur = [], ""
+    for cluster in _grapheme_clusters(tok):
+        if cur and len(cur) + len(cluster) > max_chars:
+            parts.append(cur)
+            cur = cluster
+        else:
+            cur += cluster
+    if cur:
+        parts.append(cur)
+    return parts
+
+
 def _balanced_split(text: str, max_chars: int) -> tuple[str, str] | None:
     if len(text) <= max_chars or len(text) > max_chars * 2:
         return None
@@ -145,19 +204,22 @@ def _balanced_split(text: str, max_chars: int) -> tuple[str, str] | None:
         left, right = text[:idx].rstrip(), text[idx + 1 :].lstrip()
         if not left or not right or len(left) > max_chars or len(right) > max_chars:
             continue
-        score = (
-            abs(len(left) - len(right))
-            + (-2.5 if left[-1] in _PUNCT_BREAKS else 0.0)
-            + 0.01 * abs(idx - mid)
-        )
+        pen = -2.5 if left[-1] in _PUNCT_BREAKS else 0.0
+        score = abs(len(left) - len(right)) + pen + 0.01 * abs(idx - mid)
         if best is None or score < best[0]:
             best = (score, left, right)
     if best is not None:
         return best[1], best[2]
     if " " not in text:
-        cut = (len(text) + 1) // 2
-        if cut <= max_chars and len(text) - cut <= max_chars:
-            return text[:cut], text[cut:]
+        pos, best_cut = 0, None
+        for cluster in _grapheme_clusters(text)[:-1]:
+            pos += len(cluster)
+            if pos <= max_chars and len(text) - pos <= max_chars:
+                dist = abs(pos - mid)
+                if best_cut is None or dist < best_cut[0]:
+                    best_cut = (dist, pos)
+        if best_cut is not None:
+            return text[: best_cut[1]], text[best_cut[1] :]
     return None
 
 
@@ -168,20 +230,16 @@ def _wrap_chunks(text: str, max_chars: int, max_lines: int) -> list[tuple[str, .
         return [bal]
     tokens: list[str] = []
     hard_split = False
-    for tok in text.split(" "):
-        if not tok:
-            continue
+    for tok in (t for t in text.split(" ") if t):
         if len(tok) > max_chars:
             hard_split = True
-            tokens.extend(tok[i : i + max_chars] for i in range(0, len(tok), max_chars))
+            tokens.extend(_split_long_token(tok, max_chars))
         else:
             tokens.append(tok)
     lines, cur = [], ""
     for tok in tokens:
-        if not cur:
-            cur = tok
-        elif len(cur) + 1 + len(tok) <= max_chars:
-            cur = f"{cur} {tok}"
+        if not cur or len(cur) + 1 + len(tok) <= max_chars:
+            cur = f"{cur} {tok}" if cur else tok
         else:
             lines.append(cur)
             cur = tok
@@ -204,12 +262,8 @@ def _distribute_ms(start_ms: int, end_ms: int, weights: Sequence[int]) -> list[t
     out, cursor, acc = [], start_ms, 0
     for idx, w in enumerate(weights):
         rem, acc = count - idx - 1, acc + max(1, w)
-        if rem == 0:
-            nxt = start_ms + span
-        else:
-            nxt = max(
-                cursor + 1, min(start_ms + span - rem, start_ms + round(span * acc / total_w))
-            )
+        ideal = start_ms + round(span * acc / total_w)
+        nxt = start_ms + span if rem == 0 else max(cursor + 1, min(start_ms + span - rem, ideal))
         out.append((cursor, nxt))
         cursor = nxt
     return out
@@ -276,22 +330,19 @@ def build_caption_cues(
             ov = [_clean_text(ln.text) for ln in lyrics_mod.parse_lyrics(user_lyrics)]
         else:
             ov = [t for r in user_lyrics if (t := _clean_text(str(r)))]
-        if len(ov) == len(lines):
-            lines = [ln.model_copy(update={"text": t}) if t else ln for ln, t in zip(lines, ov)]
-        else:
-            timed = [
-                i for i, ln in enumerate(lines) if ln.start is not None and math.isfinite(ln.start)
-            ]
-            if len(ov) == len(timed):
-                for i, t in zip(timed, ov):
-                    if t:
-                        lines[i] = lines[i].model_copy(update={"text": t})
+        timed = [
+            i for i, ln in enumerate(lines) if ln.start is not None and math.isfinite(ln.start)
+        ]
+        idxs = range(len(lines)) if len(ov) == len(lines) else timed
+        if len(ov) == len(idxs):
+            for i, t in zip(idxs, ov):
+                if t:
+                    lines[i] = lines[i].model_copy(update={"text": t})
 
     eff_dur = _nonneg_float(duration, "duration") if duration is not None else src_dur
     max_end = round((eff_dur + offset) * 1000.0) if (eff_dur and eff_dur > 0.0) else None
 
     raw: list[tuple[int, int, int, tuple[str, ...]]] = []
-    seq = 0
     for ln in lines:
         if ln.start is None or isinstance(ln.start, bool) or not math.isfinite(ln.start):
             continue
@@ -306,19 +357,13 @@ def build_caption_cues(
         if max_end is not None and s_ms < max_end:
             e_ms = min(e_ms, max_end)
         if e_ms <= s_ms:
-            e_ms = max(
-                s_ms + 1,
-                min(s_ms + min_ms, max_end) if (max_end and s_ms < max_end) else s_ms + min_ms,
-            )
+            cap_e = min(s_ms + min_ms, max_end) if (max_end and s_ms < max_end) else s_ms + min_ms
+            e_ms = max(s_ms + 1, cap_e)
         chunks = _wrap_chunks(text, max_chars, line_cap)
-        slices = (
-            [(s_ms, e_ms)]
-            if len(chunks) == 1
-            else _distribute_ms(s_ms, e_ms, [sum(len(x) for x in c) for c in chunks])
-        )
+        wts = [sum(len(x) for x in c) for c in chunks]
+        slices = [(s_ms, e_ms)] if len(chunks) == 1 else _distribute_ms(s_ms, e_ms, wts)
         for (cs, ce), ch in zip(slices, chunks):
-            raw.append((cs, seq, ce, ch))
-            seq += 1
+            raw.append((cs, len(raw), ce, ch))
     return _normalize_ms_cues(raw)
 
 
@@ -330,7 +375,6 @@ def _fmt_ms(seconds: float, sep: str) -> str:
 
 def _render_captions(
     source: Analysis | Sequence[LyricLine] | Sequence[CaptionCue],
-    *,
     vtt: bool,
     intro_offset_seconds: float,
     max_chars_per_line: int,
@@ -339,9 +383,34 @@ def _render_captions(
     duration: float | None,
     user_lyrics: str | Sequence[str] | None,
 ) -> str:
-    if isinstance(source, Analysis):
+    items = None if isinstance(source, Analysis) else list(source)
+    if items is not None and items and isinstance(items[0], CaptionCue):
+        offset = _nonneg_float(intro_offset_seconds, "intro_offset_seconds")
+        raw = []
+        for idx, it in enumerate(items):
+            if not isinstance(it, CaptionCue):
+                continue
+            if (
+                isinstance(it.start, bool)
+                or isinstance(it.end, bool)
+                or not math.isfinite(it.start)
+                or not math.isfinite(it.end)
+            ):
+                continue
+            cleaned_lns = tuple(t for ln in it.lines if (t := _clean_text(ln)))
+            if cleaned_lns:
+                s_ms = max(0, round((max(0.0, float(it.start)) + offset) * 1000.0))
+                e_ms = max(s_ms + 1, round((max(0.0, float(it.end)) + offset) * 1000.0))
+                raw.append((s_ms, idx, e_ms, cleaned_lns))
+        cues = _normalize_ms_cues(raw)
+    else:
+        src: Analysis | Sequence[LyricLine] = (
+            source
+            if isinstance(source, Analysis)
+            else [x for x in (items or []) if isinstance(x, LyricLine)]
+        )
         cues = build_caption_cues(
-            source,
+            src,
             intro_offset_seconds=intro_offset_seconds,
             max_chars_per_line=max_chars_per_line,
             max_lines=max_lines,
@@ -349,53 +418,22 @@ def _render_captions(
             duration=duration,
             user_lyrics=user_lyrics,
         )
-    else:
-        items = list(source)
-        if not items:
-            cues = []
-        elif isinstance(items[0], CaptionCue):
-            offset = _nonneg_float(intro_offset_seconds, "intro_offset_seconds")
-            raw = []
-            for idx, it in enumerate(items):
-                if (
-                    isinstance(it, CaptionCue)
-                    and it.lines
-                    and math.isfinite(it.start)
-                    and math.isfinite(it.end)
-                ):
-                    s_ms = max(0, round((max(0.0, float(it.start)) + offset) * 1000.0))
-                    e_ms = max(s_ms + 1, round((max(0.0, float(it.end)) + offset) * 1000.0))
-                    raw.append((s_ms, idx, e_ms, tuple(it.lines)))
-            cues = _normalize_ms_cues(raw)
-        else:
-            cues = build_caption_cues(
-                [it for it in items if isinstance(it, LyricLine)],
-                intro_offset_seconds=intro_offset_seconds,
-                max_chars_per_line=max_chars_per_line,
-                max_lines=max_lines,
-                min_cue_seconds=min_cue_seconds,
-                duration=duration,
-                user_lyrics=user_lyrics,
-            )
     if not cues:
         return ""
-    blocks, sep = (["WEBVTT"] if vtt else []), ("." if vtt else ",")
-    for idx, cue in enumerate(cues, start=1):
-        escaped = []
-        for ln in cue.lines:
-            cleaned = _clean_text(ln)
-            if cleaned:
-                escaped.append(
-                    cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                    if vtt
-                    else cleaned.replace("-->", "\u2014>")
-                    .replace("<", "\u2039")
-                    .replace(">", "\u203a")
-                )
+    blocks, sep, seq = (["WEBVTT"] if vtt else []), ("." if vtt else ","), 0
+    for cue in cues:
+        escaped = [
+            t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            if vtt
+            else t.replace("-->", "\u2014>").replace("<", "\u2039").replace(">", "\u203a")
+            for ln in cue.lines
+            if (t := _clean_text(ln))
+        ]
         if escaped:
+            seq += 1
             ts = f"{_fmt_ms(cue.start, sep)} --> {_fmt_ms(cue.end, sep)}"
             blocks.append(
-                f"{ts}\n" + "\n".join(escaped) if vtt else f"{idx}\n{ts}\n" + "\n".join(escaped)
+                f"{ts}\n" + "\n".join(escaped) if vtt else f"{seq}\n{ts}\n" + "\n".join(escaped)
             )
     return ("\n\n".join(blocks) + "\n") if len(blocks) >= (2 if vtt else 1) else ""
 
@@ -411,16 +449,8 @@ def format_srt(
     user_lyrics: str | Sequence[str] | None = None,
 ) -> str:
     """Render SubRip (``.srt``) captions from exact user lyrics and aligned timestamps."""
-    return _render_captions(
-        source,
-        vtt=False,
-        intro_offset_seconds=intro_offset_seconds,
-        max_chars_per_line=max_chars_per_line,
-        max_lines=max_lines,
-        min_cue_seconds=min_cue_seconds,
-        duration=duration,
-        user_lyrics=user_lyrics,
-    )
+    args = (intro_offset_seconds, max_chars_per_line, max_lines, min_cue_seconds, duration)
+    return _render_captions(source, False, *args, user_lyrics)
 
 
 def format_vtt(
@@ -434,16 +464,8 @@ def format_vtt(
     user_lyrics: str | Sequence[str] | None = None,
 ) -> str:
     """Render WebVTT (``.vtt``) captions from exact user lyrics and aligned timestamps."""
-    return _render_captions(
-        source,
-        vtt=True,
-        intro_offset_seconds=intro_offset_seconds,
-        max_chars_per_line=max_chars_per_line,
-        max_lines=max_lines,
-        min_cue_seconds=min_cue_seconds,
-        duration=duration,
-        user_lyrics=user_lyrics,
-    )
+    args = (intro_offset_seconds, max_chars_per_line, max_lines, min_cue_seconds, duration)
+    return _render_captions(source, True, *args, user_lyrics)
 
 
 # ----------------------------------------------------------------- single-song YouTube chapters
@@ -477,38 +499,31 @@ def _group_raw_spans(items: Sequence[tuple[float, float, str]]) -> list[tuple[fl
 def _extract_section_spans(
     analysis: Analysis | None, manifest: Manifest | None, song_dur: float
 ) -> list[tuple[float, float, str]]:
+    shots = sorted(
+        (manifest.shots if manifest else []), key=lambda x: (float(x.start), float(x.end))
+    )
     m_spans = _group_raw_spans(
         [
             (max(0.0, float(s.start)), float(s.end), _norm_section(s.section, default="Scene"))
-            for s in sorted(
-                (manifest.shots if manifest else []), key=lambda x: (float(x.start), float(x.end))
-            )
+            for s in shots
             if float(s.end) > float(s.start)
         ]
     )
     a_spans: list[tuple[float, float, str]] = []
     if analysis is not None:
-        timed = sorted(
+        timed = [
             (
-                ln
-                for ln in analysis.lyric_lines
-                if ln.start is not None
-                and ln.end is not None
-                and math.isfinite(ln.start)
-                and math.isfinite(ln.end)
-            ),
-            key=lambda ln: (float(ln.start or 0.0), float(ln.end or 0.0)),
-        )
-        a_spans = _group_raw_spans(
-            [
-                (
-                    max(0.0, float(ln.start or 0.0)),
-                    max(float(ln.start or 0.0), float(ln.end or 0.0)),
-                    _norm_section(ln.section, default="Verse"),
-                )
-                for ln in timed
-            ]
-        )
+                max(0.0, float(ln.start)),
+                max(float(ln.start), float(ln.end)),
+                _norm_section(ln.section, default="Verse"),
+            )
+            for ln in analysis.lyric_lines
+            if ln.start is not None
+            and ln.end is not None
+            and math.isfinite(ln.start)
+            and math.isfinite(ln.end)
+        ]
+        a_spans = _group_raw_spans(sorted(timed))
         if a_spans:
             if a_spans[0][0] > 0.0:
                 if a_spans[0][2].casefold() == "intro":
@@ -521,24 +536,25 @@ def _extract_section_spans(
                 else:
                     a_spans.append((a_spans[-1][1], song_dur, "Outro"))
         elif analysis.cues is not None and song_dur > 0.0:
+            cmap = (
+                ("first_lift", "Build"),
+                ("main_peak", "Peak"),
+                ("breakdown", "Breakdown"),
+                ("second_peak", "Finale"),
+            )
             pts = sorted(
                 (float(v), nm)
-                for attr, nm in (
-                    ("first_lift", "Build"),
-                    ("main_peak", "Peak"),
-                    ("breakdown", "Breakdown"),
-                    ("second_peak", "Finale"),
-                )
+                for attr, nm in cmap
                 if isinstance((v := getattr(analysis.cues, attr, None)), (int, float))
                 and not isinstance(v, bool)
                 and math.isfinite(v)
                 and 0.0 < float(v) < song_dur
             )
             if pts:
-                all_pts = [(0.0, "Intro"), *pts]
+                ap = [(0.0, "Intro"), *pts]
                 a_spans = [
-                    (st, all_pts[i + 1][0] if i + 1 < len(all_pts) else song_dur, nm)
-                    for i, (st, nm) in enumerate(all_pts)
+                    (st, ap[i + 1][0] if i + 1 < len(ap) else song_dur, nm)
+                    for i, (st, nm) in enumerate(ap)
                 ]
 
     m_cnt = len({t.casefold() for _, _, t in m_spans if t.casefold() not in _GENERIC_SECTIONS})
@@ -599,6 +615,7 @@ def build_song_chapters(
     else:
         shifted[0] = (0.0, shifted[0][1], shifted[0][2])
 
+    budget_s = max(0, int(math.floor(final_dur + 1e-9)))
     entries: list[_Span] = []
     for idx, (st, en, title) in enumerate(shifted):
         s_i, e_i = (0 if idx == 0 else max(0, round(st))), max(0, round(en))
@@ -611,7 +628,7 @@ def build_song_chapters(
         entries.append(_Span(s_i, e_i, title, e_i - s_i))
     for i in range(len(entries) - 1):
         entries[i].end = entries[i + 1].start
-    entries[0].start, entries[-1].end = 0, max(entries[-1].start, max(0, round(final_dur)))
+    entries[0].start, entries[-1].end = 0, max(entries[-1].start, budget_s)
     for e in entries:
         e.weight = max(0, e.end - e.start)
 
@@ -630,7 +647,15 @@ def build_song_chapters(
             entries[si - 1].end = entries[si].end
             entries.pop(si)
         entries = _coalesce_spans(entries)
-    return [SongChapter(float(e.start), float(e.end), e.label) for e in entries]
+    exact_end = round(final_dur, 3)
+    return [
+        SongChapter(
+            float(e.start),
+            max(float(e.start), exact_end) if i == len(entries) - 1 else float(e.end),
+            e.label,
+        )
+        for i, e in enumerate(entries)
+    ]
 
 
 def _format_chapters_text(
@@ -652,13 +677,13 @@ def _format_chapters_text(
     use_hours, lines = total >= 3600.0, []
     for idx, ch in enumerate(chapters):
         sec = 0 if idx == 0 else max(0, round(ch.start))
-        if use_hours:
-            h, rem = divmod(sec, 3600)
-            m, s = divmod(rem, 60)
-            lines.append(f"{h}:{m:02d}:{s:02d} {ch.title}")
-        else:
-            m, s = divmod(sec, 60)
-            lines.append(f"{m:02d}:{s:02d} {ch.title}")
+        h, rem = divmod(sec, 3600)
+        ts = (
+            f"{h}:{rem // 60:02d}:{rem % 60:02d}"
+            if use_hours
+            else f"{sec // 60:02d}:{sec % 60:02d}"
+        )
+        lines.append(f"{ts} {ch.title}")
     return "\n".join(lines) + "\n", warnings
 
 
@@ -698,7 +723,12 @@ def _safe_sidecar_target(target: Path, project_root: Path | None) -> Path:
             )
         cur = target
         while cur != project_root and cur != root and cur.parent != cur:
-            if cur.resolve() == root:
+            try:
+                cur_res = cur.resolve()
+                parent_res = cur.parent.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ConfigError(f"Invalid sidecar output path {target!r}: {exc}") from exc
+            if cur_res == root and (not cur.is_symlink() or not parent_res.is_relative_to(root)):
                 break
             if cur.is_symlink():
                 raise ConfigError(f"Sidecar output path {target!r} traverses a symlink.")
@@ -706,6 +736,15 @@ def _safe_sidecar_target(target: Path, project_root: Path | None) -> Path:
     if resolved.is_dir():
         raise ConfigError(f"Sidecar output path {target!r} must be a file, not a directory.")
     return resolved
+
+
+def _write_sidecar(target: Path, content: str, label: str, project_root: Path | None) -> Path:
+    dest = _safe_sidecar_target(target, project_root)
+    try:
+        atomic_write(dest, content)
+    except OSError as exc:
+        raise MVDError(f"Could not write {label} sidecar {dest}: {exc}") from exc
+    return dest
 
 
 def write_caption_sidecars(
@@ -724,6 +763,8 @@ def write_caption_sidecars(
     user_lyrics: str | Sequence[str] | None = None,
 ) -> CaptionExportResult:
     """Write optional non-burned ``.srt``, ``.vtt``, and ``.chapters.txt`` sidecars atomically."""
+    if output.is_dir():
+        raise ConfigError(f"Sidecar output path {output!r} must be a file, not a directory.")
     cues = (
         build_caption_cues(
             analysis,
@@ -735,49 +776,25 @@ def write_caption_sidecars(
         if (emit_srt or emit_vtt) and analysis is not None
         else []
     )
-    srt_written = vtt_written = chapters_written = None
-    for enabled, path_fn, content, label in (
-        (emit_srt and bool(cues), srt_sidecar_path, format_srt(cues) if cues else "", "SRT"),
-        (emit_vtt and bool(cues), vtt_sidecar_path, format_vtt(cues) if cues else "", "VTT"),
-    ):
-        if enabled and content:
-            dest = _safe_sidecar_target(path_fn(output), project_root)
-            try:
-                atomic_write(dest, content)
-            except OSError as exc:
-                raise MVDError(f"Could not write {label} sidecar {dest}: {exc}") from exc
-            if label == "SRT":
-                srt_written = dest
-            else:
-                vtt_written = dest
+    srt_w = vtt_w = ch_w = None
+    if emit_srt and cues:
+        srt_w = _write_sidecar(srt_sidecar_path(output), format_srt(cues), "SRT", project_root)
+    if emit_vtt and cues:
+        vtt_w = _write_sidecar(vtt_sidecar_path(output), format_vtt(cues), "VTT", project_root)
 
-    chapter_count = 0
-    chapter_warnings: list[str] = []
+    ch_cnt = 0
+    ch_warns: list[str] = []
     if emit_chapters:
-        chapters = build_song_chapters(
+        chaps = build_song_chapters(
             analysis,
             manifest=manifest,
             intro_offset_seconds=intro_offset_seconds,
             min_chapter_seconds=min_chapter_seconds,
             fallback_title=manifest.title if manifest is not None else None,
         )
-        chapter_count = len(chapters)
-        ch_text, chapter_warnings = _format_chapters_text(
-            chapters, min_chapter_seconds=min_chapter_seconds
-        )
-        if ch_text:
-            dest = _safe_sidecar_target(chapters_sidecar_path(output), project_root)
-            try:
-                atomic_write(dest, ch_text)
-            except OSError as exc:
-                raise MVDError(f"Could not write chapters sidecar {dest}: {exc}") from exc
-            chapters_written = dest
+        ch_cnt = len(chaps)
+        ch_txt, ch_warns = _format_chapters_text(chaps, min_chapter_seconds=min_chapter_seconds)
+        if ch_txt:
+            ch_w = _write_sidecar(chapters_sidecar_path(output), ch_txt, "chapters", project_root)
 
-    return CaptionExportResult(
-        srt_path=srt_written,
-        vtt_path=vtt_written,
-        chapters_path=chapters_written,
-        cue_count=len(cues),
-        chapter_count=chapter_count,
-        chapter_warnings=tuple(chapter_warnings),
-    )
+    return CaptionExportResult(srt_w, vtt_w, ch_w, len(cues), ch_cnt, tuple(ch_warns))

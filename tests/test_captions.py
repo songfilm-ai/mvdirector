@@ -788,11 +788,16 @@ def test_assemble_emits_sidecars_only_when_opted_in_and_never_burns_subtitles(
     assert "First exact line" in srt_sidecar_path(out_optin).read_text(encoding="utf-8")
     assert "ASR line" not in srt_sidecar_path(out_optin).read_text(encoding="utf-8")
     assert chapters_sidecar_path(out_optin).read_text(encoding="utf-8").startswith("00:00 Intro")
-    # Confirm ZERO FFmpeg command ever passes subtitles= or ass= burn-in filters.
     for cmd in ffmpeg_calls:
         joined = " ".join(cmd)
-        assert "subtitles=" not in joined
-        assert "ass=" not in joined
+        assert "subtitles=" not in joined and "ass=" not in joined
+
+    # 3. Invalid UTF-8 bytes in inputs/lyrics.txt do not crash opt-in assemble().
+    (proj_dir / "inputs" / "lyrics.txt").write_bytes(b"\xff\xfe\x00bad")
+    out_bad = proj_dir / "output" / "bad_lyrics_cut.mp4"
+    assemble_mod.assemble(proj_optin, manifest, out_bad, force=True, draft=True)
+    assert srt_sidecar_path(out_bad).is_file()
+    assert "ASR line 1" in srt_sidecar_path(out_bad).read_text(encoding="utf-8")
 
 
 def test_stress_large_song_2000_lyric_lines_fast_and_monotonic() -> None:
@@ -825,3 +830,138 @@ def test_stress_large_song_2000_lyric_lines_fast_and_monotonic() -> None:
     assert parsed[0][0] == 0
     for i in range(len(parsed) - 1):
         assert parsed[i + 1][0] - parsed[i][0] >= 10
+
+
+def test_in_project_symlink_api_confinement_and_directory_output_rejected(tmp_path: Path) -> None:
+    proj = tmp_path / "sec_proj"
+    (proj / "inputs").mkdir(parents=True)
+    (proj / "output").mkdir(parents=True)
+    (proj / "project.yaml").write_text(
+        'title: "Sec"\ninputs:\n  mix: inputs/mix.wav\n', encoding="utf-8"
+    )
+    analysis = _make_analysis(
+        [LyricLine(text="Line one", section="Intro", start=0.0, end=12.0, timing_source="aligned")],
+        duration=12.0,
+    )
+    (proj / "analysis.json").write_text(analysis.model_dump_json(), encoding="utf-8")
+
+    # 1. In-project symlink pointing back to project_root must be rejected.
+    os.symlink(proj, proj / "output" / "back_to_root")
+    with pytest.raises(ConfigError):
+        write_caption_sidecars(
+            proj / "output" / "back_to_root" / "output" / "x.mp4",
+            analysis,
+            project_root=proj,
+        )
+
+    # 2. api.export_captions enforces project_root confinement even with explicit output.
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    os.symlink(outside_dir, proj / "evil_link")
+    with pytest.raises(ConfigError):
+        api.export_captions(proj, output=proj / "evil_link" / "out.mp4")
+
+    # 3. Existing directory passed as output fails cleanly with ConfigError.
+    with pytest.raises(ConfigError):
+        write_caption_sidecars(proj / "output", analysis, project_root=proj)
+
+
+def test_final_chapter_floor_budget_merges_trailing_sub_10s_and_warns_on_short_single() -> None:
+    manifest_30_6 = _make_manifest(
+        [
+            _shot(1, 0.0, 10.5, "intro"),
+            _shot(2, 10.5, 21.0, "verse_1"),
+            _shot(3, 21.0, 30.6, "outro"),  # 9.6s trailing -> must merge into Verse 1
+        ],
+        duration=30.6,
+    )
+    chaps = build_song_chapters(None, manifest=manifest_30_6)
+    assert [(int(c.start), c.title) for c in chaps] == [(0, "Intro"), (10, "Verse 1")]
+    assert chaps[-1].end == pytest.approx(30.6)
+
+    # 9.6s single-chapter track preserves exact end and emits < 10s duration warning.
+    short_manifest = _make_manifest([_shot(1, 0.0, 9.6, "intro")], duration=9.6)
+    short_text, short_warnings = format_song_youtube_chapters(None, manifest=short_manifest)
+    assert short_text == "00:00 Intro\n"
+    assert any("shorter than YouTube's 10s" in w for w in short_warnings)
+
+
+def test_non_utf8_and_starter_template_lyrics_never_crash_or_overlay(tmp_path: Path) -> None:
+    from mvdirector.tuning import _starter_template_text
+
+    proj = tmp_path / "lyrics_edge_proj"
+    (proj / "inputs").mkdir(parents=True)
+    (proj / "project.yaml").write_text(
+        'title: "Edge"\ninputs:\n  mix: inputs/mix.wav\n  lyrics: inputs/lyrics.txt\n',
+        encoding="utf-8",
+    )
+    analysis = _make_analysis(
+        [
+            LyricLine(
+                text="Aligned vocal line",
+                section="Verse 1",
+                start=1.0,
+                end=5.0,
+                timing_source="aligned",
+            )
+        ],
+        duration=15.0,
+    )
+    (proj / "analysis.json").write_text(analysis.model_dump_json(), encoding="utf-8")
+
+    # 1. Invalid UTF-8 bytes in inputs/lyrics.txt do not crash export_captions.
+    (proj / "inputs" / "lyrics.txt").write_bytes(b"\xff\xfe\x00bad")
+    res_bad = api.export_captions(proj, formats=("srt",))
+    assert res_bad.srt_path is not None
+    assert "Aligned vocal line" in res_bad.srt_path.read_text(encoding="utf-8")
+
+    # 2. Unmodified starter template lyrics are never overlaid onto aligned lyrics.
+    starter = _starter_template_text("lyrics.txt")
+    assert starter is not None
+    (proj / "inputs" / "lyrics.txt").write_text(starter, encoding="utf-8")
+    res_starter = api.export_captions(proj, formats=("srt",))
+    assert res_starter.srt_path is not None
+    srt_txt = res_starter.srt_path.read_text(encoding="utf-8")
+    assert "Aligned vocal line" in srt_txt
+
+
+def test_grapheme_cluster_boundaries_keep_zwj_emoji_and_nfd_marks_intact() -> None:
+    # Unspaced CJK with ZWJ emoji placed directly at midpoint.
+    cjk_zwj = "夜の街を歩いて光" + "👩‍🎤" + "星を見上げる静か"
+    cues_zwj = build_caption_cues(
+        [LyricLine(text=cjk_zwj, start=1.0, end=4.0, timing_source="aligned")],
+        max_chars_per_line=12,
+        max_lines=2,
+    )
+    joined_lines = [ln for c in cues_zwj for ln in c.lines]
+    assert any("👩‍🎤" in ln for ln in joined_lines)
+    assert "".join(joined_lines) == cjk_zwj
+
+    # NFD combining mark e + U+0301 straddling max_chars boundary stays attached.
+    nfd_tok = ("a" * 11) + "e\u0301" + "zzz"
+    cues_nfd = build_caption_cues(
+        [LyricLine(text=nfd_tok, start=1.0, end=4.0, timing_source="aligned")],
+        max_chars_per_line=12,
+        max_lines=2,
+    )
+    nfd_lines = [ln for c in cues_nfd for ln in c.lines]
+    assert all(not ln.startswith("\u0301") for ln in nfd_lines)
+    assert any("e\u0301" in ln for ln in nfd_lines)
+    assert "".join(nfd_lines) == nfd_tok
+
+
+def test_direct_caption_cues_drop_blank_and_bool_cues_with_contiguous_srt_indices() -> None:
+    cues = [
+        CaptionCue(start=1.0, end=4.0, lines=("First valid",)),
+        CaptionCue(start=2.0, end=5.0, lines=("   ", "\u200d")),
+        CaptionCue(start=True, end=2.0, lines=("Bool start rejected",)),  # type: ignore[arg-type]
+        CaptionCue(start=5.0, end=8.0, lines=("Second valid",)),
+    ]
+    srt = format_srt(cues)
+    blocks = srt.strip().split("\n\n")
+    assert len(blocks) == 2
+    assert blocks[0].splitlines()[0] == "1"
+    assert blocks[0].splitlines()[1] == "00:00:01,000 --> 00:00:04,000"
+    assert blocks[1].splitlines()[0] == "2"
+    assert blocks[1].splitlines()[1] == "00:00:05,000 --> 00:00:08,000"
+    assert "Bool start rejected" not in srt

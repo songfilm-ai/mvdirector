@@ -48,6 +48,7 @@ from mvdirector.captions import (
     CaptionExportResult,
     CaptionFormat,
     SongChapter,
+    read_project_user_lyrics,
     write_caption_sidecars,
 )
 from mvdirector.cleanup import CleanupPlan, apply_cleanup, plan_cleanup
@@ -3605,20 +3606,16 @@ def export_captions(
     title_base = manifest.title if manifest is not None else project.config.title
     safe_title = _safe_title(title_base)
     suffix = "_draft" if draft else ""
-    target_base = output or (project.output_dir / f"{safe_title}{suffix}.mp4")
-
-    user_lyrics_text: str | None = None
-    if project.config.inputs.lyrics:
-        with suppress(MVDError, OSError):
-            lyrics_file = project.input_path(project.config.inputs.lyrics, "lyrics")
-            if not lyrics_file.is_symlink() and lyrics_file.is_file():
-                user_lyrics_text = lyrics_file.read_text(encoding="utf-8")
+    if output is not None:
+        target_base = output if output.is_absolute() else (project.root / output)
+    else:
+        target_base = project.output_dir / f"{safe_title}{suffix}.mp4"
 
     return write_caption_sidecars(
         target_base,
         analysis,
         manifest=manifest,
-        project_root=project.root if output is None else None,
+        project_root=project.root,
         intro_offset_seconds=intro_offset_seconds,
         emit_srt="srt" in requested,
         emit_vtt="vtt" in requested,
@@ -3626,7 +3623,7 @@ def export_captions(
         max_chars_per_line=max_chars_per_line,
         max_lines=max_lines,
         min_chapter_seconds=min_chapter_seconds,
-        user_lyrics=user_lyrics_text,
+        user_lyrics=read_project_user_lyrics(project),
     )
 
 

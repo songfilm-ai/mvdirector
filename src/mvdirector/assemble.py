@@ -3921,23 +3921,25 @@ def assemble(
         except (MVDError, OSError, ValidationError) as exc:
             log.warning("Could not write timeline sidecar for %s: %s", output, exc)
     if video_cfg.emit_captions or video_cfg.emit_chapters:
-        from mvdirector.captions import write_caption_sidecars
+        from mvdirector.captions import read_project_user_lyrics, write_caption_sidecars
 
-        user_lyrics_text: str | None = None
-        if project.config.inputs.lyrics:
-            with suppress(MVDError, OSError):
-                lyrics_file = project.input_path(project.config.inputs.lyrics, "lyrics")
-                if not lyrics_file.is_symlink() and lyrics_file.is_file():
-                    user_lyrics_text = lyrics_file.read_text(encoding="utf-8")
+        cap_root: Path | None = None
+        with suppress(OSError, RuntimeError):
+            root_res = project.root.resolve()
+            if output.resolve().is_relative_to(root_res) or output.parent.resolve().is_relative_to(
+                root_res
+            ):
+                cap_root = project.root
         try:
             cap_res = write_caption_sidecars(
                 output,
                 resolved.analysis,
                 manifest=manifest,
+                project_root=cap_root,
                 emit_srt=video_cfg.emit_captions,
                 emit_vtt=video_cfg.emit_captions,
                 emit_chapters=video_cfg.emit_chapters,
-                user_lyrics=user_lyrics_text,
+                user_lyrics=read_project_user_lyrics(project),
             )
             for warning in cap_res.chapter_warnings:
                 log.warning("YouTube chapters: %s", warning)
