@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-29
+
+Minor release: lip-sync, facial vitality and artifacts now outrank minor spec nitpicks when picking an exhausted shot's best take, a config toggle for polyphonic lip-sync demotion, hero-prop placement continuity, climactic chorus pacing, and four new typed motion/continuity hazards.
+
+### Added
+
+- **Polyphonic lip-sync toggle** (`planning.suppress_polyphonic_lipsync`, strict bool, default `true`): gates the pre-thinning polyphonic solo `LIPSYNC` → `PERFORMANCE` demotion and the post-direction polyphonic backstop. Set `false` to keep solo lip-sync across harmony or stacked-vocal passages (#297).
+- **Hero-prop placement continuity** (`PropPlacement`: `carried` / `mounted` / `resting`; `Shot.prop_placements`): the shot writer reports each visible hero prop's placement; within a run of consecutive same-set performer shots a shot without a placement inherits the last one, a single-shot `A → B → A` blip is stabilized, and b-roll props are always `resting`. Remaining jumps surface in prompt lint as `prop_placement_jump`, and the active placements are fed to the next shot batch (#297).
+- **Typed motion and continuity hazards** (`MotionFacts.liquid_or_multi_stage`, `static_prop_moves`, `doorway_parallax`, `mood_mismatch`): reported by the shot writer and retry rewrites, linted as `liquid_or_multi_stage_motion`, `broll_static_prop_drift`, `doorway_parallax_hazard` and `mood_tone_mismatch`, and extracted by the composed-prompt audit with verbatim-quote verification (no new prompt regexes). Locked-off b-roll with props also gets a "keep props stationary" motion clause (#297).
+- **Climactic chorus tightening:** with `video.cut_mode: scored`, a high-energy section whose planned average shot length lags its Visual Bible `section_beats[].target_asl_sec` by more than 15% is re-solved with a tighter window (respecting the floor and editorial locks). The final high section uses its window maximum as the target when no `target_asl_sec` is given (#297).
+
+### Changed
+
+- **Exhausted best-take ranking:** `AssetState.best_attempt()` still ranks clean passing takes first. When no take passed, it now prefers takes without fatal hard failures, then lip-sync, artifact cleanliness and facial vitality, ahead of a minor verified `vision_spec` miss (score ≥ 0.35) (#297).
+- **Wide performance blocking:** single-performer wide `PERFORMANCE` stills get an off-center rule-of-thirds blocking cue, unless `camera_side` is `center` or the scene already stages symmetry (#297).
+- **Rule-based b-roll fallbacks** rotate set dressing, motifs, vantages, framing, camera move and motion phrasing across consecutive fallback cutaways instead of repeating one template (#297).
+- **Audio-jargon lint** no longer flags a term that names a declared `visual_bible.props` entry (whole-phrase match) (#297).
+
 ## [2.11.0] - 2026-12-28
 
 Minor release: opt-in FLF2V static camera pinning for drifting locked-off shots, start/end framing parity for auto end frames, a structured redesign escalation for complex timing and prop shots, cross-prompt audit findings persisted on shots, and new forensic QC rubric items.
