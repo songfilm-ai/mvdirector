@@ -142,6 +142,14 @@ from mvdirector.qc.vision import VisionJudge, VisionVerdict
 from mvdirector.report import AttemptBucketStats, AttemptStatsSummary
 from mvdirector.retry import RetryPolicy
 from mvdirector.review import policy as review_policy
+from mvdirector.shot_edit import (
+    DEFAULT_MIN_MERGED_SHOT_SECONDS,
+    MergeDirection,
+    ShotMergeError,
+    ShotMergeResult,
+    merge_or_delete_shot_in_manifest,
+    resolve_max_merged_shot_seconds,
+)
 from mvdirector.store import path_is_file
 from mvdirector.timeline import (
     Timeline,
@@ -166,6 +174,7 @@ __all__ = [
     "EnvironmentReport",
     "GenerateResult",
     "LLMCheckOutcome",
+    "MergeDirection",
     "Observer",
     "PlateEditResult",
     "PlateTurnaroundResult",
@@ -173,6 +182,8 @@ __all__ = [
     "ProjectRef",
     "SeedReferenceResult",
     "SetupOptions",
+    "ShotMergeError",
+    "ShotMergeResult",
     "BundledProfileInfo",
     "TuneResult",
     "ValidationCheck",
@@ -217,6 +228,7 @@ __all__ = [
     "lock_prop",
     "lock_reference",
     "lock_reference_video",
+    "merge_or_delete_shot",
     "open_project",
     "plan",
     "plan_shots_from_treatment",
@@ -3824,3 +3836,40 @@ def list_bundled_profiles(
     return _list_bundled_profiles(
         policy, profile_filter=profile_filter, modality=modality, directory=directory
     )
+
+
+def merge_or_delete_shot(
+    project_dir: ProjectRef,
+    shot_id: str,
+    *,
+    merge_into: MergeDirection | None = None,
+    min_shot_seconds: float | None = None,
+    max_shot_seconds: float | None = None,
+) -> tuple[Manifest, ShotMergeResult]:
+    """Delete ``shot_id`` from a project's manifest and fold its duration into a neighbor.
+
+    Acquires the project run lock, validates bounds and invariants, invalidates only the
+    affected neighbor's video clip (preserving its still and every untouched shot), cleans up
+    dangling manifest references, and saves the validated manifest atomically.
+    """
+    project = open_project(project_dir, pull=False)
+    resolved_min = DEFAULT_MIN_MERGED_SHOT_SECONDS if min_shot_seconds is None else min_shot_seconds
+    resolved_max = resolve_max_merged_shot_seconds(
+        project.config, max_shot_seconds=max_shot_seconds
+    )
+
+    def _video_budget_for_start(start_s: float) -> int:
+        return project.config.attempt_budget(start_s, kind=AssetKind.VIDEO)
+
+    with project.run_lock():
+        manifest = project.load_manifest()
+        updated, result = merge_or_delete_shot_in_manifest(
+            manifest,
+            shot_id,
+            merge_into=merge_into,
+            min_shot_seconds=resolved_min,
+            max_shot_seconds=resolved_max,
+            video_attempt_budget=_video_budget_for_start,
+        )
+        project.state.save_manifest(updated)
+    return updated, result
