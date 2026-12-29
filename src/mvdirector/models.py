@@ -1639,11 +1639,23 @@ class MotionFacts(StrictModel):
     speaks: bool | None = Field(
         default=None, description="The subject speaks, talks or whispers (mouth opens)."
     )
+    complex_prop_or_timing: bool | None = Field(
+        default=None,
+        description=(
+            "The action involves multi-actor physical timing/handoffs or fine-motor prop "
+            "manipulation prone to video generation failure."
+        ),
+    )
 
     @field_validator(
-        "people_visible", "hands_in_frame", "head_moves", "rhythmic_gesture", "speaks",
+        "people_visible",
+        "hands_in_frame",
+        "head_moves",
+        "rhythmic_gesture",
+        "speaks",
+        "complex_prop_or_timing",
         mode="before",
-    )  # fmt: skip
+    )
     @classmethod
     def _check_optional_bool(cls, value: Any, info: ValidationInfo) -> Any:
         if value is None:
@@ -1658,6 +1670,20 @@ class MotionFacts(StrictModel):
     def describes(self, still_scene: str, motion_action: str) -> bool:
         """True when these facts were reported for exactly this prose."""
         return self.prose_hash == shot_prose_fingerprint(still_scene, motion_action)
+
+
+class PromptAuditFinding(StrictModel):
+    """Persisted structured finding from LLM-as-parser composed-prompt audit."""
+
+    code: str = Field(description="Finding rule code (e.g. 'multi_spinner_scene').")
+    detail: str = Field(description="Concise description of the audited prompt issue.")
+    snippet: str = Field(default="", description="Verbatim matched prompt excerpt.")
+    severity: Literal["high", "medium", "low"] = Field(
+        default="medium", description="Advisory severity level."
+    )
+    prose_hash: str = Field(
+        default="", description="shot_prose_fingerprint() of the audited shot prose."
+    )
 
 
 class ShotSpec(StrictModel):
@@ -2216,6 +2242,10 @@ class RetryOverride(StrictModel):
         default=None,
         description="Adjusted camera move proposed on video retry.",
     )
+    flf2v_static_pin: bool = Field(
+        default=False,
+        description="Pin end_image to start still on video retry for drifted locked-off shots.",
+    )
 
     @field_validator("unbind_props")
     @classmethod
@@ -2248,6 +2278,7 @@ class RetryOverride(StrictModel):
             or self.framing is not None
             or self.face_visibility is not None
             or self.camera_move is not None
+            or self.flf2v_static_pin
         )
 
     def merge(self, patch: RetryOverride) -> RetryOverride:
@@ -2271,6 +2302,7 @@ class RetryOverride(StrictModel):
                 patch.face_visibility if patch.face_visibility is not None else self.face_visibility
             ),
             camera_move=patch.camera_move if patch.camera_move is not None else self.camera_move,
+            flf2v_static_pin=bool(self.flf2v_static_pin or patch.flf2v_static_pin),
         )
 
 
@@ -2282,14 +2314,14 @@ def validate_retry_override_for_kind(
 ) -> RetryOverride:
     """Strictly validate ``override`` modality bounds at write time.
 
-    Raises ``ValueError`` if a writer tries to attach ``camera_move`` to a still override or
-    Frame-1 plate/framing/face fields to a video override.
+    Raises ``ValueError`` if a writer tries to attach ``camera_move`` or ``flf2v_static_pin``
+    to a still override or Frame-1 plate/framing/face fields to a video override.
     """
     prefix = f"Shot {shot_id!r}: " if shot_id else ""
-    if kind is AssetKind.STILL and override.camera_move is not None:
+    if kind is AssetKind.STILL and (override.camera_move is not None or override.flf2v_static_pin):
         raise ValueError(
-            f"{prefix}still.retry_override must not set camera_move "
-            "(camera motion belongs on video.retry_override)."
+            f"{prefix}still.retry_override must not set camera_move or flf2v_static_pin "
+            "(video camera controls belong on video.retry_override)."
         )
     if kind is AssetKind.VIDEO and (
         override.drop_plate
@@ -2298,8 +2330,8 @@ def validate_retry_override_for_kind(
         or override.face_visibility is not None
     ):
         raise ValueError(
-            f"{prefix}video.retry_override may only set unbind_props and "
-            "camera_move (Frame-1 plate/framing/face_visibility belong on still)."
+            f"{prefix}video.retry_override may only set unbind_props, camera_move, and "
+            "flf2v_static_pin (Frame-1 plate/framing/face_visibility belong on still)."
         )
     return override
 
@@ -2316,13 +2348,16 @@ def sanitize_retry_override_for_kind(
     stripped fields loudly. Returns ``None`` if no valid fields remain after stripping.
     """
     if kind is AssetKind.STILL:
-        if override.camera_move is None:
+        bad = [
+            *(["camera_move"] if override.camera_move is not None else []),
+            *(["flf2v_static_pin"] if override.flf2v_static_pin else []),
+        ]
+        if not bad:
             return override
         log.warning(
-            "Shot %r: stripping disallowed still.retry_override field(s) ['camera_move'] on load",
-            shot_id,
+            "Shot %r: stripping disallowed still.retry_override field(s) %s on load", shot_id, bad
         )
-        cleaned = override.model_copy(update={"camera_move": None})
+        cleaned = override.model_copy(update={"camera_move": None, "flf2v_static_pin": False})
         return None if cleaned.is_empty() else cleaned
 
     if kind is AssetKind.VIDEO:
@@ -2998,6 +3033,10 @@ class Shot(StrictModel):
         default=None,
         description="Optional target end-frame image path for first/last-frame (FLF2V) workflows.",
     )
+    flf2v_static_pin: bool = Field(
+        default=False,
+        description="Opt-in FLF2V pin (end_image = start_image) for locked-off ambient shots.",
+    )
     camera_path_zoom: float | None = Field(
         default=None,
         gt=1.0,
@@ -3224,6 +3263,10 @@ class Shot(StrictModel):
         default_factory=list,
         description="History of applied structural QC field-edit fingerprints to prevent cycles.",
     )
+    prompt_audit_findings: list[PromptAuditFinding] = Field(
+        default_factory=list,
+        description="Persisted composed-prompt audit findings and advisories for this shot.",
+    )
     qc_retry_cost_usd: float = Field(
         default=0.0,
         ge=0.0,
@@ -3409,12 +3452,15 @@ class Shot(StrictModel):
             data.pop("anchor_asset_ids", None)
         if not data.get("prop_states"):
             data.pop("prop_states", None)
+        if not data.get("prompt_audit_findings"):
+            data.pop("prompt_audit_findings", None)
         for key in (
             "requires_audio_input",
             "requires_multi_image_ref",
             "requires_first_last_frame",
             "requires_layout_sketch",
             "user_locked_type",
+            "flf2v_static_pin",
         ):
             if not data.get(key):
                 data.pop(key, None)

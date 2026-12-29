@@ -31,6 +31,7 @@ from mvdirector.models import (
     BOTH_VOICES,
     AssetKind,
     AssetState,
+    AssetStatus,
     Attempt,
     CameraMove,
     CheckResult,
@@ -46,6 +47,7 @@ from mvdirector.models import (
     RetryStrategy,
     Shot,
     ShotType,
+    current_motion_facts,
     sanitize_prompt_text,
     update_shot_spec,
     validate_retry_override_for_kind,
@@ -107,6 +109,16 @@ _STRUCTURAL_RESTART_NOTE = (
     "If the shot truly needs a changed state in its first frame, use restart_still with a "
     "restart_note instead of motion prose."
 )
+_CUT_REDESIGN_DIRECTIVE = (
+    "Change the shot, not the seed: complex multi-actor timing or fine-motor prop manipulation "
+    "rarely resolves through extra seeds. Simplify motion_action to one calm single-beat action, "
+    "or propose a before/after cut redesign (show the before-moment here and cut to the aftermath "
+    "in a separate shot, or use restart_still to stage the aftermath in Frame 1)."
+)
+_CUT_REDESIGN_SUGGESTION = (
+    "Change the shot, not the seed: simplify the motion to one calm continuous beat or split "
+    "into a before/after cut redesign."
+)
 
 # Deterministic rewrite when no retry model is available or its rewrite is rejected.
 _STRUCTURAL_FALLBACK_PROSE = {
@@ -154,8 +166,9 @@ def _shot_subject_class(shot: Shot, manifest: Manifest | None = None) -> str:
 
 
 def structural_simplify_directive(
-    shot: Shot, manifest: Manifest | None = None, *, can_restart_still: bool = True
-) -> str:
+    shot: Shot, manifest: Manifest | None = None, *,
+    can_restart_still: bool = True, propose_cut_redesign: bool = False,
+) -> str:  # fmt: skip
     """The structural-simplification directive, worded for who the shot stages."""
     subject = {
         "solo": _STRUCTURAL_SUBJECT_SOLO,
@@ -163,6 +176,8 @@ def structural_simplify_directive(
         "empty": _STRUCTURAL_SUBJECT_EMPTY,
     }[_shot_subject_class(shot, manifest)]
     parts = [STRUCTURAL_SIMPLIFY_DIRECTIVE, subject]
+    if propose_cut_redesign:
+        parts.append(_CUT_REDESIGN_DIRECTIVE)
     if can_restart_still:
         parts.append(_STRUCTURAL_RESTART_NOTE)
     return " ".join(parts)
@@ -214,6 +229,8 @@ class AttemptPlan:
     restart_still: bool = False
     restart_note: str | None = None
     structural_simplify: bool = False
+    propose_cut_redesign: bool = False
+    redesign_suggestion: str | None = None
 
 
 _CONTENT_REFUSAL_ERROR_RE = re.compile(
@@ -346,6 +363,10 @@ _MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
         "attempts during this lead-vocal phrase.",
         ("try_alternate_angle", "simplify_constraint", "try_different_model"),
     ),
+    "complex_timing_or_prop_manipulation": (
+        _CUT_REDESIGN_SUGGESTION,
+        ("simplify_constraint", "try_alternate_angle", "try_different_model"),
+    ),
 }
 
 _DRIFT_INTRUDER = (
@@ -426,6 +447,133 @@ _LIPSYNC_TRACKING_RE = re.compile(
     r"face\s+not\s+tracked|no\s+face\s+detected)\b",
     re.IGNORECASE,
 )
+_CANONICAL_DRIFT_TERMS = (
+    "camera drift", "framing drift", "scale drift", "unintended zoom",
+    "unintended pan", "camera drifted", "camera wandered",
+)  # fmt: skip
+
+
+def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
+    """True when video QC failed due to unintended camera or framing drift."""
+    if qc is None or qc.passed:
+        return False
+    for c in qc.failed_checks:
+        if not c.hard or is_vision_unverified_check(c):
+            continue
+        if c.name in ("camera_stability", "framing_drift"):
+            return True
+        if c.name not in ("vision_spec", "vision_artifacts", "temporal"):
+            continue
+        low = f"{c.detail or ''} {c.fix_hint or ''}".lower()
+        if "remained static" not in low and "stayed static" not in low and any(
+            t in low for t in _CANONICAL_DRIFT_TERMS
+        ):  # fmt: skip
+            return True
+    return False
+
+
+def is_visual_motion_failure(qc: QCReport | None) -> bool:
+    """True when a failed video QC includes a non-lipsync visual, motion, or physics defect."""
+    if qc is None or qc.passed:
+        return False
+    hard = [c for c in qc.failed_checks if c.hard and not is_vision_unverified_check(c)]
+    if not hard:
+        return False
+    if classify_video_lipsync_failure(qc) != "lipsync_tracking":
+        return True
+    return any(
+        c.name not in ("lipsync", "face_present")
+        and not _LIPSYNC_TRACKING_RE.search(f"{c.detail or ''} {c.fix_hint or ''}")
+        for c in hard
+    )
+
+
+def max_static_pinned_shots(total_shots: int, max_share: float = 0.20) -> int:
+    """Maximum shots allowed to use FLF2V same-frame static camera pinning."""
+    bad = total_shots <= 0 or isinstance(max_share, bool) or not math.isfinite(max_share)
+    if bad or max_share <= 0.0:
+        return 0
+    return min(total_shots, int(math.floor(total_shots * min(1.0, float(max_share)) + 1e-9)))
+
+
+def evaluate_flf2v_static_pin(
+    shot: Shot, manifest: Manifest | None, *, max_share: float = 0.20
+) -> tuple[bool, str]:
+    """Check all mandatory guardrails for FLF2V same-frame static camera pinning."""
+    if shot.type is ShotType.LIPSYNC or shot.requires_audio_input:
+        return False, "never pin active lip-sync or audio-driven shots"
+    has_g = bool((shot.end_frame_path or "").strip() or (shot.driving_video or "").strip())
+    if has_g or shot.camera_path_zoom is not None:
+        return False, "shot already specifies an end frame, driving video, or zoom guide"
+    locked = prompts.is_locked_off_non_locomotion_shot
+    if not locked(shot):
+        return False, "never pin locomotion or dynamic-camera shots"
+    if manifest is None:
+        return True, "ok"
+    cap = max_static_pinned_shots(len(manifest.shots), max_share)
+    if cap <= 0:
+        return False, f"per-song static pin cap is 0 ({max_share:.0%} of {len(manifest.shots)})"
+
+    def _active(s: Shot) -> bool:
+        ov, sel = s.video.retry_override, s.video.selected
+        return bool((ov and ov.flf2v_static_pin) or (sel and sel.params.get("flf2v_static_pin")))
+
+    used = sum(1 for s in manifest.shots if s.id != shot.id and _active(s))
+    if not _active(shot):
+        for s in manifest.shots:
+            if s.id == shot.id:
+                if shot.flf2v_static_pin:
+                    break
+                continue
+            pend = s.flf2v_static_pin and not _active(s) and s.video.status != AssetStatus.PASSED
+            if pend and not (s.end_frame_path or "").strip() and locked(s):
+                used += 1
+    if used >= cap:
+        return False, f"per-song static pin cap reached ({used}/{cap}, {max_share:.0%})"
+    return True, "ok"
+
+
+def _trailing_visual_failed_run(cycle_prior: Sequence[Attempt]) -> int:
+    """Trailing visual/motion failed attempts since last pass, profile change, or rewrite."""
+    run, profile = 0, None
+    for a in reversed(cycle_prior):
+        if a.error is not None or _only_vision_unverified_failures(a):
+            continue
+        if a.qc is None or a.qc.passed or not is_visual_motion_failure(a.qc):
+            break
+        if profile is None:
+            profile = a.profile_id
+        elif a.profile_id != profile:
+            break
+        if a.strategy is RetryStrategy.REWRITE_PROMPT:
+            break
+        run += 1
+    return run
+
+
+def is_complex_timing_or_prop_motion(shot: Shot) -> tuple[bool, str | None]:
+    """Detect multi-actor timing or fine-motor prop manipulation from structured shot facts."""
+    sp = shot.spec
+    raw_s = shot.still.prompt_override or (sp.still_scene if sp else "") or shot.still_prompt
+    raw_m = shot.video.prompt_override or (sp.motion_action if sp else "") or shot.motion_prompt
+    facts = current_motion_facts(
+        sp, still_scene=(raw_s or "").strip(), motion_action=(raw_m or "").strip()
+    )
+    if facts is not None and facts.complex_prop_or_timing is not None:
+        return (
+            (True, "complex_timing_or_prop_manipulation")
+            if facts.complex_prop_or_timing
+            else (False, None)
+        )
+    if shot.type is ShotType.BROLL:
+        return False, None
+    chars = sum(1 for c in shot.characters if c and c.strip())
+    props = sum(1 for p in shot.props if p and p.strip())
+    if chars >= 2 and props >= 1:
+        return True, "multi_actor_timing"
+    if props >= 2 and bool(facts is not None and facts.hands_in_frame):
+        return True, "complex_prop_manipulation"
+    return False, None
 
 
 def model_limit_info(category: str) -> ModelLimitInfo | None:
@@ -1308,7 +1456,6 @@ class RetryPolicy:
         identical_limit = self._config.max_identical_prompt_attempts
         if (
             kind is AssetKind.VIDEO
-            and identical_limit is not None
             and strategy
             in (RetryStrategy.NEW_SEED, RetryStrategy.REWRITE_PROMPT, RetryStrategy.ADJUST_PARAMS)
             and pending is None
@@ -1327,19 +1474,28 @@ class RetryPolicy:
             and sum(shot.field_edit_counts.values()) < self._config.max_qc_retries_per_shot
         ):
             identical_run = _identical_failed_prompt_run(cycle_prior)
-            if identical_run >= identical_limit:
+            complex_motion, complex_kind = (
+                is_complex_timing_or_prop_motion(shot)
+                if self._config.complex_motion_redesign
+                else (False, None)
+            )
+            visual_streak = _trailing_visual_failed_run(cycle_prior) if complex_motion else 0
+            identical_hit = identical_limit is not None and identical_run >= identical_limit
+            complex_hit = complex_motion and visual_streak >= 2
+            if identical_hit or complex_hit:
                 log.info(
-                    "%s video: %d failed attempts reused one motion prompt; rewriting with a "
-                    "structural simplification instead of %s",
+                    "%s video: escalating after %d failed attempt(s) (%s) to structural simplify",
                     shot.id,
-                    identical_run,
-                    strategy.value,
+                    max(identical_run, visual_streak) if complex_hit else identical_run,
+                    complex_kind if complex_hit else "identical_prompt",
                 )
                 return AttemptPlan(
                     number=number,
                     strategy=RetryStrategy.REWRITE_PROMPT,
                     seed=self.seed_for(shot, kind, number),
                     structural_simplify=True,
+                    propose_cut_redesign=complex_hit,
+                    redesign_suggestion=_CUT_REDESIGN_SUGGESTION if complex_hit else None,
                 )
         return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
 
@@ -1423,8 +1579,10 @@ class RetryPolicy:
                 clean_slate=clean_slate,
                 can_restart_still=can_restart_still,
                 structural_simplify=plan.structural_simplify,
+                propose_cut_redesign=plan.propose_cut_redesign,
             )
-            structural = plan.structural_simplify
+            structural, redesign = plan.structural_simplify, plan.propose_cut_redesign
+            redesign_note = plan.redesign_suggestion
             plan = self._apply_retry_action(
                 shot,
                 kind,
@@ -1461,7 +1619,10 @@ class RetryPolicy:
                     lipsync_widest_framing=lipsync_widest_framing,
                 )
             if structural and plan.strategy is RetryStrategy.REWRITE_PROMPT:
-                plan = replace(plan, structural_simplify=True)
+                plan = replace(
+                    plan, structural_simplify=True,
+                    propose_cut_redesign=redesign, redesign_suggestion=redesign_note,
+                )  # fmt: skip
             state.director_note = None
         elif plan.strategy is RetryStrategy.ESCALATE_PROFILE and autonomous and not user_owned:
             # When profile escalation preempts REWRITE_PROMPT on a lipsync/face-only failure
@@ -1804,6 +1965,7 @@ class RetryPolicy:
         clean_slate: bool = False,
         can_restart_still: bool = True,
         structural_simplify: bool = False,
+        propose_cut_redesign: bool = False,
     ) -> RetryAction:
         """Propose a structured ``RetryAction`` via the retry LLM or deterministic fallback."""
         prior = [
@@ -1917,7 +2079,10 @@ class RetryPolicy:
             if structural_simplify and kind is AssetKind.VIDEO:
                 extra_sections.append(
                     structural_simplify_directive(
-                        shot, manifest, can_restart_still=can_restart_still
+                        shot,
+                        manifest,
+                        can_restart_still=can_restart_still,
+                        propose_cut_redesign=propose_cut_redesign,
                     )
                 )
 

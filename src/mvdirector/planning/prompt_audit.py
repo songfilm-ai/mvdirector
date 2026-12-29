@@ -22,8 +22,8 @@ combinatorial prompt tests are meant to make them impossible) and never sent for
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.llm.base import call_complete_json
-from mvdirector.models import Manifest, Shot
+from mvdirector.models import Manifest, PromptAuditFinding, Shot, shot_prose_fingerprint
 from mvdirector.planning import prompts
 from mvdirector.planning.glitch_guard import GlitchFinding, rewrite_flagged_shots
 from mvdirector.planning.prompt_intent import CameraMotion, FaceVisibility
@@ -41,7 +41,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-AuditAxis = Literal["framing", "face", "camera", "cut_mode", "mouth"]
+AuditAxis = Literal[
+    "framing", "face", "camera", "cut_mode", "mouth",
+    "direction", "prop_pluralization", "multi_spinner",
+]  # fmt: skip
 PromptKind = Literal["still", "motion"]
 
 _AUDIT_BATCH_SIZE = 6
@@ -51,6 +54,17 @@ _AXIS_VALUES: dict[str, frozenset[str]] = {
     "camera": frozenset({"locked", "moving"}),
     "cut_mode": frozenset({"single_take", "cuts"}),
     "mouth": frozenset({"singing", "closed"}),
+}
+_DIRECTION_VALUES = frozenset({"left", "right", "toward_camera", "away_from_camera"})
+_OPPOSITE_DIRECTIONS = {
+    "left": "right", "right": "left",
+    "toward_camera": "away_from_camera", "away_from_camera": "toward_camera",
+}  # fmt: skip
+_PROP_PLURALIZATION_VALUES = frozenset({"pluralized"})
+_MULTI_SPINNER_VALUES = frozenset({"multiple_spinners"})
+_CROSS_AXIS_TO_CODE = {
+    "direction": "facing_motion_direction_conflict",
+    "prop_pluralization": "singular_prop_pluralized_in_motion",
 }
 _FRAMING_SCALE = {"wide": 0, "medium": 1, "medium_close": 2, "close_up": 3}
 
@@ -65,6 +79,17 @@ these axes, with exactly these values:
   arc, drift or handheld move)
 - cut_mode: single_take | cuts (one continuous shot vs cuts between angles)
 - mouth: singing | closed (the primary subject's mouth)
+- direction: left | right | toward_camera | away_from_camera (for kind=still, the primary subject's
+  explicit facing/orientation; for kind=motion, the primary subject's explicit travel direction
+  ONLY when the motion prompt does NOT explicitly turn around or reverse—ignore camera pans,
+  ambient lighting/weather, and head tilts)
+- prop_pluralization: pluralized (ONLY on kind=motion when the motion prompt explicitly pluralizes
+  a singular hero prop introduced in the shot's still prompt or listed in singular_props—ignore
+  intentionally plural items like gloves/glasses or homograph verbs like 'watches')
+- multi_spinner: multiple_spinners (when the prompt depicts multiple simultaneous spinning/cyclic
+  objects such as fans, wheels, propellers, rotors, turbines, gears, or clock hands that risk
+  conflicting rotation directions—ignore single spinners, stationary/parked objects, or audience
+  fans)
 
 Rules:
 1. 'quote' MUST be copied verbatim from the prompt (a short exact substring, 3-15 words).
@@ -125,10 +150,28 @@ class PromptConflict:
 
 
 @dataclass(frozen=True)
+class PromptAdvisory:
+    """Non-blocking verbatim-verified warning extracted by the composed-prompt audit."""
+
+    shot_id: str
+    kind: PromptKind
+    axis: Literal["multi_spinner"]
+    code: str
+    claims: tuple[AuditClaim, ...]
+
+    def describe(self) -> str:
+        return f"{self.shot_id} {self.kind} {self.code}: " + "; ".join(
+            f"{c.value} ({c.quote!r})" for c in self.claims
+        )
+
+
+@dataclass(frozen=True)
 class PromptAuditReport:
     conflicts: list[PromptConflict]
     rewritten_shot_ids: list[str]
     audited_shots: int
+    advisory_warnings: list[PromptAdvisory] = field(default_factory=list)
+    audited_shot_ids: tuple[str, ...] = ()
 
 
 def _normalize(text: str) -> str:
@@ -213,11 +256,168 @@ def find_prompt_conflicts(
     return conflicts
 
 
+def _extract_verified_claims(
+    composed: str, prose: str, raw_claims: Sequence[tuple[str, str, str]], *,
+    axis: AuditAxis, allowed_values: frozenset[str],
+) -> list[AuditClaim]:  # fmt: skip
+    """Keep only verbatim-quoted ``axis`` claims whose normalized quote appears in ``composed``."""
+    comp_n, prose_n = _normalize(composed), _normalize(prose)
+    seen: set[tuple[str, str]] = set()
+    out: list[AuditClaim] = []
+    for raw_axis, value, quote in raw_claims:
+        val, qn = value.strip().lower().replace("-", "_").replace(" ", "_"), _normalize(quote)
+        if raw_axis.strip().lower() != axis or val not in allowed_values:
+            continue
+        if len(qn) < 3 or qn not in comp_n or (val, qn) in seen:
+            continue
+        seen.add((val, qn))
+        out.append(AuditClaim(axis, val, quote.strip(), bool(prose_n) and qn in prose_n))
+    return out
+
+
+def find_cross_prompt_conflicts(
+    shot: Shot, still_composed: str, still_prose: str,
+    still_raw_claims: Sequence[tuple[str, str, str]],
+    motion_composed: str, motion_prose: str, motion_raw_claims: Sequence[tuple[str, str, str]],
+    *, singular_prop_names: Sequence[str] = (),
+) -> list[PromptConflict]:  # fmt: skip
+    """Deterministically detect still-vs-motion direction and singular-prop conflicts."""
+    out: list[PromptConflict] = []
+    s_dirs = _extract_verified_claims(
+        still_composed, still_prose, still_raw_claims,
+        axis="direction", allowed_values=_DIRECTION_VALUES,
+    )  # fmt: skip
+    m_dirs = _extract_verified_claims(
+        motion_composed, motion_prose, motion_raw_claims,
+        axis="direction", allowed_values=_DIRECTION_VALUES,
+    )  # fmt: skip
+    s_vals, m_vals = {c.value for c in s_dirs}, {c.value for c in m_dirs}
+    for pair in (frozenset({"left", "right"}), frozenset({"toward_camera", "away_from_camera"})):
+        committed = s_vals & pair
+        if len(committed) != 1:
+            continue
+        facing = next(iter(committed))
+        opp = _OPPOSITE_DIRECTIONS[facing]
+        if opp in m_vals and facing not in m_vals:
+            m_hits = [c for c in m_dirs if c.value == opp and c.from_prose]
+            if m_hits:
+                claims = tuple([c for c in s_dirs if c.value == facing] + m_hits)
+                out.append(PromptConflict(shot.id, "motion", "direction", claims, facing))
+    if singular_prop_names or (still_prose or "").strip():
+        plurals = [
+            c for c in _extract_verified_claims(
+                motion_composed, motion_prose, motion_raw_claims,
+                axis="prop_pluralization", allowed_values=_PROP_PLURALIZATION_VALUES,
+            ) if c.from_prose
+        ]  # fmt: skip
+        if plurals:
+            out.append(
+                PromptConflict(shot.id, "motion", "prop_pluralization", tuple(plurals), "singular")
+            )
+    return out
+
+
+def find_advisory_warnings(
+    shot_id: str, kind: PromptKind, composed: str, prose: str,
+    raw_claims: Sequence[tuple[str, str, str]],
+) -> list[PromptAdvisory]:  # fmt: skip
+    """Deterministically verify non-blocking advisory claims (e.g. multi-spinner scenes)."""
+    hits = _extract_verified_claims(
+        composed, prose, raw_claims, axis="multi_spinner", allowed_values=_MULTI_SPINNER_VALUES
+    )
+    return (
+        [PromptAdvisory(shot_id, kind, "multi_spinner", "multi_spinner_scene", tuple(hits))]
+        if hits
+        else []
+    )
+
+
+def _shot_prose_pair(shot: Shot) -> tuple[str, str]:
+    sp = shot.spec
+    s = shot.still.prompt_override or (sp.still_scene if sp else "") or shot.still_prompt
+    m = shot.video.prompt_override or (sp.motion_action if sp else "") or shot.motion_prompt
+    return (s or "").strip(), (m or "").strip()
+
+
+def persist_audit_findings(
+    shots: Sequence[Shot], conflicts: Sequence[PromptConflict],
+    advisory_warnings: Sequence[PromptAdvisory], *,
+    rewritten_ids: Collection[str] = (), audited_shot_ids: Collection[str] | None = None,
+) -> None:  # fmt: skip
+    """Persist unrewritten cross-prompt findings and advisories on each shot."""
+    rewritten_set = set(rewritten_ids)
+    allowed = set(audited_shot_ids) if audited_shot_ids is not None else None
+    c_map: dict[str, list[PromptConflict]] = {}
+    for c in conflicts:
+        if c.axis in _CROSS_AXIS_TO_CODE and not c.composer_only:
+            c_map.setdefault(c.shot_id, []).append(c)
+    a_map: dict[str, list[PromptAdvisory]] = {}
+    for w in advisory_warnings:
+        a_map.setdefault(w.shot_id, []).append(w)
+    for shot in shots:
+        if allowed is not None and shot.id not in allowed:
+            continue
+        sp, mp = _shot_prose_pair(shot)
+        ph, comb = shot_prose_fingerprint(sp, mp), _normalize(f"{sp} {mp}")
+        out, seen = [], set()
+        if shot.id not in rewritten_set:
+            for c in c_map.get(shot.id, ()):
+                code = _CROSS_AXIS_TO_CODE[c.axis]
+                if code not in seen:
+                    seen.add(code)
+                    sn = "; ".join(cl.quote for cl in c.claims if cl.from_prose)[:240]
+                    out.append(
+                        PromptAuditFinding(
+                            code=code, detail=c.describe(), snippet=sn, prose_hash=ph
+                        )
+                    )
+        for w in a_map.get(shot.id, ()):
+            if w.code in seen or (
+                shot.id in rewritten_set
+                and not any(_normalize(cl.quote) in comb for cl in w.claims)
+            ):
+                continue
+            seen.add(w.code)
+            sn = "; ".join(cl.quote for cl in w.claims)[:240]
+            out.append(
+                PromptAuditFinding(code=w.code, detail=w.describe(), snippet=sn, prose_hash=ph)
+            )
+        shot.prompt_audit_findings = out
+
+
+def _shot_singular_prop_names(manifest: Manifest, shot: Shot) -> tuple[str, ...]:
+    bible = manifest.visual_bible
+    props = bible.resolve_props(shot.props) if shot.props else bible.props
+    return tuple(p.name.strip() for p in props if not p.is_plural and p.name.strip())
+
+
 def _conflict_finding(shot: Shot, conflict: PromptConflict) -> GlitchFinding:
     field: Literal["still_prompt", "motion_prompt"] = (
         "still_prompt" if conflict.kind == "still" else "motion_prompt"
     )
     prose_quotes = [c.quote for c in conflict.claims if c.from_prose]
+    if conflict.axis == "direction":
+        facing = (conflict.planned_value or "").replace("_", " ")
+        qs = [c.quote for c in conflict.claims if c.value != conflict.planned_value] or prose_quotes
+        return GlitchFinding(
+            shot_id=shot.id, field="motion_prompt", rule_id="facing_motion_direction_conflict",
+            matched=conflict.describe(),
+            reason="Motion travels opposite to Frame-1 orientation without turning or reversing.",
+            rewrite_guidance=(
+                f"Align motion_prompt with Frame-1 orientation ({facing}) or add an explicit "
+                f"turn/reverse cue; reword: {', '.join(repr(q) for q in qs)}."
+            ),
+        )  # fmt: skip
+    if conflict.axis == "prop_pluralization":
+        return GlitchFinding(
+            shot_id=shot.id, field="motion_prompt", rule_id="singular_prop_pluralized_in_motion",
+            matched=conflict.describe(),
+            reason="Motion pluralizes a singular hero prop, risking object duplication.",
+            rewrite_guidance=(
+                "Keep the singular hero prop strictly singular in motion_prompt; "
+                f"reword: {', '.join(repr(q) for q in prose_quotes)}."
+            ),
+        )  # fmt: skip
     composer_claims = [c for c in conflict.claims if not c.from_prose]
     if conflict.planned_value is not None:
         target = conflict.planned_value.replace("_", " ")
@@ -284,14 +484,20 @@ def audit_composed_prompts(
     wanted = set(shot_ids) if shot_ids is not None else None
     shots = [s for s in manifest.shots if wanted is None or s.id in wanted]
     conflicts: list[PromptConflict] = []
+    advisory_warnings: list[PromptAdvisory] = []
+    audited_ids: list[str] = []
     for start in range(0, len(shots), _AUDIT_BATCH_SIZE):
         batch = shots[start : start + _AUDIT_BATCH_SIZE]
         composed: dict[tuple[str, str], tuple[str, str]] = {}
         blocks: list[str] = []
         for shot in batch:
+            singular_props = _shot_singular_prop_names(manifest, shot)
             for kind, text, prose in _compose(manifest, shot, config, overlay_hook=overlay_hook):
                 composed[(shot.id, kind)] = (text, prose)
-                blocks.append(f"PROMPT id={shot.id} kind={kind}\n{text}")
+                header = f"PROMPT id={shot.id} kind={kind}"
+                if kind == "motion" and singular_props:
+                    header += f" singular_props={', '.join(singular_props)}"
+                blocks.append(f"{header}\n{text}")
         try:
             reply = call_complete_json(
                 llm,
@@ -303,6 +509,7 @@ def audit_composed_prompts(
         except (LLMUnavailableError, LLMError) as exc:
             log.warning("Composed-prompt audit skipped for %d shot(s) (%s)", len(batch), exc)
             continue
+        audited_ids.extend(s.id for s in batch)
         by_id = {s.id: s for s in batch}
         # Merge repeated entries for the same prompt so each conflict is reported once.
         claims_by_key: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
@@ -328,7 +535,29 @@ def audit_composed_prompts(
                     planned=_planned_values(
                         manifest, by_id[shot_id], item_kind, overlay_hook=overlay_hook
                     ),
-                )
+                )  # fmt: skip
+            )
+            advisory_warnings.extend(
+                find_advisory_warnings(shot_id, item_kind, text, prose, raw_claims)
+            )
+        for shot in batch:
+            still_raw = claims_by_key.get((shot.id, "still"), ())
+            motion_raw = claims_by_key.get((shot.id, "motion"), ())
+            if not still_raw and not motion_raw:
+                continue
+            still_text, still_prose = composed[(shot.id, "still")]
+            motion_text, motion_prose = composed[(shot.id, "motion")]
+            conflicts.extend(
+                find_cross_prompt_conflicts(
+                    shot,
+                    still_text,
+                    still_prose,
+                    still_raw,
+                    motion_text,
+                    motion_prose,
+                    motion_raw,
+                    singular_prop_names=_shot_singular_prop_names(manifest, shot),
+                )  # fmt: skip
             )
 
     for conflict in conflicts:
@@ -338,6 +567,8 @@ def audit_composed_prompts(
             )
         else:
             log.warning("Composed prompt conflict: %s", conflict.describe())
+    for warning in advisory_warnings:
+        log.warning("Composed prompt advisory (%s): %s", warning.code, warning.describe())
 
     rewritten: list[str] = []
     if rewrite:
@@ -352,6 +583,10 @@ def audit_composed_prompts(
             rewritten = rewrite_flagged_shots(
                 [(shots_by_id[sid], fs) for sid, fs in by_shot.items()], llm
             )
-    return PromptAuditReport(
-        conflicts=conflicts, rewritten_shot_ids=rewritten, audited_shots=len(shots)
+    persist_audit_findings(
+        shots, conflicts, advisory_warnings, rewritten_ids=rewritten, audited_shot_ids=audited_ids
     )
+    return PromptAuditReport(
+        conflicts=conflicts, rewritten_shot_ids=rewritten, audited_shots=len(shots),
+        advisory_warnings=advisory_warnings, audited_shot_ids=tuple(audited_ids),
+    )  # fmt: skip

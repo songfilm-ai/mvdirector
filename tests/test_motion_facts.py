@@ -127,16 +127,24 @@ def _manifest(shot: Shot) -> Manifest:
 
 def test_reply_tolerates_malformed_values_and_stamps_prose() -> None:
     reply = MotionFactsReply.model_validate(
-        {"action_zone": "Full Body", "travel": "walks", "hands_in_frame": "true", "speaks": 3}
+        {
+            "action_zone": "Full Body",
+            "travel": "walks",
+            "hands_in_frame": "true",
+            "speaks": 3,
+            "complex_prop_or_timing": "true",
+        }
     )
     assert reply.action_zone == "full_body"
     assert reply.travel is None  # unknown value is unreported, never a failed batch
     assert reply.hands_in_frame is True
     assert reply.speaks is None
+    assert reply.complex_prop_or_timing is True
     facts = reply.to_facts("a", "b")
     assert facts is not None
     assert facts.prose_hash == shot_prose_fingerprint("a", "b")
     assert facts.action_zone is ActionZone.FULL_BODY
+    assert facts.complex_prop_or_timing is True
 
 
 def test_empty_reply_stamps_nothing() -> None:

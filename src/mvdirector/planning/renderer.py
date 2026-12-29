@@ -2495,13 +2495,26 @@ def render_end_frame_prompt(
     bound_references: Sequence[str] | None = None,
     bound_prop_names: Mapping[str, str] | None = None,
     reference_notation: str | None = None,
+    locomotion: bool | None = None,
 ) -> str:
     """Compile a coherent end-frame still prompt for first-last-frame video workflows."""
-    ending_note = (
-        f"End-frame moment completing the motion: {resolved.motion_action}"
-        if resolved.motion_action
-        else "End-frame moment holding consistent wardrobe, lighting, and location."
-    )
+    if resolved.motion_action:
+        from mvdirector.planning.prompts import is_locomotion_text
+
+        is_loco = is_locomotion_text(resolved.motion_action) if locomotion is None else locomotion
+        parity_note = (
+            "Keep the exact same set, lighting, horizon line, and camera framing as Frame 1 "
+            "while the subject advances cleanly along the locomotion path."
+            if is_loco
+            else "Match Frame 1 camera distance, framing scale, set layout, wardrobe, and lighting."
+        )
+        ending_note = (
+            f"End-frame moment completing the motion: {resolved.motion_action}. {parity_note}"
+        )
+    else:
+        ending_note = (
+            "End-frame moment holding consistent camera distance, framing, wardrobe, and location."
+        )
     rendered, _ = render_still_prompt_with_report(
         resolved,
         dialect=dialect,

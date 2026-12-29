@@ -1148,6 +1148,19 @@
           "default": null,
           "description": "The subject speaks, talks or whispers (mouth opens).",
           "title": "Speaks"
+        },
+        "complex_prop_or_timing": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The action involves multi-actor physical timing/handoffs or fine-motor prop manipulation prone to video generation failure.",
+          "title": "Complex Prop Or Timing"
         }
       },
       "required": [
@@ -1184,6 +1197,51 @@
       ],
       "title": "ProjectMode",
       "type": "string"
+    },
+    "PromptAuditFinding": {
+      "additionalProperties": false,
+      "description": "Persisted structured finding from LLM-as-parser composed-prompt audit.",
+      "properties": {
+        "code": {
+          "description": "Finding rule code (e.g. 'multi_spinner_scene').",
+          "title": "Code",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Concise description of the audited prompt issue.",
+          "title": "Detail",
+          "type": "string"
+        },
+        "snippet": {
+          "default": "",
+          "description": "Verbatim matched prompt excerpt.",
+          "title": "Snippet",
+          "type": "string"
+        },
+        "severity": {
+          "default": "medium",
+          "description": "Advisory severity level.",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Severity",
+          "type": "string"
+        },
+        "prose_hash": {
+          "default": "",
+          "description": "shot_prose_fingerprint() of the audited shot prose.",
+          "title": "Prose Hash",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "detail"
+      ],
+      "title": "PromptAuditFinding",
+      "type": "object"
     },
     "PropDesign": {
       "additionalProperties": false,
@@ -1498,6 +1556,12 @@
           ],
           "default": null,
           "description": "Adjusted camera move proposed on video retry."
+        },
+        "flf2v_static_pin": {
+          "default": false,
+          "description": "Pin end_image to start still on video retry for drifted locked-off shots.",
+          "title": "Flf2V Static Pin",
+          "type": "boolean"
         }
       },
       "title": "RetryOverride",
@@ -2311,6 +2375,12 @@
           "description": "Optional target end-frame image path for first/last-frame (FLF2V) workflows.",
           "title": "End Frame Path"
         },
+        "flf2v_static_pin": {
+          "default": false,
+          "description": "Opt-in FLF2V pin (end_image = start_image) for locked-off ambient shots.",
+          "title": "Flf2V Static Pin",
+          "type": "boolean"
+        },
         "camera_path_zoom": {
           "anyOf": [
             {
@@ -2762,6 +2832,14 @@
             "type": "string"
           },
           "title": "Applied Edit Fingerprints",
+          "type": "array"
+        },
+        "prompt_audit_findings": {
+          "description": "Persisted composed-prompt audit findings and advisories for this shot.",
+          "items": {
+            "$ref": "#/$defs/PromptAuditFinding"
+          },
+          "title": "Prompt Audit Findings",
           "type": "array"
         },
         "qc_retry_cost_usd": {

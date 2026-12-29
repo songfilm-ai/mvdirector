@@ -273,11 +273,23 @@ class MotionFactsReply(BaseModel):
     speaks: bool | None = Field(
         default=None, description="true if the subject speaks, talks or whispers."
     )
+    complex_prop_or_timing: bool | None = Field(
+        default=None,
+        description=(
+            "true if motion_action involves multi-actor physical timing/handoffs or fine-motor "
+            "prop manipulation prone to video generation failure."
+        ),
+    )
 
     @field_validator(
-        "people_visible", "hands_in_frame", "head_moves", "rhythmic_gesture", "speaks",
+        "people_visible",
+        "hands_in_frame",
+        "head_moves",
+        "rhythmic_gesture",
+        "speaks",
+        "complex_prop_or_timing",
         mode="before",
-    )  # fmt: skip
+    )
     @classmethod
     def _tolerate_bool(cls, value: object) -> object:
         if isinstance(value, bool):

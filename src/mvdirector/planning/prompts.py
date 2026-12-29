@@ -27,6 +27,8 @@ from mvdirector.models import (
     Shot,
     ShotSpec,
     ShotType,
+    SubjectTravel,
+    VideoRole,
     VisualBible,
     current_motion_facts,
     motion_facts_rule_out_travel,
@@ -204,7 +206,8 @@ Hard ShotSpec rules:
    medium_close, or medium framing and write ONE concise instantaneous beat (<= 15 words, 1
    sentence) with no sequential phases or slow extended camera travel. On close_up/medium_close
    vocal shots default to composed stillness: hands relaxed and out of frame, no rhythmic hand chops
-   or garment fiddling; keep a deliberate gesture for an occasional accent beat only.
+   or garment fiddling; keep a deliberate gesture for an occasional accent beat only. Align travel
+   with Frame-1 facing unless turning; keep singular props singular.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on flashback
    shots, populate character_wardrobes for multi-character wardrobe states, set prop_states {prop
@@ -222,7 +225,9 @@ lighting changes, kinetic choreography, and varied framing across beats. Keep st
 words and motion_action <= 25 words without duplicating typed framing, camera_move, or mouth_state
 inside prose. On ultra-short clips (<= 1.5s, marked short_clip=true), prefer tight or medium
 framing and write ONE concise instantaneous motion beat (<= 15 words, 1 sentence) with no
-multi-phase splits. Fill motion_facts truthfully for the prose you wrote.
+multi-phase splits. Align motion direction with Frame-1 facing unless turning or reversing, and
+keep singular hero props singular in motion_action. Fill motion_facts truthfully for the prose you
+wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -266,7 +271,7 @@ RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose
   wording on singing shots.
 - When returning still_scene or motion_action, also return motion_facts reporting truthfully what
   the rewritten prose stages (people_visible, action_zone, hands_in_frame, head_moves,
-  rhythmic_gesture, travel: none|in_place|travels, speaks).
+  rhythmic_gesture, travel: none|in_place|travels, speaks, complex_prop_or_timing).
 Return strictly valid JSON matching the requested schema."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
@@ -276,7 +281,8 @@ camera_move, restart_still, escalate_profile) over prose patches. If prose is ne
 minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing labels, camera-move
 verbs, bracketed tags, quoted lyric words/phrases, or closed-mouth directives on active lip-sync
 shots, and include motion_facts truthfully describing the rewritten prose (people_visible,
-action_zone, hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks).
+action_zone, hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks,
+complex_prop_or_timing).
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
@@ -1215,6 +1221,7 @@ def compose_end_frame_prompt(
         bound_references=bound_references,
         bound_prop_names=_humanize_bound_prop_names(manifest, bound_prop_names),
         reference_notation=reference_notation,
+        locomotion=is_locomotion_shot(shot),
     )
 
 
@@ -1632,6 +1639,53 @@ _HIGH_DRIFT_LOCOMOTION_RE = re.compile(
 )
 
 
+def _effective_motion_text(shot: Shot) -> str:
+    sp = shot.spec.motion_action if shot.spec is not None else ""
+    return (shot.video.prompt_override or sp or shot.motion_prompt or "").strip()
+
+
+def is_locomotion_text(motion_text: str) -> bool:
+    """True when ``motion_text`` describes subject or camera travel."""
+    cleaned = motion_text or ""
+    if not cleaned:
+        return False
+    if has_camera_or_subject_travel(cleaned):
+        return True
+    return any(
+        not _is_non_locomotion_match(cleaned, m)
+        for m in _HIGH_DRIFT_LOCOMOTION_RE.finditer(cleaned)
+    )
+
+
+def is_locomotion_shot(shot: Shot) -> bool:
+    """True when ``shot`` depicts spatial subject locomotion or dance travel."""
+    if shot.video_role is VideoRole.DANCE_SEQUENCE:
+        return True
+    mt, sp = _effective_motion_text(shot), shot.spec
+    raw_s = shot.still.prompt_override or (sp.still_scene if sp else "") or shot.still_prompt
+    facts = current_motion_facts(sp, still_scene=(raw_s or "").strip(), motion_action=mt)
+    if facts is not None and facts.travel is not None:
+        return facts.travel is SubjectTravel.TRAVELS
+    return is_locomotion_text(mt)
+
+
+def is_locked_off_non_locomotion_shot(shot: Shot) -> bool:
+    """True only for locked-off, non-lipsync, non-locomotion ambient shots."""
+    if (
+        shot.type is ShotType.LIPSYNC
+        or shot.requires_audio_input
+        or is_locomotion_shot(shot)
+        or (shot.driving_video or "").strip()
+        or shot.camera_path_zoom is not None
+    ):
+        return False
+    ov, sp = shot.video.retry_override, shot.spec
+    cam = ov.camera_move if (ov and ov.camera_move) else (sp.camera_move if sp else None)
+    if cam is not None and cam is not CameraMove.STATIC:
+        return False
+    return not has_camera_or_subject_travel(_effective_motion_text(shot))
+
+
 MIN_AUTO_FLF2V_SECONDS = 1.5
 
 
@@ -1652,7 +1706,7 @@ def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
         CameraMove.TRACK_LATERAL,
     ):
         return True
-    return bool(_HIGH_DRIFT_LOCOMOTION_RE.search(shot.motion_prompt or ""))
+    return bool(_HIGH_DRIFT_LOCOMOTION_RE.search(_effective_motion_text(shot)))
 
 
 _SOMBER_MOOD_RE = re.compile(

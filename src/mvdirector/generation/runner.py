@@ -70,6 +70,7 @@ from mvdirector.models import (
     AssetState,
     AssetStatus,
     Attempt,
+    CameraMove,
     Character,
     CheckResult,
     CheckStatus,
@@ -83,6 +84,7 @@ from mvdirector.models import (
     ReferenceSet,
     RescueOption,
     RescueSuggestion,
+    RetryOverride,
     RetryStrategy,
     Review,
     ReviewDecision,
@@ -91,6 +93,7 @@ from mvdirector.models import (
     ShotType,
     VideoRole,
     VideoStyle,
+    current_motion_facts,
     update_shot_spec,
 )
 from mvdirector.planning import prompts
@@ -127,8 +130,9 @@ from mvdirector.planning.telemetry import (
     sanitize_rule_slug,
 )
 from mvdirector.project import Project, compute_shot_field_diff, require_safe_id
-from mvdirector.qc.faces import IdentityReference
+from mvdirector.qc.faces import IdentityReference, load_rgb
 from mvdirector.qc.factory import QualityGates
+from mvdirector.qc.image import check_end_frame_framing_parity
 from mvdirector.qc.tiebreaker import (
     PreEscalationTieBreakerRequest,
     TieBreakerHook,
@@ -143,10 +147,14 @@ from mvdirector.retry import (
     RetryPolicy,
     classify_video_lipsync_failure,
     detect_model_limit,
+    evaluate_flf2v_static_pin,
+    is_camera_or_framing_drift_failure,
+    is_complex_timing_or_prop_motion,
     is_escalation_chain_exhausted,
     is_hero_shot,
     is_vision_unretryable_failure,
     is_vision_unverified_check,
+    is_visual_motion_failure,
     model_limit_info,
     select_escalation_profile,
 )
@@ -2012,6 +2020,8 @@ class ShotRunner:
             can_repair = (
                 item_kind is AssetKind.STILL and self._still_repair_template(shot) is not None
             )
+            if item_kind is AssetKind.VIDEO:
+                self._maybe_activate_static_pin_on_drift(shot, state)
             current_profile: ResolvedProfile | None = None
             try:
                 current_profile = self._resolve_profile(
@@ -4416,27 +4426,84 @@ class ShotRunner:
         )
         emit_prompt_event(self._prompt_event_sink, ev)
 
+    def _passes_end_frame_parity(self, shot: Shot, start_path: Path, end_path: Path) -> bool:
+        if not self._project.config.video.end_frame_framing_parity_guard:
+            return True
+        try:
+            start_rgb = load_rgb(start_path)
+        except Exception:  # noqa: BLE001 — non-image test stubs skip parity check
+            return True
+        try:
+            end_rgb = load_rgb(end_path)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Shot %s: unreadable auto end-frame (%s); rejecting.", shot.id, exc)
+            return False
+        parity = check_end_frame_framing_parity(
+            start_rgb, end_rgb,
+            locomotion=prompts.is_locomotion_shot(shot), face_analyzer=self._gates.face_analyzer,
+        )  # fmt: skip
+        if parity.status is CheckStatus.FAILED:
+            log.warning("Shot %s: rejected end-frame mismatch (%s); I2V.", shot.id, parity.detail)
+        return parity.status is not CheckStatus.FAILED
+
     def _has_usable_flf2v_workflow(self, shot: Shot) -> bool:
-        """True when a policy-allowed video profile supports ``first_last_frame``."""
-        del shot
+        """True when a policy-allowed video profile for ``shot`` supports ``first_last_frame``."""
         router = self._get_router()
         if router is not None:
-            prof = router.profiles.get("flf2v")
-            if (
-                prof is not None
-                and router.allows("flf2v")
-                and "first_last_frame" in prof.capabilities.inputs
-            ):
-                return True
+            pid = (shot.video_profile_override or "").strip()
+            cands = (
+                [(pid, router.profiles[pid])] if pid in router.profiles
+                else ([] if pid else list(router.profiles.items()))
+            )  # fmt: skip
             return any(
                 p.capabilities.modality == "video"
-                and router.allows(pid)
+                and router.allows(k)
                 and "first_last_frame" in p.capabilities.inputs
                 and "driving_video" not in p.template.bindings.required
-                for pid, p in router.profiles.items()
+                for k, p in cands
             )
         tpl = self._templates.get("flf2v")
         return tpl is not None and tpl.accepts("end_image")
+
+    def _can_flf2v_static_pin(self, shot: Shot) -> bool:
+        r = self._get_router()
+        return self._has_usable_flf2v_workflow(shot) and not (
+            r is not None and r.effective_requires_audio(shot, AssetKind.VIDEO)
+        )
+
+    def _is_static_pin_active(self, shot: Shot) -> bool:
+        if not self._can_flf2v_static_pin(shot):
+            return False
+        cap = self._project.config.video.flf2v_static_pin_max_share
+        with self._manifest_lock:
+            ov = shot.video.retry_override
+            req = shot.flf2v_static_pin or bool(ov and ov.flf2v_static_pin)
+            return req and evaluate_flf2v_static_pin(shot, self._manifest, max_share=cap)[0]
+
+    def _maybe_activate_static_pin_on_drift(self, shot: Shot, state: AssetState) -> bool:
+        cfg = self._project.config.video
+        if not cfg.flf2v_static_pin_on_drift or not self._can_flf2v_static_pin(shot):
+            return False
+        prior = [
+            a for a in state.pass_attempts(after_fallback=shot.fallback_from is not None)
+            if a.number > state.strategy_reset_through and a.error is None
+        ]  # fmt: skip
+        if not prior or not is_camera_or_framing_drift_failure(prior[-1].qc):
+            return False
+        with self._manifest_lock:
+            existing = shot.video.retry_override
+            if existing is not None and existing.flf2v_static_pin:
+                return True
+            cap = cfg.flf2v_static_pin_max_share
+            ok, reason = evaluate_flf2v_static_pin(shot, self._manifest, max_share=cap)
+            if not ok:
+                log.info("%s video: skipping FLF2V static pin on drift (%s)", shot.id, reason)
+                return False
+            patch = RetryOverride(camera_move=CameraMove.STATIC, flf2v_static_pin=True)
+            shot.video.retry_override = existing.merge(patch) if existing is not None else patch
+            self._persist_manifest(shot.id)
+        log.info("%s video: camera drift on locked-off shot; activating FLF2V static pin.", shot.id)
+        return True
 
     def generate_end_frame(
         self,
@@ -4603,6 +4670,9 @@ class ShotRunner:
                 self._release_shot_client(leased_client, lease_handle, exc_info)
         if not render_dst.is_file():
             return None
+        if not self._passes_end_frame_parity(shot, start_path, render_dst):
+            render_dst.unlink(missing_ok=True)
+            return None
         if render_dst != end_dst:
             render_dst.replace(end_dst)
         if not end_dst.is_file():
@@ -4762,6 +4832,8 @@ class ShotRunner:
                 can_repair = (
                     kind is AssetKind.STILL and self._still_repair_template(shot) is not None
                 )
+                if kind is AssetKind.VIDEO:
+                    self._maybe_activate_static_pin_on_drift(shot, state)
                 current_profile = self._resolve_profile(
                     shot, kind, apply_legacy_lipsync_rescue=False
                 )
@@ -6661,7 +6733,9 @@ class ShotRunner:
                 and still.path is not None
                 and self._project.path(still.path).is_file()
             )
-            if not (has_end_file or has_zoom_guide):
+            still_ok = bool(still and still.path and self._project.path(still.path).is_file())
+            has_pin = still_ok and self._is_static_pin_active(shot)
+            if not (has_end_file or has_zoom_guide or has_pin):
                 return "end_image"
         return None
 
@@ -6705,16 +6779,23 @@ class ShotRunner:
                             kind,
                             effective_requires_audio=req_audio,
                             allow_audio_only=req_audio,
+                            static_pin_active=False,
                         )
                     ):
                         effective_override = prev.profile_id
                     break
         draft = getattr(self, "_draft", False)
         style_ctx = self._style_tags_context()
+        pin_active = kind is AssetKind.VIDEO and self._is_static_pin_active(shot)
+        if pin_active and effective_override is not None:
+            ov_prof = router.profiles.get(effective_override)
+            if ov_prof is None or "first_last_frame" not in ov_prof.capabilities.inputs:
+                pin_active = False
         if (
             kind is AssetKind.VIDEO
             and effective_override is None
             and shot_override is None
+            and not pin_active
             and shot.id in self._shot_video_profiles
         ):
             primary = self._shot_video_profiles[shot.id]
@@ -6726,6 +6807,7 @@ class ShotRunner:
                 style_tags_context=style_ctx,
                 target_profile_override=effective_override,
                 manifest=self._manifest,
+                static_pin_active=pin_active if kind is AssetKind.VIDEO else None,
             )
         if (
             kind is AssetKind.STILL
@@ -6778,6 +6860,7 @@ class ShotRunner:
                         exclude_profiles=excluded,
                         style_tags_context=style_ctx,
                         manifest=self._manifest,
+                        static_pin_active=pin_active,
                     )
                 except ConfigError:
                     break
@@ -7701,6 +7784,11 @@ class ShotRunner:
             return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
         if is_lipsync:
             return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
+        flf = self._templates.get("flf2v")
+        if flf and flf.accepts("end_image") and (
+            (shot.end_frame_path or "").strip() or self._is_static_pin_active(shot)
+        ):  # fmt: skip
+            return flf
         return self._templates["i2v"]
 
     def _has_severe_lipsync_failure(self, shot: Shot) -> bool:
@@ -7944,6 +8032,9 @@ class ShotRunner:
                 end_path = self._project.path(shot.end_frame_path)
                 if end_path.is_file():
                     params["end_image"] = self._upload(end_path, client=client)
+            elif self._is_static_pin_active(shot) and still_path.is_file():
+                params["end_image"] = self._upload(still_path, client=client)
+                attempt.params["flf2v_static_pin"] = True
             elif (
                 shot.camera_path_zoom is not None
                 and not shot.type.shows_singer
@@ -8794,8 +8885,8 @@ class ShotRunner:
     def _infer_exhausted_model_limit(
         self, shot: Shot, kind: AssetKind, state: AssetState
     ) -> ModelLimitInfo | None:
-        """Attach ModelLimitInfo when lead-vocal or background-drift failures stop retries."""
-        if kind is not AssetKind.VIDEO or shot.type is not ShotType.LIPSYNC:
+        """Attach ModelLimitInfo when retries exhaust on persistent motion/lipsync limits."""
+        if kind is not AssetKind.VIDEO:
             return None
         after_fallback = shot.fallback_from is not None
         evaluated = [
@@ -8805,6 +8896,8 @@ class ShotRunner:
         ]
         if not evaluated:
             return None
+        if shot.type is not ShotType.LIPSYNC:
+            return self._infer_complex_motion_limit(shot, evaluated)
         failure_kind = classify_video_lipsync_failure(evaluated[-1].qc)
         if failure_kind == "background_drift":
             return model_limit_info("background_drift")
@@ -8813,6 +8906,18 @@ class ShotRunner:
             or self._project.config.retry.lipsync_fallback_mode == "broll"
         ):
             return model_limit_info("lipsync_tracking")
+        return self._infer_complex_motion_limit(shot, evaluated)
+
+    @staticmethod
+    def _infer_complex_motion_limit(shot: Shot, evaluated: list[Attempt]) -> ModelLimitInfo | None:
+        if len(evaluated) < 2 or not all(is_visual_motion_failure(a.qc) for a in evaluated[-2:]):
+            return None
+        if is_complex_timing_or_prop_motion(shot)[0]:
+            return model_limit_info("complex_timing_or_prop_manipulation")
+        if shot.video.prompt_override and shot.spec is not None:
+            orig_facts = current_motion_facts(shot.spec)
+            if orig_facts is not None and orig_facts.complex_prop_or_timing is True:
+                return model_limit_info("complex_timing_or_prop_manipulation")
         return None
 
     def _can_fall_back_from_lipsync(self, shot: Shot, state: AssetState | None = None) -> bool:
