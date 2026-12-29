@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-12-28
+
+Minor release: opt-in FLF2V static camera pinning for drifting locked-off shots, start/end framing parity for auto end frames, a structured redesign escalation for complex timing and prop shots, cross-prompt audit findings persisted on shots, and new forensic QC rubric items.
+
+### Added
+
+- **FLF2V static camera pinning** (`video.flf2v_static_pin_on_drift`, default `false`; `video.flf2v_static_pin_max_share`, default `0.20`): when a locked-off, non-locomotion, non-lip-sync shot fails QC for camera or framing drift, the retry may pin the FLF2V end image to the start still (`Shot.flf2v_static_pin`, `RetryOverride.flf2v_static_pin`). Guardrails: never on lip-sync or audio-driven shots, dance or travel, shots with an end frame, driving video or zoom guide, or non-static `camera_move`; at most the configured share of shots per song. `ProfileRouter.resolve(..., static_pin_active=)` routes pinned shots to FLF2V and drops the pin on explicit or escalation overrides to a non-FLF2V profile (#291).
+- **Start/end framing parity for auto end frames** (`video.end_frame_framing_parity_guard`, default `true`; `qc.image.check_end_frame_framing_parity`): an auto-generated FLF2V end frame whose aspect ratio, layout, palette or subject scale (face or foreground box) departs from Frame 1 is rejected, with a looser scale tolerance for locomotion shots (#291).
+- **Redesign escalation for complex motion** (`retry.complex_motion_redesign`, default `true`; `MotionFacts.complex_prop_or_timing`): after two trailing visual or motion failures on the same profile with no rewrite in between, a shot the planner tagged as multi-actor timing or fine-motor prop manipulation gets a `rewrite_prompt` with a structural simplification that also proposes a before/after cut redesign (`AttemptPlan.propose_cut_redesign`). Untagged shots fall back to structure only (two or more characters with a prop, or two or more props with hands in frame); B-roll and lip-sync-only failures are excluded. The same rule appears as the `complex_timing_or_prop_manipulation` model-limit category (#291).
+- **Cross-prompt audit findings** (`Shot.prompt_audit_findings`, `PromptAuditFinding`): the composed-prompt audit now also extracts `direction`, `prop_pluralization` and `multi_spinner` claims, keeps only those whose verbatim quote appears in the prompt, and flags Frame-1 facing that conflicts with motion travel (`facing_motion_direction_conflict`) and singular hero props pluralized in motion (`singular_prop_pluralized_in_motion`), plus a `multi_spinner_scene` advisory. Findings carry the `prose_hash` of the audited prose, so consumers ignore them once the prose changes (#291).
+- **Forensic QC rubric:** Vision QC now checks cyclic and rotational physics (spinners, wheels and fans turning inconsistently) and hand anatomy: palm-side nails, wrong-side thumbs (palm/back chirality), and fused or featureless fingers (#291).
+
+### Changed
+
+- **Assembly always strips clip audio:** `clip_command` passes `-an` and maps only the video stream, so audio embedded by a generation profile never reaches the master mix (#291).
+
 ## [2.10.0] - 2026-12-28
 
 Minor release: audio-to-audio sync alignment, a Frame-1 lip-sync readiness check, background-cutout conditioning, viewer-retention pacing, lip-sync tail cutaways with an opt-in mouth-rescue composite, framing-device post hooks, a section lighting anchor, and expressive singing stills with a `video_params_hook`.
