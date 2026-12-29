@@ -3861,6 +3861,7 @@ def merge_or_delete_shot(
     def _video_budget_for_start(start_s: float) -> int:
         return project.config.attempt_budget(start_s, kind=AssetKind.VIDEO)
 
+    video_cfg = project.config.video
     with project.run_lock():
         manifest = project.load_manifest()
         updated, result = merge_or_delete_shot_in_manifest(
@@ -3870,6 +3871,9 @@ def merge_or_delete_shot(
             min_shot_seconds=resolved_min,
             max_shot_seconds=resolved_max,
             video_attempt_budget=_video_budget_for_start,
+            handle_seconds=video_cfg.handle_seconds,
+            frame_multiple=video_cfg.frame_multiple,
+            frame_offset=video_cfg.frame_offset,
         )
         project.state.save_manifest(updated)
     return updated, result

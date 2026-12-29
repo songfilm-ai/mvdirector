@@ -32,9 +32,11 @@ from mvdirector.models import (
     ShotType,
     TimeSpan,
     VisualBible,
+    VocalDynamics,
 )
 from mvdirector.shot_edit import (
     DEFAULT_MAX_MERGED_SHOT_SECONDS,
+    DEFAULT_VIDEO_ATTEMPT_BUDGET,
     ShotMergeError,
     merge_or_delete_shot_in_manifest,
     merge_or_delete_shot_in_manifest_dict,
@@ -431,6 +433,157 @@ def test_api_merge_or_delete_shot_roundtrip(tmp_path: Path) -> None:
     reloaded = api.open_project(proj_dir).load_manifest()
     assert [s.id for s in reloaded.shots] == ["s001", "s003"]
     assert (reloaded.shots[1].start, reloaded.shots[1].end) == (3.5, 10.0)
+    assert reloaded.shots[1].audio_slice.start == 3.25
+    assert reloaded.shots[1].audio_slice.end == 10.0
+    assert reloaded.shots[1].audio_slice.head_handle == 0.25
+    assert (reloaded.shots[1].num_frames - project.config.video.frame_offset) % (
+        project.config.video.frame_multiple
+    ) == 0
+    assert reloaded.shots[1].video.attempts_allowed > len(reloaded.shots[1].video.attempts)
     assert reloaded.shots[1].still.reviewer_approved is True
     assert reloaded.shots[1].video.status is AssetStatus.PENDING
     assert reloaded.shots[0].video.status is AssetStatus.PASSED
+
+
+def test_default_video_attempt_budget_preserves_renderable_attempts() -> None:
+    # Stage 2 (no prior video attempts): omitting video_attempt_budget preserves cycle budget.
+    s1_stage2 = _make_shot(
+        "s001",
+        0,
+        0.0,
+        3.0,
+        video=AssetState(status=AssetStatus.PENDING, attempts_allowed=3),
+    )
+    s2_stage2 = _make_shot(
+        "s002",
+        1,
+        3.0,
+        6.0,
+        video=AssetState(status=AssetStatus.PENDING, attempts_allowed=3),
+    )
+    updated_s2, _ = merge_or_delete_shot_in_manifest(_make_manifest([s1_stage2, s2_stage2]), "s002")
+    assert updated_s2.shots[0].video.attempts_allowed == 3
+
+    # Stage 3 (1 prior video attempt): default budget grants fresh attempts above len(attempts).
+    s1_stage3 = _make_shot("s001", 0, 0.0, 3.0)
+    s2_stage3 = _make_shot("s002", 1, 3.0, 6.0)
+    data = _make_manifest([s1_stage3, s2_stage3]).model_dump(mode="json")
+    merge_or_delete_shot_in_manifest_dict(data, "s002", merge_into="prev")
+    assert data["shots"][0]["video"]["attempts_allowed"] == 4
+    assert data["shots"][0]["video"]["superseded_through"] == 1
+
+    # Synthetic manifest with attempts_allowed=0 falls back to DEFAULT_VIDEO_ATTEMPT_BUDGET.
+    s1_zero = _make_shot("s001", 0, 0.0, 3.0, video=AssetState())
+    s2_zero = _make_shot("s002", 1, 3.0, 6.0, video=AssetState())
+    updated_zero, _ = merge_or_delete_shot_in_manifest(_make_manifest([s1_zero, s2_zero]), "s002")
+    assert updated_zero.shots[0].video.attempts_allowed == DEFAULT_VIDEO_ATTEMPT_BUDGET
+
+    # Explicit non-positive or boolean budget is rejected.
+    with pytest.raises(ShotMergeError) as exc_zero:
+        merge_or_delete_shot_in_manifest(
+            _make_manifest([s1_stage3, s2_stage3]), "s002", video_attempt_budget=0
+        )
+    assert exc_zero.value.status == 400
+    with pytest.raises(ShotMergeError):
+        merge_or_delete_shot_in_manifest(
+            _make_manifest([s1_stage3, s2_stage3]),
+            "s002",
+            video_attempt_budget=True,  # type: ignore[arg-type]
+        )
+
+
+def test_prev_merge_clears_stale_tail_cutaway_and_isolates_inner_handle_mutes() -> None:
+    s1 = _make_shot(
+        "s001",
+        0,
+        0.0,
+        4.0,
+        type=ShotType.LIPSYNC,
+        tail_cutaway_at_seconds=3.2,
+        tail_cutaway_source_shot_id="s003",
+        coverage_group="cov_verse",
+        coverage_cut_times=[2.0],
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s001.wav",
+            start=0.0,
+            end=4.25,
+            head_handle=0.0,
+            mute_spans=[
+                TimeSpan(start=0.4, end=0.8),
+                # Old tail-handle mute silencing s002's singer beyond s001.end.
+                TimeSpan(start=4.0, end=4.25),
+            ],
+        ),
+    )
+    s2 = _make_shot(
+        "s002",
+        1,
+        4.0,
+        7.0,
+        type=ShotType.LIPSYNC,
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s002.wav",
+            start=3.75,
+            end=7.0,
+            head_handle=0.25,
+            mute_spans=[
+                # Old head-handle mute silencing s001's singer before s002.start.
+                TimeSpan(start=3.75, end=4.0),
+                TimeSpan(start=5.5, end=6.0),
+                # Sub-millisecond span that collapses to 0 length after rounding.
+                TimeSpan(start=6.5, end=6.50001),
+            ],
+        ),
+    )
+    s3 = _make_shot("s003", 2, 7.0, 10.0, type=ShotType.BROLL)
+    updated, _ = merge_or_delete_shot_in_manifest(
+        _make_manifest([s1, s2, s3]),
+        "s002",
+        merge_into="prev",
+    )
+    merged = updated.shots[0]
+    assert merged.tail_cutaway_at_seconds is None
+    assert merged.tail_cutaway_source_shot_id is None
+    assert merged.coverage_group is None
+    assert merged.coverage_cut_times == []
+    # Inner handle mutes (3.75..4.0 and 4.0..4.25) must not bleed across the merged cut.
+    assert [(sp.start, sp.end) for sp in merged.audio_slice.mute_spans] == [(0.4, 0.8), (5.5, 6.0)]
+
+
+def test_next_merge_clears_stale_vocal_pre_onset_and_rejects_overlapping_pairs() -> None:
+    s1 = _make_shot("s001", 0, 0.0, 3.0)
+    s2 = _make_shot(
+        "s002",
+        1,
+        3.0,
+        6.0,
+        vocal_dynamics=VocalDynamics(pre_onset_silence_seconds=0.8),
+        coverage_group="cov_chorus",
+    )
+    updated, _ = merge_or_delete_shot_in_manifest(_make_manifest([s1, s2]), "s001")
+    assert updated.shots[0].vocal_dynamics is not None
+    assert updated.shots[0].vocal_dynamics.pre_onset_silence_seconds is None
+    assert updated.shots[0].coverage_group is None
+
+    # Overlapping adjacent pair must be rejected instead of silently coalescing or shrinking.
+    overlap_manifest = _make_manifest(
+        [
+            _make_shot("s001", 0, 0.0, 5.0),
+            _make_shot("s002", 1, 3.0, 8.0),
+        ]
+    )
+    with pytest.raises(ShotMergeError) as exc_ov:
+        merge_or_delete_shot_in_manifest(overlap_manifest, "s002", merge_into="prev")
+    assert exc_ov.value.status == 400
+    assert "overlap" in str(exc_ov.value).lower()
+
+    nested_manifest = _make_manifest(
+        [
+            _make_shot("s001", 0, 0.0, 4.0),
+            _make_shot("s002", 1, 1.0, 3.0),
+            _make_shot("s003", 2, 4.0, 8.0),
+        ]
+    )
+    with pytest.raises(ShotMergeError) as exc_nested:
+        merge_or_delete_shot_in_manifest(nested_manifest, "s002", merge_into="prev")
+    assert exc_nested.value.status == 400
