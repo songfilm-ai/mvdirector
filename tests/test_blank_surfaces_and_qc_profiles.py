@@ -329,3 +329,270 @@ def test_init_project_cli_normalizes_profile_echo_and_does_not_create_dir_on_bad
     assert good_res.exit_code == 0, good_res.output
     assert "(QC profile: strict)" in good_res.output
     assert "  STRICT  " not in good_res.output
+
+
+# ---------------------------------------------------------------------------
+# 3. Planner composited_surface wiring (SF-68): schema, prompts, coverage, timeline -> post
+# ---------------------------------------------------------------------------
+
+
+def test_planner_prompts_and_shot_creative_schema_expose_composited_surface() -> None:
+    from mvdirector.planning import prompts as planning_prompts
+    from mvdirector.planning.planner import ShotCreative
+
+    assert "composited_surface" in planning_prompts.SHOTS_SYSTEM
+    assert "composited_surface" in planning_prompts.VISUAL_SHOTS_SYSTEM
+
+    schema = ShotCreative.model_json_schema()
+    assert "composited_surface" in schema.get("properties", {})
+
+    base = {
+        "id": "s001",
+        "type": "performance",
+        "setting": "studio",
+        "still_scene": "Performer standing beside a dark wall display.",
+        "motion_action": "Performer shifts stance calmly.",
+    }
+    assert (
+        ShotCreative.model_validate({**base, "composited_surface": "screen"}).composited_surface
+        == "screen"
+    )
+    assert (
+        ShotCreative.model_validate({**base, "composited_surface": "  MIRROR "}).composited_surface
+        == "mirror"
+    )
+    assert (
+        ShotCreative.model_validate({**base, "composited_surface": "Sign"}).composited_surface
+        == "sign"
+    )
+    for ignored in (None, "", "   ", "none", "null", "billboard", "window", True, 42):
+        assert (
+            ShotCreative.model_validate({**base, "composited_surface": ignored}).composited_surface
+            is None
+        )
+
+
+def test_shot_model_normalizes_and_validates_composited_surface() -> None:
+    from pydantic import ValidationError
+
+    shot_norm, _ = _make_shot(composited_surface="  SCREEN  ")
+    assert shot_norm.composited_surface == "screen"
+
+    shot_empty, _ = _make_shot(composited_surface="   ")
+    assert shot_empty.composited_surface is None
+
+    for bad in ("window", "projector", True, 123):
+        with pytest.raises(ValidationError):
+            _make_shot(composited_surface=bad)  # type: ignore[arg-type]
+
+
+def test_apply_creative_propagates_composited_surface_and_resolves_conflicts() -> None:
+    from mvdirector.models import SetDesign
+    from mvdirector.planning.planner import ShotCreative, _apply_creative
+
+    bible = VisualBible(
+        settings=[SetDesign(name="studio", description="minimal dark rehearsal studio")]
+    )
+
+    # 1. Blank screen suppresses conflicting diegetic_text right at planning time
+    screen_shot, _ = _make_shot(composited_surface=None)
+    screen_creative = ShotCreative.model_validate(
+        {
+            "id": "s001",
+            "type": "performance",
+            "framing": "medium",
+            "setting": "studio",
+            "still_scene": "Performer standing beside an unlit studio monitor.",
+            "motion_action": "Performer glances across the studio.",
+            "composited_surface": "screen",
+            "diegetic_text": "ON AIR",
+        }
+    )
+    _apply_creative(screen_shot, screen_creative, bible)
+    assert screen_shot.composited_surface == "screen"
+    assert screen_shot.spec is not None
+    assert screen_shot.spec.diegetic_text is None
+
+    # 2. Blank mirror suppresses conflicting mirror_staging right at planning time
+    mirror_shot, _ = _make_shot(composited_surface=None)
+    mirror_creative = ShotCreative.model_validate(
+        {
+            "id": "s001",
+            "type": "performance",
+            "framing": "medium",
+            "setting": "studio",
+            "still_scene": "Performer facing a tall blank mirror frame.",
+            "motion_action": "Performer raises one hand slowly.",
+            "composited_surface": "mirror",
+            "mirror_staging": True,
+        }
+    )
+    _apply_creative(mirror_shot, mirror_creative, bible)
+    assert mirror_shot.composited_surface == "mirror"
+    assert mirror_shot.spec is not None
+    assert mirror_shot.spec.mirror_staging is False
+
+    # 3. Ordinary shot keeps diegetic_text and leaves composited_surface unset
+    normal_shot, _ = _make_shot(composited_surface=None)
+    normal_creative = ShotCreative.model_validate(
+        {
+            "id": "s001",
+            "type": "broll",
+            "framing": "wide",
+            "setting": "studio",
+            "still_scene": "Empty corridor with a painted wooden notice board.",
+            "motion_action": "Dust drifts through angled shaft of light.",
+            "diegetic_text": "STAGE B",
+        }
+    )
+    normal_shot.type = ShotType.BROLL
+    _apply_creative(normal_shot, normal_creative, bible)
+    assert normal_shot.composited_surface is None
+    assert normal_shot.spec is not None
+    assert normal_shot.spec.diegetic_text == "STAGE B"
+
+    # 4. Rule-based fallback clears any stale composited_surface
+    fallback_shot, _ = _make_shot(composited_surface="sign")
+    _apply_creative(fallback_shot, None, bible)
+    assert fallback_shot.composited_surface is None
+
+
+def test_coverage_keeps_composited_surface_shots_one_to_one() -> None:
+    from mvdirector.config import VideoConfig
+    from mvdirector.planning.coverage import apply_multi_take_coverage
+
+    shots = [
+        Shot(
+            id=f"s{i + 1:03d}",
+            index=i,
+            start=i * 1.0,
+            end=(i + 1) * 1.0,
+            audio_slice=AudioSlice(
+                path=f"assets/audio/s{i + 1:03d}.wav",
+                start=i * 1.0,
+                end=(i + 1) * 1.0,
+                head_handle=0.0,
+            ),
+            num_frames=25,
+            type=ShotType.PERFORMANCE,
+            framing=Framing.MEDIUM,
+            section="Chorus",
+            setting="stage",
+            intensity=0.9,
+            composited_surface="screen" if i == 1 else None,
+        )
+        for i in range(4)
+    ]
+    cfg = VideoConfig(multi_take_coverage=True)
+    out = apply_multi_take_coverage(shots, cfg, fps_rate=24)
+    assert any(
+        s.id == "s002" and s.composited_surface == "screen" and not s.coverage_group for s in out
+    )
+
+
+def test_planned_composited_surface_flows_to_timeline_and_post_assemble_hook(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    import yaml
+
+    from mvdirector.models import (
+        Analysis,
+        AssetState,
+        AssetStatus,
+        Attempt,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        SetDesign,
+    )
+    from mvdirector.planning.planner import ShotCreative, _apply_creative
+    from mvdirector.post import PostAssembleContext
+    from mvdirector.project import Project
+
+    root = tmp_path / "proj"
+    (root / "inputs").mkdir(parents=True)
+    (root / "assets" / "videos").mkdir(parents=True)
+    (root / "output").mkdir(parents=True)
+    (root / "inputs" / "mix.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+    cfg = ProjectConfig(title="Surface Flow")
+    cfg.inputs.mix = "inputs/mix.wav"
+    (root / "project.yaml").write_text(
+        yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False), encoding="utf-8"
+    )
+
+    bible = VisualBible(settings=[SetDesign(name="lobby", description="minimal stone lobby")])
+    shot, _ = _make_shot(composited_surface=None)
+    shot.start = 0.0
+    shot.end = 2.0
+    shot.num_frames = 49
+    shot.review = Review(decision=ReviewDecision.APPROVED)
+    vid_rel = "assets/videos/s001_v1.mp4"
+    (root / vid_rel).write_bytes(b"FAKE_MP4")
+    shot.video = AssetState(
+        status=AssetStatus.PASSED,
+        selected_attempt=1,
+        reviewer_approved=True,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=7,
+                prompt="test",
+                path=vid_rel,
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ],
+    )
+    _apply_creative(
+        shot,
+        ShotCreative.model_validate(
+            {
+                "id": "s001",
+                "type": "performance",
+                "framing": "medium",
+                "setting": "lobby",
+                "still_scene": "Performer stands beside a blank dark display screen.",
+                "motion_action": "Performer looks over one shoulder.",
+                "composited_surface": "screen",
+            }
+        ),
+        bible,
+    )
+    project = Project.open(root)
+    project.save_manifest(
+        Manifest(title="Surface Flow", fps=24, duration=2.0, visual_bible=bible, shots=[shot])
+    )
+    project.save_analysis(
+        Analysis(
+            duration=2.0,
+            tempo_bpm=120.0,
+            beats=[0.0, 0.5, 1.0, 1.5],
+            bars=[0.0],
+            bar_intensity=[0.7],
+            vocal_windows=[],
+        )
+    )
+    in_vid = root / "output" / "surface_flow.mp4"
+    in_vid.write_bytes(b"ASSEMBLED_BYTES")
+
+    seen: list[tuple[str | None, str | None]] = []
+
+    def _capture_hook(ctx: PostAssembleContext) -> Path | None:
+        assert ctx.timeline.clips[0].composited_surface == "screen"
+        ov = next(o for o in ctx.timeline.overlays if o.kind == "composited_surface")
+        seen.append((ov.shot_id, ov.surface))
+        shutil.copy2(ctx.input_video, ctx.output_video)
+        return None
+
+    res = api.post_assemble(
+        root,
+        input_video=in_vid,
+        output=root / "output" / "surface_flow_post.mp4",
+        hooks=[],
+        hook_callables=[("capture_surface", _capture_hook)],
+    )
+    assert res.hooks_run == ["capture_surface"]
+    assert seen == [("s001", "screen")]

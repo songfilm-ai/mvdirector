@@ -165,57 +165,51 @@ NARRATIVE_BIBLE_ADDENDUM = (
 )
 
 SHOTS_SYSTEM = """You are a music video director directing a batch of shots using the hybrid v2.0
-ShotSpec contract. Return exactly one entry per shot id. Typed fields OWN framing, camera angle,
-camera move, face visibility, mouth state, and lighting polarity. Free-text prose fields hold ONLY
-concise creative scene/action detail.
+ShotSpec contract. Return one entry per shot id. Typed fields OWN framing, camera angle, camera
+move, face visibility, mouth state, and lighting polarity; prose holds ONLY creative detail.
 
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
-   consecutive shots (avoid back-to-back identical framings on the same character). Lip-sync shots
-   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed. Keep
-   bulky waist-, hip-, or floor-level props to medium or wide shots, never place a second
-   prop-carrying figure directly beside the lead's shoulder in close_up or medium_close portraits,
-   keep each shot's wardrobe tag aligned with the garments described in still_scene, and specify
-   grounded floor/deck/walkway footing beside railings or parapets (never "paces the rail" or "walks
-   the ledge"). If a shot lists required_framing (coverage take), keep that exact framing.
-   Match each shot's setting to its lyric's location and time of day, using every planned chapter
-   location rather than parking consecutive verses on one set. In close-ups, show rain as damp skin
-   or mist, never streams dripping off a beard or chin. Keep architectural B-roll outer left/right
-   frame edges unobstructed by flush foreground pillars or columns, and stage stair ascents with
-   camera_angle=high_angle from the upper landing.
+   consecutive shots (no back-to-back identical framings on one character). Lip-sync shots MUST be
+   close_up or medium_close with face_visibility=frontal for an unobstructed mouth. Keep bulky
+   waist-, hip-, or floor-level props to medium/wide shots, never place a second prop-carrying
+   figure beside the lead's shoulder in close_up/medium_close portraits, match each shot's wardrobe
+   tag to still_scene garments, and specify grounded footing beside railings or parapets (never
+   "paces the rail" or "walks the ledge"). Honor required_framing when listed.
+   Match each shot's setting to its lyric's location and time of day, rotating across every planned
+   chapter location. In close-ups, show rain as damp skin/mist, never streams dripping off a
+   beard/chin. Keep architectural B-roll outer edges free of flush foreground pillars/columns, and
+   stage stair ascents with camera_angle=high_angle from the upper landing.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
    worms_eye.
-3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
-   pan_right, tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop).
-   On stationary lip-sync profiles, use static.
+3. camera_move: ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left, pan_right,
+   tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop); use static
+   on stationary lip-sync profiles.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
-   none (for b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots that
-   stage a background crowd or procession moving away in the same direction (false for audiences,
-   bystanders, facing crowds, or OTS shots). Set mirror_staging=true when a performer faces or
-   touches a mirror/reflective surface; prefer three_quarter or rear on non-lipsync shots (keep
-   frontal/three_quarter on lipsync shots); omit non-essential mirrors.
-5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
-   interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
-   lighting polarity inside still_scene.
-6. motion_action: <= 25 words describing ONE continuous physical action matching the song's actual
-   energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
-   orbits", "locked-off camera", "gentle lateral glide") or mouth-state instructions inside
-   motion_action. NEVER quote or cite lyric words inside motion_action (never "on 'word'"); cue
-   timing by musical beat or phrasing so video never acts out a quoted word. Scale motion complexity
-   to shot duration: on ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up,
-   medium_close, or medium framing and write ONE concise instantaneous beat (<= 15 words, 1
-   sentence) with no sequential phases or slow extended camera travel. On close_up/medium_close
-   vocal shots default to composed stillness: hands relaxed and out of frame, no rhythmic hand chops
-   or garment fiddling; keep a deliberate gesture for an occasional accent beat only. Align travel
-   with Frame-1 facing unless turning; keep singular props singular.
-7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
-   diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on flashback
-   shots, populate character_wardrobes for multi-character wardrobe states, set prop_states {prop
-   id: state id} on shots showing a transforming prop (never an earlier state except in flashbacks),
-   leave smile_intended null unless a vocal shot intends a visible smile (true) or a suppressed one
-   (false), and write visual descriptions in English.
-8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
-   framing and mouth checks.
+   none (b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots with a
+   background crowd/procession moving away together (false for audiences, bystanders, facing
+   crowds, or OTS). Set mirror_staging=true when a performer faces/touches a mirror; prefer
+   three_quarter/rear on non-lipsync (frontal/three_quarter on lipsync); omit non-essential
+   mirrors.
+5. still_scene: <= 40 words for pose, expression, blocking, and focal prop interaction. NEVER
+   repeat framing labels, camera moves, or global lighting polarity inside still_scene.
+6. motion_action: <= 25 words for ONE continuous physical action matching song energy (dynamic for
+   high-energy, restrained for ballads). NEVER write camera moves ("camera orbits", "locked-off
+   camera", "gentle lateral glide") or mouth-state instructions inside motion_action.
+   NEVER quote or cite lyric words ("on 'word'"); cue by beat/phrasing. On ultra-short clips
+   (<= 1.5s, short_clip=true), prefer close_up/medium_close/medium and ONE instantaneous beat
+   (<= 15 words, 1 sentence), no multi-phase splits or slow travel. On close_up/medium_close vocal
+   shots default to composed stillness: hands relaxed out of frame, no rhythmic chops or garment
+   fiddling (accent gestures only). Align travel with Frame-1 facing unless turning; keep singular
+   props singular.
+7. Never emit bracketed tags, raw snake_case, or text overlays unless setting diegetic_text for an
+   in-world sign/note. Set composited_surface ("screen", "mirror", or "sign") ONLY when reserving a
+   blank display/mirror/sign for post-production planar replacement (never with diegetic_text or
+   mirror_staging). Set is_flashback=true on flashbacks, populate character_wardrobes for
+   multi-character states, set prop_states {prop id: state id} for transforming props (never
+   earlier states except flashbacks), leave smile_intended null unless intending a visible smile
+   (true) or suppressed one (false), and write in English.
+8. motion_facts: report truthfully what still_scene and motion_action stage.
 
 Return strictly valid JSON matching the requested schema."""
 
@@ -226,7 +220,9 @@ words and motion_action <= 25 words without duplicating typed framing, camera_mo
 inside prose. On ultra-short clips (<= 1.5s, marked short_clip=true), prefer tight or medium
 framing and write ONE concise instantaneous motion beat (<= 15 words, 1 sentence) with no
 multi-phase splits. Align motion direction with Frame-1 facing unless turning or reversing, and
-keep singular hero props singular in motion_action. Fill motion_facts truthfully for the prose you
+keep singular hero props singular in motion_action. Set composited_surface ("screen", "mirror", or
+"sign") ONLY when reserving a prominent display, mirror, or sign cleanly blank for post-production
+planar replacement (leave null otherwise). Fill motion_facts truthfully for the prose you
 wrote.
 Return strictly valid JSON matching the requested schema."""
 

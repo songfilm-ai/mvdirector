@@ -824,6 +824,7 @@ class ShotCreative(_Reply):
     allow_cuts: bool = False
     background_crowd_receding: bool = False
     mirror_staging: bool = False
+    composited_surface: Literal["screen", "mirror", "sign"] | None = None
     props: list[str] = Field(default_factory=list)
     camera_angle: CameraAnglePreset | None = None
     camera_side: Literal["", "left", "center", "right"] = ""
@@ -981,6 +982,18 @@ class ShotCreative(_Reply):
     def _tolerate_framing_spelling(cls, value: object) -> object:
         normalized = _normalize_choice(value)
         return None if normalized in ("", "none", "null", "n/a") else normalized
+
+    @field_validator("composited_surface", mode="before")
+    @classmethod
+    def _tolerate_composited_surface(
+        cls, value: object
+    ) -> Literal["screen", "mirror", "sign"] | None:
+        if not isinstance(value, str):
+            return None
+        norm = value.strip().lower()
+        if norm in ("screen", "mirror", "sign"):
+            return norm  # type: ignore[return-value]
+        return None
 
 
 class ShotBatchReply(_Reply):
@@ -9347,6 +9360,7 @@ def _apply_rule_based_with_set(
     characters: dict[str, Character] | None = None,
 ) -> None:
     """Apply rule-based direction while keeping a valid set (and b-roll props) from the bible."""
+    shot.composited_surface = None
     if shot.type is ShotType.BROLL:
         apply_rule_based_cutaway(
             shot,
@@ -10591,6 +10605,7 @@ def _apply_creative(
     shot.camera_side = creative.camera_side
     shot.look_direction = creative.look_direction
     shot.ots_shoulder = creative.ots_shoulder
+    shot.composited_surface = creative.composited_surface
 
     parsed_angle = creative.camera_angle or CameraAnglePreset.EYE_LEVEL
     parsed_move = (
@@ -10678,6 +10693,14 @@ def _apply_creative(
         and allows_receding_rear_crowd(shot.type, parsed_vis, parsed_angle, shot.ots_shoulder or "")
     )
     smile_intended = creative.smile_intended if shot.type.shows_singer else None
+    effective_diegetic_text = (
+        None if shot.composited_surface in ("screen", "sign") else creative.diegetic_text
+    )
+    effective_mirror_staging = bool(
+        creative.mirror_staging
+        and parsed_vis is not FaceVisibilityMode.NONE
+        and shot.composited_surface != "mirror"
+    )
     update_shot_spec(
         shot,
         framing=chosen_framing,
@@ -10686,11 +10709,11 @@ def _apply_creative(
         face_visibility=parsed_vis,
         still_scene=clean_still_scene,
         motion_action=clean_motion_action,
-        diegetic_text=creative.diegetic_text,
+        diegetic_text=effective_diegetic_text,
         smile_intended=smile_intended,
         is_tight_insert=is_tight_insert,
         background_crowd_receding=background_crowd_receding,
-        mirror_staging=bool(creative.mirror_staging and parsed_vis is not FaceVisibilityMode.NONE),
+        mirror_staging=effective_mirror_staging,
     )
     if reported_facts is not None and shot.spec is not None:
         # Stamp against the stored (validated) prose so the fingerprint matches exactly.
@@ -11188,6 +11211,7 @@ def _apply_rule_based(
     bible: VisualBible | None = None,
     preferred_framing: Framing | None = None,
 ) -> None:
+    shot.composited_surface = None
     if shot.type is ShotType.BROLL:
         apply_rule_based_cutaway(shot, bible=bible, preferred_framing=preferred_framing)
         return

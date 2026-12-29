@@ -3416,6 +3416,16 @@ class Shot(StrictModel):
             )
         return code
 
+    @field_validator("composited_surface", mode="before")
+    @classmethod
+    def _normalize_composited_surface(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
+        return value
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
