@@ -1594,15 +1594,22 @@ def _resolve_attached_plate_angle(
     attached_plate_path: Path | None,
 ) -> str | None:
     """Identify which angle panel (if any) matches the attached reference set plate."""
+    if attached_plate_path is None:
+        return None
+    attached_posix = attached_plate_path.as_posix().lower()
     panels = getattr(scene, "panels", None)
-    if attached_plate_path is not None and isinstance(panels, Mapping) and panels:
-        attached_posix = attached_plate_path.as_posix().lower()
+    if isinstance(panels, Mapping) and panels:
         for angle, rel in panels.items():
             if not isinstance(rel, str) or not rel.strip():
                 continue
             rel_posix = Path(rel.strip()).as_posix().lstrip("./").lower()
             if attached_posix == rel_posix or attached_posix.endswith(f"/{rel_posix}"):
                 return str(angle).strip().lower()
+    plate = getattr(scene, "plate", None)
+    if isinstance(plate, str) and plate.strip():
+        plate_posix = Path(plate.strip()).as_posix().lstrip("./").lower()
+        if attached_posix == plate_posix or attached_posix.endswith(f"/{plate_posix}"):
+            return None
     override = shot.still.retry_override
     if override is not None and override.plate_angle:
         return str(override.plate_angle).strip().lower()

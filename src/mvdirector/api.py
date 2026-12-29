@@ -211,6 +211,7 @@ __all__ = [
     "load_status",
     "lock_dual_plates",
     "lock_plate",
+    "lock_plate_panel",
     "lock_plate_turnaround",
     "lock_previz",
     "lock_prop",
@@ -1822,6 +1823,8 @@ def generate_plate_turnaround(
                     project.save_manifest(fresh_manifest)
                 project.storage.push()
                 return direct_result
+            manifest = fresh_manifest
+            scene = plates_mod.find_set(manifest, set_name)
 
     seed_rel = scene.plate or scene.panel()
     if not seed_rel:
