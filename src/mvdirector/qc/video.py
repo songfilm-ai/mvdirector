@@ -817,7 +817,7 @@ class VideoQC:
         self._remote_local_qc = remote_local_qc
         self._local_fallback = local_fallback
         self._mouth_lock = threading.Lock()
-        self._owns_mouth = False
+        self._lazy_mouth: MouthTracker | None = None
         self._mouth_unavailable = False
         self._closed = False
 
@@ -825,10 +825,7 @@ class VideoQC:
         """Release any lazily created mouth landmark backend owned by this VideoQC instance."""
         with self._mouth_lock:
             self._closed = True
-            owned = self._mouth if self._owns_mouth else None
-            if self._owns_mouth:
-                self._mouth = None
-                self._owns_mouth = False
+            owned, self._lazy_mouth = self._lazy_mouth, None
         if owned is not None:
             closer = getattr(owned, "close", None)
             if callable(closer):
@@ -836,23 +833,22 @@ class VideoQC:
                     closer()
 
     def _resolve_mouth_tracker(self) -> MouthTracker | None:
-        """Return the active MouthTracker, lazily loading one for real face backends if needed."""
+        """Return the active MouthTracker, lazily loading a dedicated one if needed."""
         if self._mouth is not None:
             return self._mouth
         with self._mouth_lock:
-            if self._mouth is not None:
-                return self._mouth
+            if self._lazy_mouth is not None:
+                return self._lazy_mouth
             if self._closed or self._mouth_unavailable:
                 return None
             if isinstance(self._faces, (MediaPipeFaceAnalyzer, InsightFaceAnalyzer)):
                 try:
-                    self._mouth = MediaPipeMouthTracker()
-                    self._owns_mouth = True
+                    self._lazy_mouth = MediaPipeMouthTracker()
                 except (DependencyMissing, OSError, RuntimeError, ValueError) as exc:
                     log.debug("Lazy face landmarker unavailable for video QC: %s", exc)
                     self._mouth_unavailable = True
                     return None
-            return self._mouth
+            return self._lazy_mouth
 
     def _ensure_local_backends(
         self, reference: IdentityReference | None
@@ -2034,9 +2030,7 @@ class VideoQC:
         for fr, face_hits in sampled_face_hits:
             face_counts.append(len(face_hits))
             face_fracs.append(face_hits[0].height_fraction)
-            if mbox := derive_mouth_box_from_face_bbox(
-                face_hits[0].bbox, fr.shape[1], fr.shape[0]
-            ):
+            if mbox := derive_mouth_box_from_face_bbox(face_hits[0].bbox, fr.shape[1], fr.shape[0]):
                 face_mouth_boxes.append(mbox)
         if face_fracs:
             med_face = float(np.median(face_fracs))
@@ -2229,9 +2223,7 @@ class VideoQC:
                 "camera movement so the mouth can follow the vocal."
             )
         if attribution_note:
-            sync_detail = (
-                f"{sync_detail}; {attribution_note}" if sync_detail else attribution_note
-            )
+            sync_detail = f"{sync_detail}; {attribution_note}" if sync_detail else attribution_note
         if not in_sync and tail_assessment and tail_assessment.tail_cutaway_recommended_at_seconds:
             cut_s = tail_assessment.tail_cutaway_recommended_at_seconds
             suffix = f" (vocal core passed; consider early B-roll tail cutaway at {cut_s:.2f}s)"
@@ -2277,7 +2269,7 @@ class VideoQC:
         if not (reference and sampled_face_hits and len(measurements) >= 2 and needed_singers == 1):
             return None
         singing, visible = manifest.singing_characters(shot), manifest.visible_characters(shot)
-        if reference.is_multi_character and singing and visible and singing[0][0] != visible[0][0]:
+        if singing and visible and singing[0][0] != visible[0][0]:
             return None
         if not any(f.embedding is not None for _, hits in sampled_face_hits for f in hits):
             return None
@@ -2349,7 +2341,8 @@ class VideoQC:
         side = _face_horizontal_label(scored_cx)
         tag = f"face {scored_face_index + 1}/{detected_face_count}" + (f" ({side})" if side else "")
         heights = [
-            fh for m in measurements
+            fh
+            for m in measurements
             if (fh := _finite_number(m.face_height_fraction)) is not None and fh > 0.0
         ]
         is_bg = (
@@ -2359,22 +2352,16 @@ class VideoQC:
             < sorted(heights, reverse=True)[min(needed_singers, len(heights)) - 1]
             * _LIPSYNC_BACKGROUND_FACE_SCALE
         )
-        if embedding_target_idx is not None:
-            if embedding_target_idx == scored_face_index:
-                others = [
-                    c for i, m in enumerate(measurements)
-                    if i != scored_face_index and (c := _finite_number(m.correlation)) is not None
-                ]
-                scored_c = float(measurements[scored_face_index].correlation)
-                if others and max(others) > scored_c + 0.05:
-                    sync_metrics["non_target_best_correlation"] = round(max(others), 4)
-                return True, f"scored {tag} (matched target vocalist)"
-            sync_metrics["target_face_index"] = float(embedding_target_idx)
-            return (
-                False,
-                f"target-face mismatch: scored {tag}, expected target vocalist "
-                f"face {embedding_target_idx + 1}/{detected_face_count}",
-            )
+        if embedding_target_idx is not None and embedding_target_idx == scored_face_index:
+            others = [
+                c
+                for i, m in enumerate(measurements)
+                if i != scored_face_index and (c := _finite_number(m.correlation)) is not None
+            ]
+            scored_c = _finite_number(measurements[scored_face_index].correlation) or 0.0
+            if others and max(others) > scored_c + 0.05:
+                sync_metrics["non_target_best_correlation"] = round(max(others), 4)
+            return True, f"scored {tag} (matched target vocalist)"
         if is_bg and scored_height is not None and heights:
             return (
                 False,
@@ -2435,7 +2422,11 @@ class VideoQC:
                     and isinstance(raw_centers, Sequence)
                     and len(raw_centers) == len(all_tracks)
                 ):
-                    tol = max(0.20, valid_rfbox[2]) if valid_rfbox is not None else 0.20
+                    tol = (
+                        max(0.08, min(0.18, 0.65 * valid_rfbox[2]))
+                        if valid_rfbox is not None
+                        else 0.15
+                    )
                     cands = [
                         (j, abs(cx - scored_cx))
                         for j, raw_cx in enumerate(raw_centers)
@@ -2574,18 +2565,6 @@ class VideoQC:
                 key=lambda pair: (pair[1].face_presence, pair[1].correlation),
             )
         return -1, lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
-
-    def _select_sync_result(
-        self,
-        measurements: list[lipsync.SyncMeasurement],
-        needed_singers: int,
-        multi_capable: bool,
-    ) -> lipsync.SyncMeasurement:
-        """The measurement that decides the shot: the weakest needed singer, or the best face."""
-        _, selected = self._select_sync_result_with_index(
-            measurements, needed_singers, multi_capable
-        )
-        return selected
 
     def _decoy_best_correlation(
         self,

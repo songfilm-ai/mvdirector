@@ -550,10 +550,16 @@ def test_check_still_open_mouth_security_and_concurrency(
         rep = check_still_open_mouth(bad_input, landmarker=lm)  # type: ignore[arg-type]
         assert rep.available is False and rep.is_open is False
 
-    # Oversized file rejected
+    # Oversized file and pixel-count bomb rejected cleanly
     monkeypatch.setattr(faces_mod, "_MAX_STILL_PREFLIGHT_BYTES", 8)
     rep_big = check_still_open_mouth(real_img, landmarker=lm)
-    assert rep_big.available is False and "MiB" in rep_big.reason or "exceeds" in rep_big.reason
+    assert rep_big.available is False and ("MiB" in rep_big.reason or "exceeds" in rep_big.reason)
+    monkeypatch.undo()
+    monkeypatch.setattr(faces_mod, "_MAX_STILL_PREFLIGHT_PIXELS", 100)
+    rep_px = check_still_open_mouth(real_img, landmarker=lm)
+    assert rep_px.available is False and "dimensions" in rep_px.reason
+    rep_arr_px = check_still_open_mouth(np.zeros((20, 20, 3), dtype=np.uint8), landmarker=lm)
+    assert rep_arr_px.available is False and "dimensions" in rep_arr_px.reason
 
     # Concurrent pre-flight invocations stay deterministic and race-free
     monkeypatch.undo()
@@ -784,6 +790,24 @@ def test_lipsync_embedding_attribution_targets_lead_singer_over_mouthing_listene
     assert sync_chk.metrics["non_target_best_correlation"] == pytest.approx(0.96)
     assert "matched target vocalist" in sync_chk.detail
 
+    # When the sole singer is NOT visible[0], a lead-only IdentityReference (e.g., remote QC)
+    # must NOT misattribute visible[0] (listener) as the target vocalist.
+    manifest_b, shot_b = _make_manifest(
+        shot_type=ShotType.LIPSYNC,
+        multi_cast=True,
+        characters=["lead_a", "lead_b"],
+        singers=["lead_b"],
+    )
+    assert ref.is_multi_character is False
+    sync_b = next(
+        c
+        for c in qc._lipsync_checks(frames, 24.0, shot_b, manifest_b, wav_path, reference=ref)
+        if c.name == "lipsync"
+    )
+    assert sync_b.metrics["scored_face_index"] == 1.0
+    assert sync_b.metrics["target_face_matched"] == 0.0
+    assert "matched target vocalist" not in sync_b.detail
+
 
 def test_closed_mouth_high_score_anomaly_caps_and_exempts_negative_boundaries(
     tmp_path: Path,
@@ -970,6 +994,43 @@ def test_closed_mouth_high_score_anomaly_caps_and_exempts_negative_boundaries(
     assert "closed_mouth_anomaly" not in sync_spatial.metrics
     assert "mouth_open_std" not in sync_spatial.metrics
 
+    # 8. Shoulder-to-shoulder two-shot: scored face (cx=0.35, w=0.26) has no landmarks while
+    #    adjacent listener (cx=0.60, distance 0.25) is closed -> must NOT misattribute listener.
+    scorer_adj = _StubMultiScorer(
+        [
+            lipsync.SyncMeasurement(
+                correlation=0.90,
+                lag_frames=0,
+                face_presence=1.0,
+                face_box=(0.22, 0.18, 0.26, 0.34),  # center_x = 0.35
+                face_height_fraction=0.34,
+            ),
+            lipsync.SyncMeasurement(
+                correlation=0.12,
+                lag_frames=0,
+                face_presence=1.0,
+                face_box=(0.47, 0.18, 0.26, 0.34),  # center_x = 0.60
+                face_height_fraction=0.34,
+            ),
+        ]
+    )
+    qc_adj = VideoQC(
+        cfg_blk.qc,
+        cfg_blk.video,
+        None,
+        _StubMouthTracker([flat_closed], centers_x=[0.60]),
+        None,
+        lipsync_scorer=scorer_adj,
+    )
+    sync_adj = next(
+        c
+        for c in qc_adj._lipsync_checks(frames, 24.0, shot_two, manifest_two, wav_path)
+        if c.name == "lipsync"
+    )
+    assert sync_adj.status is CheckStatus.PASSED
+    assert "closed_mouth_anomaly" not in sync_adj.metrics
+    assert "mouth_open_std" not in sync_adj.metrics
+
 
 def test_syncnet_propagates_face_box_and_video_qc_evaluate_roundtrip_and_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -999,6 +1060,8 @@ def test_syncnet_propagates_face_box_and_video_qc_evaluate_roundtrip_and_lifecyc
     assert len(ms) == 2
     assert ms[0].face_box is not None and ms[1].face_box is not None
     assert ms[0].face_box[0] < ms[1].face_box[0]
+    assert ms[0].face_center_x == pytest.approx(0.225, abs=0.01)
+    assert ms[1].face_center_x == pytest.approx(0.7625, abs=0.01)
     assert ms[0].face_height_fraction == pytest.approx(0.35, abs=0.01)
     assert ms[1].face_height_fraction == pytest.approx(0.30, abs=0.01)
 
@@ -1055,7 +1118,7 @@ def test_syncnet_propagates_face_box_and_video_qc_evaluate_roundtrip_and_lifecyc
     assert sync_chk.metrics["scored_face_index"] == 0.0
     assert sync_chk.metrics["detected_face_count"] == 2.0
 
-    # QualityGates.close() invokes VideoQC.close() cleanly
+    # QualityGates.close() invokes VideoQC.close() cleanly and lazy tracker never mutates _mouth
     closed_flag = {"called": False}
 
     class _OwnedMouth:
@@ -1065,12 +1128,15 @@ def test_syncnet_propagates_face_box_and_video_qc_evaluate_roundtrip_and_lifecyc
         def close(self) -> None:
             closed_flag["called"] = True
 
-    vqc._mouth = _OwnedMouth()
-    vqc._owns_mouth = True
-    gates = QualityGates(image=None, video=vqc, face_analyzer=None)  # type: ignore[arg-type]
+    vqc_lazy = VideoQC(cfg.qc, cfg.video, None, None, None)
+    vqc_lazy._lazy_mouth = _OwnedMouth()
+    assert vqc_lazy._mouth is None
+    assert vqc_lazy._resolve_mouth_tracker() is vqc_lazy._lazy_mouth
+    assert vqc_lazy._mouth is None
+    gates = QualityGates(image=None, video=vqc_lazy, face_analyzer=None)  # type: ignore[arg-type]
     gates.close()
     assert closed_flag["called"] is True
-    assert vqc._mouth is None
+    assert vqc_lazy._lazy_mouth is None
 
 
 def test_qa_audit_malformed_measurements_none_landmarker_and_concurrent_video_qc(
@@ -1173,7 +1239,5 @@ def test_qa_audit_malformed_measurements_none_landmarker_and_concurrent_video_qc
     with ThreadPoolExecutor(max_workers=8) as pool:
         outcomes = list(pool.map(_worker, range(16)))
     assert outcomes == [
-        (CheckStatus.FAILED, 1.0) if i % 2 == 0 else (CheckStatus.PASSED, 0.0)
-        for i in range(16)
+        (CheckStatus.FAILED, 1.0) if i % 2 == 0 else (CheckStatus.PASSED, 0.0) for i in range(16)
     ]
-

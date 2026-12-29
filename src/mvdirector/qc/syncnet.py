@@ -873,7 +873,9 @@ class StableSyncNetScorer:
         if not tracks:
             return {"n_visual_windows": 0, "tracks": [], "encoded": [], "track_boxes": []}
         frame_h, frame_w = int(frames_25[0].shape[0]), int(frames_25[0].shape[1])
-        track_boxes: list[tuple[tuple[float, float, float, float] | None, float | None]] = []
+        track_boxes: list[
+            tuple[tuple[float, float, float, float] | None, float | None, float | None]
+        ] = []
         for _, boxes in tracks:
             if boxes and frame_w > 0 and frame_h > 0:
                 x1 = float(np.clip(float(np.median([b[0] for b in boxes])) / frame_w, 0.0, 1.0))
@@ -882,11 +884,10 @@ class StableSyncNetScorer:
                 y2 = float(np.clip(float(np.median([b[3] for b in boxes])) / frame_h, y1, 1.0))
                 bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
                 if bw > 0.0 and bh > 0.0:
-                    track_boxes.append(
-                        ((round(x1, 4), round(y1, 4), round(bw, 4), round(bh, 4)), round(bh, 4))
-                    )
+                    fbox = (round(x1, 4), round(y1, 4), round(bw, 4), round(bh, 4))
+                    track_boxes.append((fbox, round(x1 + 0.5 * bw, 4), round(bh, 4)))
                     continue
-            track_boxes.append((None, None))
+            track_boxes.append((None, None, None))
         n_visual_windows = len(frames_25) - SYNCNET_NUM_FRAMES + 1
         if n_visual_windows <= 0:
             return {
@@ -960,9 +961,9 @@ class StableSyncNetScorer:
         tracks = prepared_visual["tracks"]
         if not tracks:
             return []
-        track_boxes: list[tuple[tuple[float, float, float, float] | None, float | None]] = (
-            prepared_visual.get("track_boxes") or [(None, None)] * len(tracks)
-        )
+        track_boxes: list[
+            tuple[tuple[float, float, float, float] | None, float | None, float | None]
+        ] = prepared_visual.get("track_boxes") or [(None, None, None)] * len(tracks)
 
         n_visual_windows = int(prepared_visual["n_visual_windows"])
         if n_visual_windows <= 0:
@@ -974,7 +975,8 @@ class StableSyncNetScorer:
                     eval_fps=SYNCNET_FPS,
                     confidence=0.0,
                     face_box=tb[0],
-                    face_height_fraction=tb[1],
+                    face_center_x=tb[1],
+                    face_height_fraction=tb[2],
                 )
                 for (p, _), tb in zip(tracks, track_boxes)
             ]
@@ -1023,7 +1025,8 @@ class StableSyncNetScorer:
                         eval_fps=SYNCNET_FPS,
                         confidence=0.0,
                         face_box=tb[0],
-                        face_height_fraction=tb[1],
+                        face_center_x=tb[1],
+                        face_height_fraction=tb[2],
                     )
                     for (p, _), tb in zip(tracks, track_boxes)
                 ]
@@ -1045,11 +1048,15 @@ class StableSyncNetScorer:
                 assert audio_windows is not None
                 v_embeds, a_embeds = self._encode_batches(payload, audio_windows)
             m = score_embedding_sequences(v_embeds, a_embeds, max_lag_steps, presence)
-            fbox, fheight = track_boxes[idx] if idx < len(track_boxes) else (None, None)
+            fbox, fcx, fheight = track_boxes[idx] if idx < len(track_boxes) else (None, None, None)
             lag_frames = m.lag_frames * window_stride if window_stride > 1 else m.lag_frames
             measurements.append(
                 dataclasses.replace(
-                    m, lag_frames=lag_frames, face_box=fbox, face_height_fraction=fheight
+                    m,
+                    lag_frames=lag_frames,
+                    face_box=fbox,
+                    face_center_x=fcx,
+                    face_height_fraction=fheight,
                 )
             )
         return measurements

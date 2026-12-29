@@ -17,7 +17,6 @@ import math
 import os
 import stat
 import threading
-import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -695,7 +694,8 @@ class MediaPipeMouthTracker:
                 bv = [float(np.median([b[i] for b in slot_boxes[slot]])) for i in range(4)]
                 bx, by = max(0.0, min(1.0, bv[0])), max(0.0, min(1.0, bv[1]))
                 med_box = (
-                    round(bx, 4), round(by, 4),
+                    round(bx, 4),
+                    round(by, 4),
                     round(max(0.01, min(1.0 - bx, bv[2])), 4),
                     round(max(0.01, min(1.0 - by, bv[3])), 4),
                 )
@@ -712,6 +712,7 @@ class MediaPipeMouthTracker:
 DEFAULT_STILL_OPEN_MOUTH_THRESHOLD: float = 0.05
 _MAX_STILL_PREFLIGHT_BYTES: int = 50 * 1024 * 1024
 _MAX_STILL_PREFLIGHT_SIDE: int = 16384
+_MAX_STILL_PREFLIGHT_PIXELS: int = 89_478_485
 _SYMLINK_ERRNOS = frozenset(c for c in (errno.ELOOP, getattr(errno, "EMLINK", None)) if c)
 
 
@@ -746,14 +747,16 @@ def _load_preflight_still_rgb(
     if isinstance(image, np.ndarray):
         arr = image
         ok = (
-            arr.size > 0 and arr.dtype != np.bool_ and np.issubdtype(arr.dtype, np.number)
+            arr.size > 0
+            and arr.dtype != np.bool_
+            and np.issubdtype(arr.dtype, np.number)
             and not np.issubdtype(arr.dtype, np.complexfloating)
             and (arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] in (1, 3, 4)))
         )
         if not ok:
             return None, "invalid still image array"
         h, w = arr.shape[:2]
-        if not (0 < h <= max_s and 0 < w <= max_s):
+        if not (0 < h <= max_s and 0 < w <= max_s) or (h * w) > _MAX_STILL_PREFLIGHT_PIXELS:
             return None, f"still image dimensions out of bounds: {w}x{h}"
         if arr.dtype == np.uint8:
             u8 = arr
@@ -765,7 +768,8 @@ def _load_preflight_still_rgb(
                 f = f * 255.0
             u8 = np.clip(np.rint(f), 0.0, 255.0).astype(np.uint8)
         rgb = (
-            np.stack([u8, u8, u8], axis=-1) if u8.ndim == 2
+            np.stack([u8, u8, u8], axis=-1)
+            if u8.ndim == 2
             else (np.repeat(u8, 3, axis=2) if u8.shape[2] == 1 else u8[:, :, :3])
         )
         return np.ascontiguousarray(rgb, dtype=np.uint8), ""
@@ -813,16 +817,19 @@ def _load_preflight_still_rgb(
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", Image.DecompressionBombWarning)
-                    with Image.open(handle) as opened:
-                        w, h = opened.size
-                        if not (0 < w <= max_s and 0 < h <= max_s):
-                            return None, f"still image dimensions out of bounds: {w}x{h}"
-                        rgb = np.asarray(opened.convert("RGB"), dtype=np.uint8)
+                with Image.open(handle) as opened:
+                    w, h = opened.size
+                    if (
+                        not (0 < w <= max_s and 0 < h <= max_s)
+                        or (w * h) > _MAX_STILL_PREFLIGHT_PIXELS
+                    ):
+                        return None, f"still image dimensions out of bounds: {w}x{h}"
+                    rgb = np.asarray(opened.convert("RGB"), dtype=np.uint8)
             except (
-                OSError, ValueError, UnidentifiedImageError,
-                Image.DecompressionBombError, Image.DecompressionBombWarning,
+                OSError,
+                ValueError,
+                UnidentifiedImageError,
+                Image.DecompressionBombError,
             ) as exc:
                 return None, f"could not decode still image: {exc}"
     finally:
@@ -898,14 +905,18 @@ def check_still_open_mouth(
             parsed.append((openness, fh))
     if not parsed:
         return StillOpenMouthReport(
-            False, threshold=eff_threshold, faces_detected=0, available=True,
+            False,
+            threshold=eff_threshold,
+            faces_detected=0,
+            available=True,
             reason="no face landmarks detected on still",
         )
     if any(h > 0.0 for _, h in parsed):
         parsed.sort(key=lambda pair: pair[1], reverse=True)
     lead_h = parsed[0][1]
     fg = [
-        o for i, (o, h) in enumerate(parsed)
+        o
+        for i, (o, h) in enumerate(parsed)
         if not (i > 0 and eff_rel_scale > 0 and lead_h > 0 and h > 0 and h < lead_h * eff_rel_scale)
     ]
     open_indices = tuple(i for i, v in enumerate(fg) if v > eff_threshold)

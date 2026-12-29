@@ -147,8 +147,12 @@ def measure_vocal_mouth_activity(
     if not all(math.isfinite(v) for v in (std, p95, delta, presence)):
         return None
     return VocalMouthActivity(
-        round(std, 4), round(delta, 4), round(p95, 4),
-        int(active_valid.size), active_frames, round(presence, 4),
+        round(std, 4),
+        round(delta, 4),
+        round(p95, 4),
+        int(active_valid.size),
+        active_frames,
+        round(presence, 4),
     )
 
 
