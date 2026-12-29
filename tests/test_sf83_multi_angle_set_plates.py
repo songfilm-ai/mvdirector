@@ -470,3 +470,248 @@ def test_vision_qc_applies_user_photo_exemptions_across_all_uploaded_set_angles(
         )
         assert "real creator-uploaded location photograph" not in wide_text
         assert "REFERENCE SET PLATE" in wide_text or "Set-plate ground truth" in wide_text
+
+
+def test_non_wide_uploads_do_not_alias_wide_or_bypass_missing_wide_synthesis(
+    project: Any, analysis: Any, tmp_path: Path
+) -> None:
+    """Uploading reverse/side/detail without wide must not clone reverse into wide."""
+    write_workflows(project.path("workflows"), {"t2i": ".png", "still": ".png"})
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    manifest.visual_bible.settings = [
+        SetDesign(name="Library", description="Wood-paneled library.")
+    ]
+
+    rev_src = _write_solid_png(tmp_path / "rev.png", (20, 210, 40))
+    side_src = _write_solid_png(tmp_path / "side.png", (30, 50, 220))
+    detail_src = _write_solid_png(tmp_path / "detail.png", (230, 200, 30))
+
+    plates.lock_plate_panel(project, manifest, rev_src, "Library", "reverse", is_user_photo=True)
+    plates.lock_plate_panel(project, manifest, side_src, "Library", "side", is_user_photo=True)
+    plates.lock_plate_panel(project, manifest, detail_src, "Library", "detail", is_user_photo=True)
+
+    scene = manifest.visual_bible.find_set("Library")
+    assert scene is not None
+    assert "wide" not in scene.panels
+    assert "wide" not in scene.panel_sources
+    assert set(scene.panels) == {"reverse", "side", "detail"}
+    assert plates.compose_direct_turnaround_if_complete(project, manifest, "Library") is None
+
+    orig_rev_bytes = project.path(scene.panels["reverse"]).read_bytes()
+    orig_side_bytes = project.path(scene.panels["side"]).read_bytes()
+    orig_detail_bytes = project.path(scene.panels["detail"]).read_bytes()
+
+    ai_sheet = _quadrant_sheet_png(
+        tmp_path / "lib_ai.png",
+        ((220, 30, 30), (10, 10, 10), (15, 15, 15), (20, 20, 20)),
+    )
+    fake = FakeComfy(png=ai_sheet.read_bytes())
+    comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+    templates = load_templates(project, ["still"])
+
+    plates.generate_turnaround(
+        project, manifest, comfy, templates, "Library", preserve_uploaded_angles=True
+    )
+    assert len(fake.queued) == 1
+    assert scene.panel_sources == {
+        "wide": "ai_generated",
+        "reverse": "original",
+        "side": "original",
+        "detail": "original",
+    }
+    assert project.path(scene.panels["reverse"]).read_bytes() == orig_rev_bytes
+    assert project.path(scene.panels["side"]).read_bytes() == orig_side_bytes
+    assert project.path(scene.panels["detail"]).read_bytes() == orig_detail_bytes
+    assert scene.panels["wide"] != scene.panels["reverse"]
+    with Image.open(project.path(scene.panels["wide"])) as wide_im:
+        px = wide_im.convert("RGB").getpixel((wide_im.width // 2, wide_im.height // 2))
+        assert isinstance(px, tuple)
+        assert all(abs(px[i] - (220, 30, 30)[i]) <= 8 for i in range(3)), px
+
+
+def test_mixed_provenance_lock_panel_turnaround_and_edit_preserve_primary_flag(
+    project: Any, analysis: Any, tmp_path: Path
+) -> None:
+    """Uploading a secondary photo onto an AI primary plate keeps plate_is_user_photo=False."""
+    write_workflows(project.path("workflows"), {"t2i": ".png", "still": ".png"})
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    manifest.visual_bible.settings = [SetDesign(name="Lobby", description="Marble lobby.")]
+
+    ai_wide = _write_solid_png(tmp_path / "ai_wide.png", (70, 70, 70))
+    real_rev = _write_solid_png(tmp_path / "real_rev.png", (40, 190, 80))
+    plates.lock_plate(project, manifest, ai_wide, "Lobby", is_user_photo=False)
+    plates.lock_plate_panel(project, manifest, real_rev, "Lobby", "reverse", is_user_photo=True)
+
+    scene = manifest.visual_bible.find_set("Lobby")
+    assert scene is not None
+    assert scene.plate_is_user_photo is False
+    assert scene.panel_sources == {"wide": "ai_generated", "reverse": "original"}
+    assert scene.has_user_photo_plate("reverse") is True
+    assert scene.has_user_photo_plate("wide") is False
+    assert scene.has_user_photo_plate(None) is False
+
+    ai_sheet = _quadrant_sheet_png(
+        tmp_path / "lobby_ai.png",
+        ((60, 60, 60), (10, 10, 10), (80, 90, 100), (110, 120, 130)),
+    )
+    plates.lock_turnaround(project, manifest, ai_sheet, "Lobby", preserve_uploaded_angles=True)
+    assert scene.plate_is_user_photo is False
+    assert scene.panel_sources["reverse"] == "original"
+    assert scene.panel_sources["wide"] == "ai_generated"
+    assert scene.has_user_photo_plate("reverse") is True
+    assert scene.has_user_photo_plate("wide") is False
+
+    # Editing an uploaded wide panel flips wide and primary provenance to AI while keeping reverse.
+    real_wide = _write_solid_png(tmp_path / "real_wide.png", (200, 40, 40))
+    plates.lock_plate_panel(project, manifest, real_wide, "Lobby", "wide", is_user_photo=True)
+    assert scene.plate_is_user_photo is True
+    fake = FakeComfy(png=_write_solid_png(tmp_path / "edited.png", (90, 90, 90)).read_bytes())
+    comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+    templates = load_templates(project, ["still"])
+    plates.edit_plate(
+        project, manifest, comfy, templates, "Lobby", "dim practical sconces", angle="wide"
+    )
+    assert scene.panel_sources["wide"] == "ai_generated"
+    assert scene.panel_sources["reverse"] == "original"
+    assert scene.plate_is_user_photo is False
+    assert scene.has_user_photo_plate("wide") is False
+    assert scene.has_user_photo_plate("reverse") is True
+
+
+def test_in_project_symlinks_rejected_and_lock_false_direct_turnaround_non_destructive(
+    project: Any, analysis: Any, tmp_path: Path
+) -> None:
+    """In-project symlinks are rejected before resolution, and lock=False preserves locked sheet."""
+    assert "lock_plate_panel" in api.__all__
+    with pytest.raises(ConfigError, match="Unknown plate angle"):
+        plates.normalize_plate_angle(None)  # type: ignore[arg-type]
+
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    real_inside = _write_solid_png(project.path("assets/plates/other.png"), (250, 0, 250))
+    in_root_link_rel = "assets/plates/in_root_link.png"
+    in_root_link = project.root / in_root_link_rel
+    in_root_link.parent.mkdir(parents=True, exist_ok=True)
+    in_root_link.symlink_to(real_inside)
+
+    real_dir = project.root / "assets" / "plates" / "real_subdir"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    _write_solid_png(real_dir / "nested.png", (10, 250, 250))
+    dir_link = project.root / "assets" / "plates" / "linked_subdir"
+    dir_link.symlink_to(real_dir)
+
+    assert plates._safe_project_file(project, in_root_link_rel) is None
+    assert plates._safe_project_file(project, "assets/plates/linked_subdir/nested.png") is None
+
+    manifest.visual_bible.settings = [
+        SetDesign(
+            name="Cellar",
+            description="Stone cellar",
+            plate=in_root_link_rel,
+            plate_is_user_photo=True,
+            panels={"wide": in_root_link_rel},
+            panel_sources={"wide": "original"},
+        )
+    ]
+    ai_sheet = _quadrant_sheet_png(
+        tmp_path / "cellar_ai.png",
+        ((50, 60, 70), (60, 70, 80), (70, 80, 90), (80, 90, 100)),
+    )
+    scene = plates.lock_turnaround(
+        project, manifest, ai_sheet, "Cellar", preserve_uploaded_angles=True
+    )
+    assert scene.panel_sources["wide"] == "ai_generated"
+    assert scene.plate_is_user_photo is False
+    assert scene.plate == scene.panels["wide"]
+    assert not (project.root / scene.plate).is_symlink()
+
+    # Upload all 4 real angles, lock sheet, then verify lock=False does not overwrite locked sheet.
+    for angle, color in (
+        ("wide", (210, 30, 30)),
+        ("reverse", (30, 210, 30)),
+        ("side", (30, 30, 210)),
+        ("detail", (210, 210, 30)),
+    ):
+        plates.lock_plate_panel(
+            project,
+            manifest,
+            _write_solid_png(tmp_path / f"cellar_{angle}.png", color),
+            "Cellar",
+            angle,
+            is_user_photo=True,
+        )
+    assert scene.sheet is not None
+    locked_sheet_path = project.path(scene.sheet)
+    locked_sheet_path.write_bytes(b"sentinel-locked-sheet")
+    preview = plates.compose_direct_turnaround_if_complete(project, manifest, "Cellar", lock=False)
+    assert preview is not None
+    assert preview.candidates[0] != locked_sheet_path
+    assert preview.candidates[0].is_file()
+    assert locked_sheet_path.read_bytes() == b"sentinel-locked-sheet"
+    assert preview.sheet == scene.sheet
+
+
+def test_vision_qc_fallback_to_ai_primary_plate_does_not_inherit_missing_panel_provenance(
+    project: Any,
+) -> None:
+    """When shot.plate_angle panel is missing and runner falls back to AI plate, QC sees AI."""
+    still = _write_solid_png(
+        project.path("assets/stills/s00_01.png"), (110, 100, 90), size=(1280, 720)
+    )
+    ai_primary = _write_solid_png(
+        project.path("assets/plates/hall.png"), (70, 70, 70), size=(1280, 720)
+    )
+    shot = Shot(
+        index=0,
+        id="s00",
+        start=0.0,
+        end=4.0,
+        num_frames=96,
+        audio_slice=AudioSlice(start=0.0, end=4.0, head_handle=0.0, path="assets/s00.wav"),
+        type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        setting="Main Hall",
+        plate_angle="reverse",
+        characters=["lead"],
+        still_prompt="Reverse shot in Main Hall.",
+        motion_prompt="Subtle movement.",
+    )
+    manifest = Manifest(
+        title="Fallback QC",
+        duration=4.0,
+        fps=24,
+        character=Character(name="Lead", appearance="jacket"),
+        characters={"lead": Character(name="Lead", appearance="jacket")},
+        visual_bible=VisualBible(
+            style="live-action",
+            exclusions=["no windows", "no text"],
+            rules=["Never show windows."],
+            settings=[
+                SetDesign(
+                    name="Main Hall",
+                    sections=["verse_1"],
+                    description="Bare hall.",
+                    plate=project.rel(ai_primary),
+                    plate_is_user_photo=False,
+                    panels={"reverse": "assets/plates/main_hall/missing_reverse.png"},
+                    panel_sources={"reverse": "original"},
+                )
+            ],
+        ),
+        shots=[shot],
+    )
+    llm = _RecordingLLM()
+    judge = VisionJudge(llm)  # type: ignore[arg-type]
+    iqc = ImageQC(project.config.qc, project.config.video, None, judge)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy),
+        QualityGates(image=iqc, video=None, face_analyzer=None),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {},
+        RunBudget(5),
+    )
+    report = runner._check(shot, AssetKind.STILL, still)
+    assert report.passed is True
+    all_text = "\n".join(b["text"] for b in llm.calls[-1]["content"] if b.get("type") == "text")
+    assert "real creator-uploaded location photograph" not in all_text
