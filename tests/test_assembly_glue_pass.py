@@ -1088,7 +1088,18 @@ def test_qa_stress_parallel_assembly_glue_all_features_enabled(tmp_path: Path) -
 
 def test_qa_adversarial_filter_inputs_rejected_cleanly() -> None:
     """Adversarial / malformed values for glue filters never emit unsafe filtergraph tokens."""
-    for bad_fps in ("24;system(id)", "24,scale=1:1", "24\nformat=gray", "0", "-24", "24/0", ""):
+    for bad_fps in (
+        "24;system(id)",
+        "24,scale=1:1",
+        "24\nformat=gray",
+        "24\n",
+        "2\u0664",
+        "24/1\u0660",
+        "0",
+        "-24",
+        "24/0",
+        "",
+    ):
         assert (
             static_micro_push_filter(0.05, frames=60, width=640, height=360, fps_expr=bad_fps)
             is None
@@ -1125,6 +1136,7 @@ def test_qa_adversarial_filter_inputs_rejected_cleanly() -> None:
         "1+0.06:d=99",
         "1+0.06[out]",
         "1+0.06\\n",
+        "1+0.06\n",
         "1+0.06\nscale=1:1",
         "1\x00",
     ):
@@ -1171,7 +1183,9 @@ def test_still_ken_burns_filter_supersampling_bounds_and_clip_command_guards(
                 f"scale={width * factor}:{height * factor}:flags=bicubic,format=yuv444p,zoompan="
             )
         else:
-            assert kb.startswith("format=yuv444p,zoompan=")
+            assert kb.startswith(
+                f"scale=flags=accurate_rnd:{media.SDR_BT709_SCALE_OPTS},format=yuv444p,zoompan="
+            )
             assert push.startswith("format=yuv444p,zoompan=")
         assert f"s={width}x{height}:fps=24,setsar=1" in kb
         assert f"s={width}x{height}:fps=24,setsar=1" in push
@@ -1228,15 +1242,30 @@ def test_still_ken_burns_filter_supersampling_bounds_and_clip_command_guards(
 
 
 def _blob_track_from_video(video: Path, *, width: int, height: int) -> np.ndarray:
-    """Decode ``video`` to luma frames and return per-frame (x, y) centroid of the bright blob."""
+    """Decode ``video`` raw luma plane and return per-frame (x, y) centroid of the bright blob."""
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(video), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(video),
+            "-vf",
+            "extractplanes=y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-",
+        ],
         check=True,
         capture_output=True,
     ).stdout
     frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width).astype(np.float64)
     bg = float(np.median(frames[:, -16:, -16:]))
-    fg = np.clip(frames - bg, 0.0, None)
+    # Threshold above background so 1-LSB encoder/dither noise across hundreds of thousands of
+    # black pixels cannot bias the global centroid across FFmpeg / libswscale versions.
+    fg = np.where(frames > bg + 4.0, frames - bg, 0.0)
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float64)
     weights = fg.sum(axis=(1, 2))
     return np.stack(
@@ -1275,7 +1304,7 @@ def _push_blob_track(tmp_path: Path, vf: str, *, width: int = 640, height: int =
             "-frames:v",
             "48",
             "-vf",
-            f"{vf},format=gray",
+            f"{vf},extractplanes=y",
             "-c:v",
             "ffv1",
             str(out),
@@ -1298,7 +1327,7 @@ def test_static_micro_push_moves_smoothly_without_integer_crop_jitter(tmp_path: 
     assert np.all(steps[:, 0] <= 0.1) and np.all(steps[:, 1] <= 0.1)
     assert float(np.abs(np.diff(steps, axis=0)).max()) < 0.4
 
-    naive = "zoompan=" + vf.split("zoompan=", 1)[1]
+    naive = "format=yuv444p,zoompan=" + vf.split("zoompan=", 1)[1]
     naive_steps = np.diff(_push_blob_track(tmp_path, naive), axis=0)
     # The un-supersampled crop jitters (~1.0 px step-to-step change on the same input).
     assert float(np.abs(np.diff(naive_steps, axis=0)).max()) > 0.6
@@ -1401,3 +1430,80 @@ def test_still_ken_burns_boundary_geometries_portrait_odd_source_rational_and_2x
     hi_steps = np.diff(_blob_track_from_video(hi_out, width=hi_w, height=hi_h), axis=0)
     assert np.all(hi_steps[:, 0] <= 0.1) and np.all(hi_steps[:, 1] <= 0.1)
     assert float(np.abs(np.diff(hi_steps, axis=0)).max()) < 0.65
+
+
+@needs_ffmpeg
+def test_still_ken_burns_preserves_bt709_tags_and_rgb_fidelity(tmp_path: Path) -> None:
+    """Supersampled still Ken Burns preserves BT.709 color tags and RGB fidelity on RGB/RGBA."""
+    w, h = 320, 180
+    bars = np.zeros((h, w, 3), dtype=np.uint8)
+    expected_bars = [
+        (40, (235, 16, 16)),
+        (120, (16, 235, 16)),
+        (200, (16, 16, 235)),
+        (280, (235, 235, 16)),
+    ]
+    bars[:, :80] = expected_bars[0][1]
+    bars[:, 80:160] = expected_bars[1][1]
+    bars[:, 160:240] = expected_bars[2][1]
+    bars[:, 240:] = expected_bars[3][1]
+    rgb_still = tmp_path / "bars_rgb.png"
+    Image.fromarray(bars).save(rgb_still)
+
+    rgba_color = (210, 110, 45)
+    rgba_still = tmp_path / "swatch_rgba.png"
+    Image.new("RGBA", (w, h), (*rgba_color, 255)).save(rgba_still)
+
+    for stem, still, samples in (
+        ("rgb", rgb_still, expected_bars),
+        ("rgba", rgba_still, [(160, rgba_color)]),
+    ):
+        out = tmp_path / f"kb_{stem}.mp4"
+        media.run(clip_command(ClipPlan(f"c_{stem}", 12, still, False, 0.0), out, w, h, 24))
+        probe = json.loads(
+            subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=color_range,color_space,color_primaries,color_transfer",
+                    "-of",
+                    "json",
+                    str(out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )["streams"][0]
+        assert probe["color_range"] == "tv"
+        assert probe["color_space"] == "bt709"
+        assert probe["color_primaries"] == "bt709"
+        assert probe["color_transfer"] == "bt709"
+
+        raw_rgb = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(out),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
+            check=True,
+            capture_output=True,
+        ).stdout
+        frame0 = np.frombuffer(raw_rgb, dtype=np.uint8).reshape(h, w, 3)
+        for sample_x, expected_rgb in samples:
+            got = tuple(int(v) for v in frame0[h // 2, sample_x])
+            delta = max(abs(a - b) for a, b in zip(got, expected_rgb, strict=True))
+            assert delta <= 4, f"{stem} x={sample_x}: got={got} expected={expected_rgb}"

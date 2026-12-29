@@ -87,7 +87,7 @@ _ZOOMPAN_SUPERSAMPLE_4X_MAX_DIM = 2048
 _ZOOMPAN_MAX_DIM = 16384
 _STILL_KEN_BURNS_ZOOM = 0.06
 _MAX_FFMPEG_THREADS = 64
-_FPS_EXPR_RE = re.compile(r"^[1-9]\d*(?:/[1-9]\d*)?\Z")
+_FPS_EXPR_RE = re.compile(r"^[1-9][0-9]*(?:/[1-9][0-9]*)?\Z")
 _ZOOM_EXPR_RE = re.compile(r"^[0-9A-Za-z_+\-*/.,()]+\Z")
 _SAME_SET_MAX_MATRIX_DEVIATION = 0.14
 _SAME_SET_MAX_BIAS = 0.08
@@ -307,6 +307,8 @@ def _supersampled_zoompan_filter(
         f"s={width}x{height}:fps={fps_expr},setsar=1"
     )
     if supersample <= 1:
+        if bt709_scale_opts:
+            return f"scale=flags=accurate_rnd:{media.SDR_BT709_SCALE_OPTS},{zoompan}"
         return zoompan
     scale_tail = f":{media.SDR_BT709_SCALE_OPTS}" if bt709_scale_opts else ""
     return f"scale={width * supersample}:{height * supersample}:flags=bicubic{scale_tail},{zoompan}"
