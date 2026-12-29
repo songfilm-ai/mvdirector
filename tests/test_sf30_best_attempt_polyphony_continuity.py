@@ -470,14 +470,21 @@ def test_prop_placement_continuity_inherits_stabilizes_blips_and_preserves_picku
     assert find_prop_placement_jumps(manifest) == []
 
 
-def test_shot_creative_coerces_prop_placement_aliases() -> None:
+def test_shot_creative_keeps_only_typed_prop_placements() -> None:
     creative = planner.ShotCreative(
         id="s001",
         type=ShotType.PERFORMANCE,
         setting="Warehouse Loft",
         still_scene="Musician stands by windows.",
         motion_action="Strums steadily.",
-        prop_placements={"guitar": "slung", "lantern": "held", "amp": "floor", "bad": "flying"},
+        prop_placements={
+            "guitar": "Mounted",
+            "lantern": " carried ",
+            "amp": PropPlacement.RESTING,
+            "bad": "flying",
+            "": "resting",
+            "drum": 3,
+        },
     )
     assert creative.prop_placements == {
         "guitar": PropPlacement.MOUNTED,

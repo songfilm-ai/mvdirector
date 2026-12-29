@@ -800,15 +800,6 @@ def _strip_legacy_shot_creative_schema(schema: dict[str, Any]) -> None:
         schema["required"] = [r for r in req if r not in ("still_prompt", "motion_prompt")]
 
 
-_PROP_PLACEMENT_ALIASES: dict[str, PropPlacement] = {
-    **dict.fromkeys(("carried", "held", "in_hand", "wielded"), PropPlacement.CARRIED),
-    **dict.fromkeys(("mounted", "worn", "slung", "strapped", "clipped"), PropPlacement.MOUNTED),
-    **dict.fromkeys(
-        ("resting", "surface", "set_down", "table", "stand", "floor"), PropPlacement.RESTING
-    ),
-}
-
-
 class ShotCreative(_Reply):
     model_config = ConfigDict(
         extra="ignore",
@@ -887,17 +878,13 @@ class ShotCreative(_Reply):
         for k, v in value.items():
             if not (isinstance(k, str) and (ks := k.strip())):
                 continue
-            mapped = (
-                v
-                if isinstance(v, PropPlacement)
-                else _PROP_PLACEMENT_ALIASES.get(
-                    "_".join(v.strip().lower().replace("-", " ").split())
-                )
-                if isinstance(v, str)
-                else None
-            )
-            if mapped is not None:
-                out[ks] = mapped
+            if isinstance(v, PropPlacement):
+                out[ks] = v
+            elif isinstance(v, str):
+                try:
+                    out[ks] = PropPlacement(v.strip().casefold())
+                except ValueError:
+                    continue
         return out
 
     @field_validator("is_flashback", "background_crowd_receding", "mirror_staging", mode="before")
