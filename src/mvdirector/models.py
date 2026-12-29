@@ -3807,6 +3807,7 @@ PANEL_NAMES = ("front", "profile", "three_quarter", "face")
 COLUMNS_PANEL_NAMES = ("face", "profile", "front", "back")
 HEADLESS_3PANEL_NAMES = ("front", "side", "back")
 PLATE_ANGLE_NAMES = ("wide", "reverse", "side", "detail")
+PlatePanelSource = Literal["original", "ai_generated"]
 BASE_STATE = "base"  # reference key used when a character has no wardrobe states
 
 
@@ -4065,10 +4066,48 @@ class SetDesign(StrictModel):
         default_factory=dict,
         description="Cropped set plate panels keyed by angle (wide, reverse, side, detail).",
     )
+    panel_sources: dict[str, PlatePanelSource] = Field(
+        default_factory=dict,
+        description=(
+            "Per-angle provenance keyed by plate angle (wide, reverse, side, detail) "
+            "with values 'original' (creator-uploaded photo) or 'ai_generated'."
+        ),
+    )
     spot_path: str | None = Field(
         default=None,
         description="Optional project-relative spatial/relighting spot plate path.",
     )
+
+    @field_validator("panel_sources", mode="before")
+    @classmethod
+    def _validate_panel_sources(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("panel_sources must be a mapping of angle name to provenance.")
+        out: dict[str, str] = {}
+        for raw_key, raw_val in value.items():
+            if not isinstance(raw_key, str):
+                raise ValueError(
+                    f"panel_sources key must be a string, got {type(raw_key).__name__}"
+                )
+            key = raw_key.strip().lower()
+            if key not in PLATE_ANGLE_NAMES:
+                allowed = ", ".join(PLATE_ANGLE_NAMES)
+                raise ValueError(f"Unknown plate angle {raw_key!r}; expected one of: {allowed}.")
+            if not isinstance(raw_val, str):
+                raise ValueError(
+                    f"panel_sources value for '{key}' must be a string, "
+                    f"got {type(raw_val).__name__}"
+                )
+            val = raw_val.strip().lower()
+            if val not in ("original", "ai_generated"):
+                raise ValueError(
+                    f"Invalid panel_sources value {raw_val!r} for '{key}'; "
+                    "expected 'original' or 'ai_generated'."
+                )
+            out[key] = val
+        return out
 
     @field_validator("scale_bounds", mode="before")
     @classmethod
@@ -4083,6 +4122,8 @@ class SetDesign(StrictModel):
             data.pop("weather", None)
         if not data.get("scale_bounds"):
             data.pop("scale_bounds", None)
+        if not data.get("panel_sources"):
+            data.pop("panel_sources", None)
         return data
 
     @field_validator("spot_path")
@@ -4119,6 +4160,21 @@ class SetDesign(StrictModel):
         if "wide" in self.panels:
             return self.panels["wide"]
         return next(iter(self.panels.values()), None)
+
+    def has_user_photo_plate(self, angle: str | None = None) -> bool:
+        """Return True when the requested angle (or set plate overall) is a creator photo."""
+        if angle:
+            norm = angle.strip().lower()
+            source = self.panel_sources.get(norm)
+            if source == "original":
+                return True
+            if source == "ai_generated":
+                return bool(self.plate_is_user_photo)
+        if self.plate_is_user_photo:
+            return True
+        if not self.plate:
+            return any(src == "original" for src in self.panel_sources.values())
+        return False
 
 
 class PropState(StrictModel):
