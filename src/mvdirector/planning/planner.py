@@ -4826,6 +4826,7 @@ def _shorten_overlong_static_inserts(
             not _is_static_detail_insert(shot)
             or shot.allow_cuts
             or (shot.coverage_group or "").strip()
+            or shot.composited_surface is not None
         ):
             new_shots.append(shot)
             i += 1
@@ -5207,6 +5208,7 @@ def _promote_broll_to_character_shot(
     shot.type = target_type
     shot.lock_mouth = (not is_ls) and bool((shot.lyrics or "").strip())
     shot.requires_audio_input = is_ls
+    shot.composited_surface = None
     shot.setting = shot.setting or (
         manifest.visual_bible.settings[0].name if manifest.visual_bible.settings else "stage"
     )
@@ -5366,6 +5368,7 @@ def _cap_pre_chorus_cutaways(
                     "props": [],
                     "prop_states": {},
                     "allow_cuts": False,
+                    "composited_surface": None,
                     "coverage_group": None,
                     "coverage_cut_times": [],
                     "audio_slice": AudioSlice(
@@ -5500,6 +5503,7 @@ def _enforce_viewer_retention_pacing(
                     f"{subject} clearly visible in {target.setting or 'the scene'}, "
                     "expressive face catching the key light."
                 )
+                target.composited_surface = None
             update_shot_spec(target, **patch)
         if target is not None:
             log.info(
@@ -5577,6 +5581,7 @@ def _enforce_viewer_retention_pacing(
                 f"{subject} singing directly toward camera in {chosen.setting or 'the scene'}."
             )
             ls_patch["diegetic_text"] = None
+            chosen.composited_surface = None
         update_shot_spec(chosen, **ls_patch)
     log.info(
         "%s: enforced active singing by %.1fs (vocal onset=%.2fs)",
@@ -8247,6 +8252,7 @@ def _direct_shots(
                         energy = (
                             "high-energy" if pace_label(shot.intensity) == "high" else "restrained"
                         )
+                        shot.composited_surface = None
                         update_shot_spec(
                             shot,
                             framing=Framing.MEDIUM_CLOSE,
@@ -10598,14 +10604,18 @@ def _apply_creative(
     ) > _TIGHT_TO_WIDE.index(lipsync_widest):
         chosen_framing = lipsync_widest  # a wider shot hides the mouth
     shot.setting = _resolve_set(bible, creative.setting, shot.id)
-    shot.allow_cuts = bool(allow_multicut and creative.allow_cuts)
+    shot.composited_surface = (
+        None if (shot.coverage_group or "").strip() else creative.composited_surface
+    )
+    shot.allow_cuts = bool(
+        allow_multicut and creative.allow_cuts and shot.composited_surface is None
+    )
     shot.props = _resolve_props(bible, creative.props, shot.id)
     shot.prop_states = _resolve_prop_states(bible, creative.prop_states, shot.props, shot.id)
     shot.camera_angle = creative.camera_angle.value if creative.camera_angle is not None else ""
     shot.camera_side = creative.camera_side
     shot.look_direction = creative.look_direction
     shot.ots_shoulder = creative.ots_shoulder
-    shot.composited_surface = creative.composited_surface
 
     parsed_angle = creative.camera_angle or CameraAnglePreset.EYE_LEVEL
     parsed_move = (
@@ -11065,6 +11075,7 @@ def apply_rule_based_cutaway(
     shot.lock_mouth = False
     shot.look_direction = ""
     shot.ots_shoulder = ""
+    shot.composited_surface = None
 
     prop = _select_cutaway_prop(
         shot,

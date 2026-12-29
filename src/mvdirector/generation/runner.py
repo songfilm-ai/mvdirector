@@ -872,6 +872,7 @@ class _CutawayShotSnapshot(NamedTuple):
     requires_audio_input: bool
     image_profile: str | None
     video_profile: str | None
+    composited_surface: Literal["screen", "mirror", "sign"] | None = None
 
 
 def _apply_cutaway_snapshot(shot: Shot, snap: _CutawayShotSnapshot) -> None:
@@ -912,6 +913,7 @@ def _apply_cutaway_snapshot(shot: Shot, snap: _CutawayShotSnapshot) -> None:
     shot.requires_audio_input = snap.requires_audio_input
     shot.image_profile = snap.image_profile
     shot.video_profile = snap.video_profile
+    shot.composited_surface = snap.composited_surface
 
 
 @dataclass
@@ -9058,6 +9060,7 @@ class ShotRunner:
                 requires_audio_input=shot.requires_audio_input,
                 image_profile=shot.image_profile,
                 video_profile=shot.video_profile,
+                composited_surface=shot.composited_surface,
             )
             try:
                 shot.fallback_from, shot.type = shot.type, ShotType.BROLL

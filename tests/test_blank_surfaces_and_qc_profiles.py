@@ -342,6 +342,8 @@ def test_planner_prompts_and_shot_creative_schema_expose_composited_surface() ->
 
     assert "composited_surface" in planning_prompts.SHOTS_SYSTEM
     assert "composited_surface" in planning_prompts.VISUAL_SHOTS_SYSTEM
+    assert "exactly one entry per shot id" in planning_prompts.SHOTS_SYSTEM
+    assert len(planning_prompts.SHOTS_SYSTEM.split()) < 600
 
     schema = ShotCreative.model_json_schema()
     assert "composited_surface" in schema.get("properties", {})
@@ -451,16 +453,128 @@ def test_apply_creative_propagates_composited_surface_and_resolves_conflicts() -
     assert normal_shot.spec is not None
     assert normal_shot.spec.diegetic_text == "STAGE B"
 
-    # 4. Rule-based fallback clears any stale composited_surface
+    # 4. Rule-based fallback clears any stale composited_surface (including direct cutaway rescue)
     fallback_shot, _ = _make_shot(composited_surface="sign")
     _apply_creative(fallback_shot, None, bible)
     assert fallback_shot.composited_surface is None
 
+    from mvdirector.planning.planner import (
+        _promote_broll_to_character_shot,
+        apply_rule_based_cutaway,
+    )
+
+    cutaway_shot, _ = _make_shot(composited_surface="screen")
+    from mvdirector.generation.runner import _apply_cutaway_snapshot, _CutawayShotSnapshot
+
+    snap = _CutawayShotSnapshot(
+        fallback_from=cutaway_shot.fallback_from,
+        type=cutaway_shot.type,
+        continuity=cutaway_shot.continuity,
+        setting=cutaway_shot.setting,
+        framing=cutaway_shot.framing,
+        camera_angle=cutaway_shot.camera_angle,
+        look_direction=cutaway_shot.look_direction,
+        ots_shoulder=cutaway_shot.ots_shoulder,
+        props=list(cutaway_shot.props),
+        allow_cuts=cutaway_shot.allow_cuts,
+        lock_mouth=cutaway_shot.lock_mouth,
+        character=cutaway_shot.character,
+        characters=list(cutaway_shot.characters),
+        singers=list(cutaway_shot.singers),
+        wardrobe=cutaway_shot.wardrobe,
+        character_wardrobes=dict(cutaway_shot.character_wardrobes),
+        still_prompt=cutaway_shot.still_prompt,
+        motion_prompt=cutaway_shot.motion_prompt,
+        spec=cutaway_shot.spec.model_copy(deep=True) if cutaway_shot.spec is not None else None,
+        still=cutaway_shot.still.model_copy(deep=True),
+        image_role=cutaway_shot.image_role,
+        video_role=cutaway_shot.video_role,
+        requires_audio_input=cutaway_shot.requires_audio_input,
+        image_profile=cutaway_shot.image_profile,
+        video_profile=cutaway_shot.video_profile,
+        composited_surface=cutaway_shot.composited_surface,
+    )
+    apply_rule_based_cutaway(cutaway_shot, bible)
+    assert cutaway_shot.composited_surface is None
+    _apply_cutaway_snapshot(cutaway_shot, snap)
+    assert cutaway_shot.composited_surface == "screen"
+
+    promo_shot, promo_manifest = _make_shot(composited_surface="screen")
+    promo_shot.type = ShotType.BROLL
+    _promote_broll_to_character_shot(
+        promo_shot,
+        promo_manifest,
+        target_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM_CLOSE,
+        face_visibility=FaceVisibilityMode.THREE_QUARTER,
+    )
+    assert promo_shot.composited_surface is None
+
+    # 5. Sign suppresses diegetic_text; mirror preserves orthogonal diegetic_text;
+    #    stale composited_surface is overwritten when creative leaves it unset;
+    #    coverage_group shots suppress composited_surface; composited_surface disables allow_cuts.
+    sign_shot, _ = _make_shot(composited_surface=None)
+    _apply_creative(
+        sign_shot,
+        ShotCreative.model_validate(
+            {
+                "id": "s001",
+                "type": "performance",
+                "framing": "medium",
+                "setting": "studio",
+                "still_scene": "Performer standing beside a blank wall sign.",
+                "motion_action": "Performer turns calmly.",
+                "composited_surface": "sign",
+                "diegetic_text": "OPEN",
+                "allow_cuts": True,
+            }
+        ),
+        bible,
+        allow_multicut=True,
+    )
+    assert sign_shot.composited_surface == "sign"
+    assert sign_shot.spec is not None and sign_shot.spec.diegetic_text is None
+    assert sign_shot.allow_cuts is False
+
+    mirror_with_sign, _ = _make_shot(composited_surface="screen")
+    _apply_creative(
+        mirror_with_sign,
+        ShotCreative.model_validate(
+            {
+                "id": "s001",
+                "type": "performance",
+                "framing": "medium",
+                "setting": "studio",
+                "still_scene": "Performer stands before a blank mirror beside a painted door tag.",
+                "motion_action": "Performer adjusts posture.",
+                "composited_surface": "mirror",
+                "diegetic_text": "ROOM 4",
+            }
+        ),
+        bible,
+    )
+    assert mirror_with_sign.composited_surface == "mirror"
+    assert mirror_with_sign.spec is not None and mirror_with_sign.spec.diegetic_text == "ROOM 4"
+
+    cov_shot, _ = _make_shot(composited_surface=None)
+    cov_shot.coverage_group = "cov_001"
+    _apply_creative(cov_shot, screen_creative, bible)
+    assert cov_shot.composited_surface is None
+
+    cleared_shot, _ = _make_shot(composited_surface="screen")
+    _apply_creative(cleared_shot, normal_creative, bible)
+    assert cleared_shot.composited_surface is None
+
 
 def test_coverage_keeps_composited_surface_shots_one_to_one() -> None:
+    from mvdirector.assemble import ClipPlan, intercut_plans
     from mvdirector.config import VideoConfig
+    from mvdirector.models import Analysis
     from mvdirector.planning.coverage import apply_multi_take_coverage
+    from mvdirector.planning.planner import _shorten_overlong_static_inserts
 
+    # Place a composited_surface shot beside a 3-shot eligible rapid-cut burst so we verify
+    # BOTH that the surface shot stays 1:1 AND that sibling bursts still consolidate.
     shots = [
         Shot(
             id=f"s{i + 1:03d}",
@@ -479,15 +593,74 @@ def test_coverage_keeps_composited_surface_shots_one_to_one() -> None:
             section="Chorus",
             setting="stage",
             intensity=0.9,
-            composited_surface="screen" if i == 1 else None,
+            composited_surface="screen" if i == 0 else None,
         )
-        for i in range(4)
+        for i in range(5)
     ]
     cfg = VideoConfig(multi_take_coverage=True)
     out = apply_multi_take_coverage(shots, cfg, fps_rate=24)
-    assert any(
-        s.id == "s002" and s.composited_surface == "screen" and not s.coverage_group for s in out
+    assert out[0].composited_surface == "screen" and not out[0].coverage_group
+    assert any(s.coverage_group == "cov_001" for s in out[1:])
+
+    # Assembly intercut keeps composited_surface shots 1:1 while intercutting interior siblings.
+    intercut_shots = [
+        Shot(
+            id=f"s{i + 1:03d}",
+            index=i,
+            start=i * 3.0,
+            end=(i + 1) * 3.0,
+            audio_slice=AudioSlice(
+                path=f"assets/audio/s{i + 1:03d}.wav",
+                start=i * 3.0,
+                end=(i + 1) * 3.0,
+                head_handle=0.0,
+            ),
+            num_frames=73,
+            type=ShotType.PERFORMANCE,
+            framing=Framing.MEDIUM,
+            section="Chorus",
+            setting="stage",
+            intensity=0.9,
+            composited_surface="screen" if i == 0 else None,
+        )
+        for i in range(4)
+    ]
+    plans = [
+        ClipPlan(
+            shot_id=s.id,
+            source=Path(f"assets/videos/{s.id}.mp4"),
+            is_video=True,
+            frames=72,
+            head_handle=0.0,
+        )
+        for s in intercut_shots
+    ]
+    manifest = Manifest(title="Intercut", fps=24, duration=12.0, shots=intercut_shots)
+    analysis = Analysis(
+        duration=12.0,
+        tempo_bpm=120.0,
+        beats=[i * 0.5 for i in range(24)],
+        bars=[i * 2.0 for i in range(6)],
+        bar_intensity=[0.9] * 6,
+        vocal_windows=[],
     )
+    sliced = intercut_plans(plans, manifest, analysis, min_intensity=0.7)
+    s001_plans = [p for p in sliced if (p.source_shot_id or p.shot_id) == "s001"]
+    assert len(s001_plans) == 1 and s001_plans[0].frames == 72
+    assert len(sliced) > len(plans)
+
+    # Overlong tight composited_surface inserts stay 1:1 (no coverage split or allow_cuts).
+    long_insert, long_manifest = _make_shot(composited_surface="sign")
+    long_insert.type = ShotType.BROLL
+    long_insert.end = 5.0
+    long_insert.num_frames = 121
+    assert long_insert.spec is not None
+    long_insert.spec.framing = Framing.CLOSE_UP
+    long_insert.framing = Framing.CLOSE_UP
+    long_insert.spec.is_tight_insert = True
+    assert _shorten_overlong_static_inserts(long_manifest, ProjectConfig(), analysis) == 0
+    assert len(long_manifest.shots) == 1
+    assert not long_insert.coverage_group and not long_insert.allow_cuts
 
 
 def test_planned_composited_surface_flows_to_timeline_and_post_assemble_hook(
@@ -578,12 +751,12 @@ def test_planned_composited_surface_flows_to_timeline_and_post_assemble_hook(
     in_vid = root / "output" / "surface_flow.mp4"
     in_vid.write_bytes(b"ASSEMBLED_BYTES")
 
-    seen: list[tuple[str | None, str | None]] = []
+    seen: list[tuple[str | None, str | None, float, float]] = []
 
     def _capture_hook(ctx: PostAssembleContext) -> Path | None:
         assert ctx.timeline.clips[0].composited_surface == "screen"
         ov = next(o for o in ctx.timeline.overlays if o.kind == "composited_surface")
-        seen.append((ov.shot_id, ov.surface))
+        seen.append((ov.shot_id, ov.surface, ov.start, ov.end))
         shutil.copy2(ctx.input_video, ctx.output_video)
         return None
 
@@ -595,4 +768,4 @@ def test_planned_composited_surface_flows_to_timeline_and_post_assemble_hook(
         hook_callables=[("capture_surface", _capture_hook)],
     )
     assert res.hooks_run == ["capture_surface"]
-    assert seen == [("s001", "screen")]
+    assert seen == [("s001", "screen", 0.0, 2.0)]

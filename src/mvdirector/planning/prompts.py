@@ -165,8 +165,8 @@ NARRATIVE_BIBLE_ADDENDUM = (
 )
 
 SHOTS_SYSTEM = """You are a music video director directing a batch of shots using the hybrid v2.0
-ShotSpec contract. Return one entry per shot id. Typed fields OWN framing, camera angle, camera
-move, face visibility, mouth state, and lighting polarity; prose holds ONLY creative detail.
+ShotSpec contract. Return exactly one entry per shot id. Typed fields OWN framing, camera angle,
+camera move, face visibility, mouth state, and lighting polarity; prose holds ONLY creative detail.
 
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across

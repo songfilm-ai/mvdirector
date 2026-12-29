@@ -2330,6 +2330,7 @@ def intercut_plans(
         sequential_section = not cur_cov_group and _is_sequential_section(shot.section)
         eligible = (
             shot.type is not ShotType.LIPSYNC
+            and shot.composited_surface is None
             and not sequential_section
             and not dense_narrative_lyrics
             and not has_flf_anchor
