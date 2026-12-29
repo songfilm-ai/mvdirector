@@ -619,15 +619,25 @@ def test_rule_based_broll_fallbacks_diversify_across_consecutive_shots() -> None
 
 
 def test_audio_jargon_lint_exempts_declared_bible_props_only() -> None:
+    # Use a jargon term ("808 sub") NOT covered by _ONSCREEN_INSTRUMENT_CONTEXT_RE so we verify
+    # the bible-prop exemption itself (flagged without prop, exempted with prop).
     shot = _shot(
         "s001",
         shot_type=ShotType.BROLL,
         framing=Framing.CLOSE_UP,
-        still_scene="Close view of the vintage kick drum resting on wooden boards.",
-        motion_action="Warm dust drifts past the kick drum surface.",
+        still_scene="Close view of the weathered 808 sub resting on wooden boards.",
+        motion_action="Warm dust drifts past the 808 sub enclosure.",
     )
-    kick_prop = PropDesign(id="kick_drum", name="Vintage Kick Drum", description="Weathered shell.")
-    manifest_with_prop = _manifest([shot], props=[kick_prop])
+    sub_prop = PropDesign(id="808_sub", name="Vintage 808 Sub Speaker", description="Wood cabinet.")
+    issues_without_prop = prompt_lint.lint_shot_prompts(
+        _manifest([shot], props=[]),
+        shot,
+        still_prompt=shot.still_prompt,
+        motion_prompt=shot.motion_prompt,
+    )
+    assert any(i.rule == "audio_jargon_in_visual_prompt" for i in issues_without_prop)
+
+    manifest_with_prop = _manifest([shot], props=[sub_prop])
     issues_exempt = prompt_lint.lint_shot_prompts(
         manifest_with_prop,
         shot,
@@ -641,23 +651,44 @@ def test_audio_jargon_lint_exempts_declared_bible_props_only() -> None:
         for i in prompt_lint.check_shot_invariants(manifest_with_prop, shot, compiled_att)
     )
 
-    # Unrelated prop ("Film Roll") must NOT exempt "snare roll" audio jargon.
-    jargon_shot = _shot(
-        "s002",
-        shot_type=ShotType.PERFORMANCE,
-        still_scene="Performer waits beside tall windows.",
-        motion_action="Turns sharply on the snare roll across the floor.",
+    # An exempted prop early in a prompt must NOT mask real audio jargon later in the same prompt.
+    mixed_shot = _shot(
+        "s001b",
+        shot_type=ShotType.BROLL,
+        framing=Framing.CLOSE_UP,
+        still_scene="Close view of the 808 sub resting on wooden boards.",
+        motion_action="Warm dust drifts past the 808 sub with a heavy sidechain pump.",
     )
-    unrelated_manifest = _manifest(
-        [jargon_shot], props=[PropDesign(id="film_roll", name="Film Roll", description="35mm.")]
+    mixed_issues = prompt_lint.lint_shot_prompts(
+        _manifest([mixed_shot], props=[sub_prop]),
+        mixed_shot,
+        still_prompt=mixed_shot.still_prompt,
+        motion_prompt=mixed_shot.motion_prompt,
     )
-    issues_flagged = prompt_lint.lint_shot_prompts(
-        unrelated_manifest,
-        jargon_shot,
-        still_prompt=jargon_shot.still_prompt,
-        motion_prompt=jargon_shot.motion_prompt,
-    )
-    assert any(i.rule == "audio_jargon_in_visual_prompt" for i in issues_flagged)
+    assert any(i.rule == "audio_jargon_in_visual_prompt" for i in mixed_issues)
+
+    # Generic single-word props ("Hat", "Film Roll") must NOT exempt multi-word jargon
+    # ("hi-hat roll", "snare roll") via sub-token matching.
+    for prop_id, prop_name, motion_action in (
+        ("film_roll", "Film Roll", "Turns sharply on the snare roll across the floor."),
+        ("hat", "Black Hat", "Lights pulse sharply on the hi-hat roll."),
+    ):
+        jargon_shot = _shot(
+            "s002",
+            shot_type=ShotType.PERFORMANCE,
+            still_scene="Performer waits beside tall windows.",
+            motion_action=motion_action,
+        )
+        unrelated_manifest = _manifest(
+            [jargon_shot], props=[PropDesign(id=prop_id, name=prop_name, description="Prop.")]
+        )
+        issues_flagged = prompt_lint.lint_shot_prompts(
+            unrelated_manifest,
+            jargon_shot,
+            still_prompt=jargon_shot.still_prompt,
+            motion_prompt=jargon_shot.motion_prompt,
+        )
+        assert any(i.rule == "audio_jargon_in_visual_prompt" for i in issues_flagged)
 
 
 # ---------------------------------------------------------------------------
@@ -886,3 +917,78 @@ def test_sf30_stress_and_adversarial_boundaries() -> None:
     broll = _shot("s999", 0, shot_type=ShotType.BROLL)
     planner.apply_rule_based_cutaway(broll, bible=big_manifest.visual_bible, variant=-5)
     assert broll.spec is not None and broll.spec.still_scene
+
+    # 5. Regression guards from blind peer review:
+    # (a) Pre-Chorus before Chorus 1 must NOT shadow Chorus target_asl lookup.
+    assert (
+        scored_cutter._lookup_section_target_asl(
+            "Chorus", {"Pre-Chorus": 3.5, "Post-Chorus": 4.0, "Chorus 1": 1.8}
+        )
+        == 1.8
+    )
+    # (b) Alternating A->B->A->B->A placement blips stabilize completely in one pass.
+    alt_shots = [
+        _shot(
+            f"a{i + 1:02d}",
+            i,
+            start=i * 2.0,
+            end=(i + 1) * 2.0,
+            props=["lantern"],
+            prop_placements={
+                "lantern": PropPlacement.RESTING if i % 2 == 1 else PropPlacement.CARRIED
+            },
+        )
+        for i in range(5)
+    ]
+    alt_manifest = _manifest(alt_shots, props=[prop])
+    apply_prop_placement_continuity(alt_manifest)
+    assert find_prop_placement_jumps(alt_manifest) == []
+    assert all(s.prop_placements["lantern"] is PropPlacement.CARRIED for s in alt_manifest.shots)
+    # (c) camera_side="center" suppresses contradictory off-center rule-of-thirds blocking.
+    centered_wide = _shot(
+        "c01",
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        camera_side="center",
+        still_scene="Musician stands on weathered planks beside wooden posts.",
+    )
+    centered_rendered = render_still_prompt(
+        resolve_shot_intent(_manifest([centered_wide]), centered_wide, context=ResolveContext())
+    )
+    assert "rule-of-thirds" not in centered_rendered.lower()
+    # (d) STATIC shot does not trigger doorway_parallax audit conflict.
+    static_door = _shot(
+        "d01",
+        camera_move=CameraMove.STATIC,
+        motion_action="Pushes steadily through the narrow doorway into the hall.",
+    )
+    assert (
+        prompt_audit.find_motion_hazard_conflicts(
+            static_door,
+            "motion",
+            static_door.motion_prompt,
+            static_door.motion_prompt,
+            [
+                (
+                    "doorway_parallax",
+                    "doorway_parallax",
+                    "Pushes steadily through the narrow doorway",
+                )
+            ],
+        )
+        == []
+    )
+    # (e) Unscored vision_spec hard failure (score=None) stays fatal (not minor nitpick).
+    unscored_spec = _attempt(
+        1,
+        passed=False,
+        score=0.80,
+        checks=[CheckResult(name="vision_spec", status=CheckStatus.FAILED, hard=True, score=None)],
+    )
+    verified_minor = _attempt(
+        2,
+        passed=False,
+        score=0.60,
+        checks=[CheckResult(name="vision_spec", status=CheckStatus.FAILED, hard=True, score=0.50)],
+    )
+    assert AssetState(attempts=[unscored_spec, verified_minor]).best_attempt() is verified_minor

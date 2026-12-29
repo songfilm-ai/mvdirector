@@ -170,21 +170,22 @@ camera move, face visibility, mouth state, and lighting polarity. Free-text pros
 concise creative scene/action detail.
 
 Hard ShotSpec rules:
-1. Framing & setting: choose close_up, medium_close, medium, or wide, varying scale across cuts.
-   Lip-sync shots MUST be close_up or medium_close with face_visibility=frontal (mouth clear). Keep
-   bulky waist/hip/floor props to medium or wide, never place a second prop-carrying figure beside
-   the lead's shoulder in tight portraits, align wardrobe tags with still_scene, and specify
-   grounded floor/deck footing beside railings (never "paces the rail"). Keep required_framing on
-   coverage takes. Match setting to lyric location/time across all planned chapters. In close-ups,
-   show rain as damp skin/mist, never streams dripping off a beard/chin. Keep architectural B-roll
-   edges clear of flush pillars, stage stair ascents with camera_angle=high_angle from upper
-   landing, and favor off-center rule-of-thirds blocking on wide performance shots.
+1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
+   cuts. Lip-sync shots MUST be close_up or medium_close with face_visibility=frontal (mouth
+   unobstructed). Keep bulky waist/hip/floor props to medium or wide, never place a second
+   prop-carrying figure beside the lead's shoulder in tight portraits, align wardrobe tags with
+   still_scene, and specify grounded floor/deck footing beside railings or parapets (never "paces
+   the rail"). Keep required_framing on coverage takes. Match each shot's setting to its lyric's
+   location and time across all planned chapters. In close-ups, show rain as damp skin/mist, never
+   streams dripping off a beard/chin. Keep architectural B-roll edges clear of flush pillars, stage
+   stair ascents with camera_angle=high_angle from upper landing, and favor off-center
+   rule-of-thirds blocking on wide performance shots.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
    worms_eye.
-3. camera_move: choose ONE typed move (static, slow_push_in, slow_pull_back, pan_left, pan_right,
-   tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop). Use static
-   on stationary lip-sync profiles. Never push or track through narrow doorways/archways (parallax
-   warp); stage cleanly inside or outside thresholds.
+3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
+   pan_right, tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop).
+   Use static on stationary lip-sync profiles. Never push or track through narrow doorways or
+   archways (parallax warp); stage cleanly inside or outside thresholds.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
    none (for b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots that
    stage a background crowd or procession moving away in the same direction (false for audiences,
@@ -194,18 +195,20 @@ Hard ShotSpec rules:
 5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
    interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
    lighting polarity inside still_scene.
-6. motion_action: <= 25 words describing ONE continuous physical action matching song energy (no
-   camera moves, mouth-state directives, or quoted lyric words; cue timing by beat). On
-   short_clip=true (<= 1.5s), prefer close_up/medium_close/medium and ONE instant beat (<= 15
-   words, 1 sentence). On close_up/medium_close vocal shots default to composed stillness (hands
-   relaxed out of frame; no rhythmic hand chops/fiddling). Align travel with Frame-1 facing unless
-   turning; keep singular props singular; avoid single-take liquid pouring/splashing or multi-stage
+6. motion_action: <= 25 words describing ONE continuous physical action matching song energy.
+   NEVER write camera moves ("camera orbits", "locked-off camera", "gentle lateral glide") or
+   mouth-state instructions inside motion_action. NEVER quote or cite lyric words inside
+   motion_action (cue timing by musical beat). On ultra-short clips (<= 1.5s, marked
+   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words, 1
+   sentence). On close_up/medium_close vocal shots default to composed stillness (hands relaxed out
+   of frame; no rhythmic hand chops/fiddling). Align travel with Frame-1 facing unless turning;
+   keep singular props singular; avoid single-take liquid pouring/splashing or multi-stage
    sequences; keep resting props stationary on locked-off B-roll; align mood with section emotion.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
-   diegetic_text for an in-world sign/note. Set is_flashback=true on flashbacks, character_wardrobes
-   for multi-cast, forward-only prop_states {prop: state}, prop_placements
-   {prop: carried|mounted|resting} held steady across same-set shots unless moved, smile_intended
-   null unless explicit, and English descriptions only.
+   diegetic_text for an in-world sign/note. Set is_flashback=true on flashbacks,
+   character_wardrobes for multi-cast, forward-only prop_states {prop: state}, prop_placements
+   {prop: carried|mounted|resting} held steady across same-set shots unless moved, leave
+   smile_intended null unless explicit, and write visual descriptions in English.
 8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
    framing, mouth, and hazard checks.
 

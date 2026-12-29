@@ -1156,10 +1156,13 @@ def _lookup_section_target_asl(
             continue
         if norm_key == norm_label:
             return val
+        key_family = _section_family(raw_key)[1]
+        if family is not None and key_family is not None and key_family != family:
+            continue
         if partial is None and (
             norm_key in norm_label
             or norm_label in norm_key
-            or (family is not None and _section_family(raw_key)[1] == family)
+            or (family is not None and key_family == family)
         ):
             partial = val
     return partial

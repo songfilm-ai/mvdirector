@@ -360,12 +360,16 @@ def find_motion_hazard_conflicts(
     section_mood: str = "", locked_broll_props: Sequence[str] = (),
 ) -> list[PromptConflict]:  # fmt: skip
     """Deterministically verify single-prompt motion/mood hazard claims extracted by the LLM."""
+    from mvdirector.models import CameraMove
+
+    cam = shot.spec.camera_move if shot.spec is not None else None
     out: list[PromptConflict] = []
     for axis, (val_tok, exp_kind, planned_val, _, _, _) in _HAZARD_SPECS.items():
         if (
             (exp_kind != "both" and kind != exp_kind)
             or (axis == "liquid_or_multi_stage" and shot.allow_cuts)
             or (axis == "broll_static_prop_drift" and not locked_broll_props)
+            or (axis == "doorway_parallax" and cam is CameraMove.STATIC)
             or (axis == "mood_mismatch" and not section_mood.strip())
         ):
             continue
@@ -462,11 +466,21 @@ def _shot_section_mood(manifest: Manifest, shot: Shot) -> str:
     return interp.tone.strip() if interp is not None and interp.tone.strip() else ""
 
 
-def _shot_locked_broll_props(manifest: Manifest, shot: Shot) -> tuple[str, ...]:
+def _shot_locked_broll_props(
+    manifest: Manifest, shot: Shot, *, overlay_hook: Any | None = None
+) -> tuple[str, ...]:
     from mvdirector.models import CameraMove, ShotType
 
+    if shot.type is not ShotType.BROLL or not shot.props:
+        return ()
     cam = shot.spec.camera_move if shot.spec is not None else None
-    if shot.type is not ShotType.BROLL or not shot.props or cam not in (None, CameraMove.STATIC):
+    is_locked = (
+        cam is CameraMove.STATIC
+        if cam is not None
+        else prompts.resolve_motion_intent(manifest, shot, overlay_hook=overlay_hook).camera
+        is CameraMotion.LOCKED
+    )
+    if not is_locked:
         return ()
     return tuple(
         p.name.strip() for p in manifest.visual_bible.resolve_props(shot.props) if p.name.strip()
@@ -590,7 +604,7 @@ def audit_composed_prompts(
         blocks: list[str] = []
         for shot in batch:
             singular_props = _shot_singular_prop_names(manifest, shot)
-            locked_broll_props = _shot_locked_broll_props(manifest, shot)
+            locked_broll_props = _shot_locked_broll_props(manifest, shot, overlay_hook=overlay_hook)
             section_mood = _shot_section_mood(manifest, shot)
             for kind, text, prose in _compose(manifest, shot, config, overlay_hook=overlay_hook):
                 composed[(shot.id, kind)] = (text, prose)
@@ -649,7 +663,9 @@ def audit_composed_prompts(
                     prose,
                     raw_claims,
                     section_mood=_shot_section_mood(manifest, by_id[shot_id]),
-                    locked_broll_props=_shot_locked_broll_props(manifest, by_id[shot_id]),
+                    locked_broll_props=_shot_locked_broll_props(
+                        manifest, by_id[shot_id], overlay_hook=overlay_hook
+                    ),
                 )
             )
             advisory_warnings.extend(

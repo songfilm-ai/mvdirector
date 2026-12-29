@@ -282,7 +282,7 @@ def _run_effective_placements(run: list[Shot]) -> list[dict[str, PropPlacement]]
 
 
 def _iter_placement_blips(
-    runs: list[list[Shot]],
+    runs: list[list[Shot]], *, update_effective: bool = False
 ) -> list[tuple[Shot, str, PropPlacement, PropPlacement]]:
     blips: list[tuple[Shot, str, PropPlacement, PropPlacement]] = []
     for run in runs:
@@ -299,6 +299,8 @@ def _iter_placement_blips(
                     and p_mid is not p_prev
                 ):
                     blips.append((run[i], pid, p_prev, p_mid))
+                    if update_effective:
+                        eff[i][pid] = p_prev
     return blips
 
 
@@ -319,7 +321,7 @@ def apply_prop_placement_continuity(manifest: Manifest) -> PropPlacementStats:
                 if pid not in shot.prop_placements:
                     shot.prop_placements[pid] = val
                     stats.placements_inherited.append(shot.id)
-    for mid, pid, p_prev, p_mid in _iter_placement_blips(runs):
+    for mid, pid, p_prev, p_mid in _iter_placement_blips(runs, update_effective=True):
         log.info(
             "%s: stabilizing prop %r placement blip (%s -> %s -> %s)",
             mid.id, pid, p_prev.value, p_mid.value, p_prev.value,

@@ -2676,10 +2676,9 @@ class AssetState(StrictModel):
                 c.name == "vision_spec"
                 and c.status is CheckStatus.FAILED
                 and c.metrics.get("vision_unverified", 0.0) < 0.5
-                and (
-                    c.score is None
-                    or (math.isfinite(c.score) and c.score >= _EXHAUSTED_MINOR_SPEC_MIN_SCORE)
-                )
+                and c.score is not None
+                and math.isfinite(c.score)
+                and c.score >= _EXHAUSTED_MINOR_SPEC_MIN_SCORE
             )
 
         def _vitality_flagged(c: CheckResult) -> bool:

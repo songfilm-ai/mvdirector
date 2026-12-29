@@ -561,13 +561,22 @@ def _audio_jargon_exempt_by_bible_props(manifest: Manifest, matched_phrase: str)
     phrase = _norm_prop_text(matched_phrase)
     if not props or not phrase:
         return False
-    p_pad = f" {phrase} "
+    core = phrase.removeprefix("on the ").strip()
+    needles = {f" {phrase} ", *([f" {core} "] if core and core != phrase else ())}
     for prop in props:
         for raw in (prop.name, prop.id.replace("_", " ").replace("-", " ")):
             cand = _norm_prop_text(raw)
-            if len(cand) >= 2 and (p_pad in f" {cand} " or f" {cand} " in p_pad):
+            if len(cand) >= 2 and any(n in f" {cand} " for n in needles):
                 return True
     return False
+
+
+def _first_unexempt_audio_jargon(manifest: Manifest, text: str) -> re.Match[str] | None:
+    """Return the first audio-jargon match not exempted by declared visual-bible props."""
+    for match in _AUDIO_PRODUCTION_JARGON_RE.finditer(text):
+        if not _audio_jargon_exempt_by_bible_props(manifest, match.group(0)):
+            return match
+    return None
 
 
 def _check_typed_shot_spec(
@@ -1503,10 +1512,8 @@ def lint_shot_prompts(
         _check_cross_section_leak(motion_prompt, shot=shot, modality="motion", issues=issues)
 
         if (
-            (aj_m := _AUDIO_PRODUCTION_JARGON_RE.search(motion_prompt))
-            and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(f"{still_prompt} {motion_prompt}")
-            and not _audio_jargon_exempt_by_bible_props(manifest, aj_m.group(0))
-        ):
+            aj_m := _first_unexempt_audio_jargon(manifest, motion_prompt)
+        ) and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(f"{still_prompt} {motion_prompt}"):
             issues.append(
                 LintIssue(
                     rule="audio_jargon_in_visual_prompt",
@@ -1583,9 +1590,8 @@ def lint_shot_prompts(
 
     if (
         still_prompt
-        and (aj_s := _AUDIO_PRODUCTION_JARGON_RE.search(still_prompt))
+        and (aj_s := _first_unexempt_audio_jargon(manifest, still_prompt))
         and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(f"{still_prompt} {motion_prompt}")
-        and not _audio_jargon_exempt_by_bible_props(manifest, aj_s.group(0))
     ):
         issues.append(
             LintIssue(
@@ -2209,11 +2215,10 @@ def check_shot_invariants(
     # 8. Audio-jargon backstop.
     if (
         gen_prompt
-        and (aj := _AUDIO_PRODUCTION_JARGON_RE.search(gen_prompt))
+        and (aj := _first_unexempt_audio_jargon(manifest, gen_prompt))
         and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(
             f"{compiled.still_scene} {compiled.motion_action} {gen_prompt}"
         )
-        and not _audio_jargon_exempt_by_bible_props(manifest, aj.group(0))
     ):
         issues.append(
             LintIssue(

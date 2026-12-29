@@ -8079,7 +8079,7 @@ def _direct_shots(
                 ),
                 broll_fallback_variant=broll_fallback_counter,
             )
-            if shot.type is ShotType.BROLL and (item is None or item.type is not ShotType.BROLL):
+            if shot.type is ShotType.BROLL:
                 broll_fallback_counter += 1
             shot_flashback = _is_flashback_shot(shot, item, manifest.visual_bible)
             shot.is_flashback = shot_flashback
@@ -9179,16 +9179,17 @@ def _ask_for_batch(
         lines.append(f"CURRENT WARDROBE STATE: {current_wardrobe}")
     if previous:
         last_set = (previous[-1].setting or "").strip().casefold()
-        active_pp: dict[str, PropPlacement] = {}
-        for prev_s in previous:
-            if not prev_s.is_flashback and prev_s.type is not ShotType.BROLL:
-                if (prev_s.setting or "").strip().casefold() == last_set:
-                    active_pp.update(prev_s.prop_placements)
-                else:
-                    active_pp.clear()
-        if active_pp:
-            summary = ", ".join(f"{pid}={pl.value}" for pid, pl in active_pp.items())
-            lines.append(f"ACTIVE PROP PLACEMENTS (set '{previous[-1].setting}'): {summary}")
+        if last_set:
+            active_pp: dict[str, PropPlacement] = {}
+            for prev_s in previous:
+                if not prev_s.is_flashback and prev_s.type is not ShotType.BROLL:
+                    if (prev_s.setting or "").strip().casefold() == last_set:
+                        active_pp.update(prev_s.prop_placements)
+                    else:
+                        active_pp.clear()
+            if active_pp:
+                summary = ", ".join(f"{pid}={pl.value}" for pid, pl in active_pp.items())
+                lines.append(f"ACTIVE PROP PLACEMENTS (set '{previous[-1].setting}'): {summary}")
     if cast_wardrobes and len(manifest.characters) > 1:
         active_states = ", ".join(
             f"{cid}={tracker.current}" for cid, tracker in cast_wardrobes.items() if tracker.current
@@ -11080,6 +11081,17 @@ def _build_cutaway_motion(
     if prop_ref is None and not section_mood and not collective_atmosphere and idx == 0:
         return _BROLL_PACE_MOTION[pace]
     mood_tail = f", evoking {section_mood}" if section_mood else ""
+    if idx % 3 != 0:
+        alt_leads = _BROLL_ALT_MOTION_LEADS.get(pace, _BROLL_ALT_MOTION_LEADS["moderate"])
+        if collective_atmosphere:
+            space = "distant anonymous silhouettes in the background, no recognizable faces"
+            loc = (
+                f"around {prop_ref} amid {space}" if prop_ref else f"across the scene with {space}"
+            )
+        else:
+            space = "the uninhabited space" if pace == "calm" else "the empty, uninhabited space"
+            loc = f"around {prop_ref} in {space}" if prop_ref else f"across {space}"
+        return f"{alt_leads[(idx - 1) % len(alt_leads)]} {loc}{mood_tail}."
     if collective_atmosphere:
         if pace == "calm":
             loc = (
@@ -11089,8 +11101,8 @@ def _build_cutaway_motion(
                 else "through the scene as distant anonymous silhouettes drift softly in the "
                 "background, no recognizable faces"
             )
-            base = f"Light and shadow drift slowly {loc}{mood_tail}. Steady camera."
-        elif pace == "high":
+            return f"Light and shadow drift slowly {loc}{mood_tail}. Steady camera."
+        if pace == "high":
             loc = (
                 f"around {prop_ref} amid rhythmic anonymous background movement and silhouettes "
                 "with no recognizable faces"
@@ -11098,47 +11110,40 @@ def _build_cutaway_motion(
                 else "across the scene amid rhythmic anonymous background movement and "
                 "silhouettes with no recognizable faces"
             )
-            base = (
+            return (
                 f"Brisk movement of natural light and crisp shadow {loc}{mood_tail}. "
                 "Firm, smooth push-in. Camera stays stable."
             )
-        else:
-            loc = (
-                f"around {prop_ref} with anonymous distant background motion and no "
-                "recognizable faces"
-                if prop_ref
-                else "across the scene with anonymous distant background motion and no "
-                "recognizable faces"
-            )
-            base = f"Light and shadow shift steadily {loc}{mood_tail}. Gentle push-in."
-    elif pace == "calm":
+        loc = (
+            f"around {prop_ref} with anonymous distant background motion and no recognizable faces"
+            if prop_ref
+            else "across the scene with anonymous distant background motion and no "
+            "recognizable faces"
+        )
+        return f"Light and shadow shift steadily {loc}{mood_tail}. Gentle push-in."
+    if pace == "calm":
         loc = (
             f"around {prop_ref} in the uninhabited space"
             if prop_ref
             else "through the uninhabited space"
         )
-        base = f"Light and shadow drift slowly {loc}{mood_tail}. Steady camera."
-    elif pace == "high":
+        return f"Light and shadow drift slowly {loc}{mood_tail}. Steady camera."
+    if pace == "high":
         loc = (
             f"around {prop_ref} in the empty, uninhabited space"
             if prop_ref
             else "across the empty, uninhabited space"
         )
-        base = (
+        return (
             f"Brisk movement of natural light and crisp shadow {loc} with grounded photorealistic "
             f"atmosphere{mood_tail}. Firm, smooth push-in. Camera stays stable."
         )
-    else:
-        loc = (
-            f"around {prop_ref} in the empty, uninhabited space"
-            if prop_ref
-            else "across the empty, uninhabited space"
-        )
-        base = f"Natural light and shadow shift steadily {loc}{mood_tail}. Gentle push-in."
-    if idx % 3 == 0:
-        return base
-    alt_leads = _BROLL_ALT_MOTION_LEADS.get(pace, _BROLL_ALT_MOTION_LEADS["moderate"])
-    return f"{alt_leads[(idx - 1) % len(alt_leads)]} {loc}{mood_tail}."
+    loc = (
+        f"around {prop_ref} in the empty, uninhabited space"
+        if prop_ref
+        else "across the empty, uninhabited space"
+    )
+    return f"Natural light and shadow shift steadily {loc}{mood_tail}. Gentle push-in."
 
 
 def apply_rule_based_cutaway(
@@ -11225,7 +11230,7 @@ def apply_rule_based_cutaway(
         space_phrase = f"inside the uninhabited {setting_bare}, empty architectural space"
         ambient_space_phrase = f"inside the uninhabited {setting_bare}, empty space"
 
-    variant_idx = max(0, int(shot.index if variant is None else variant))
+    variant_idx = 0 if variant is None else max(0, int(variant))
     move_ring = _BROLL_PACE_MOVE_ROTATION.get(pace, (CameraMove.STATIC,))
     if variant is None or variant == 0 or (prop is not None and pace == "calm"):
         cutaway_move = CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN

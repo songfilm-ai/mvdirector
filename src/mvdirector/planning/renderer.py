@@ -1795,6 +1795,8 @@ def render_still_prompt_with_report(
         and not resolved.is_tight_insert
         and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
         and len(resolved.characters) <= 1
+        and resolved.camera_side != "center"
+        and "repair_source" not in (bound_references or ())
         and not any(tok in scene_text.lower() for tok in ("center", "symmetr", "third"))
     ):
         _side_cues = {
