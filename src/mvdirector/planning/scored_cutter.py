@@ -34,8 +34,8 @@ import bisect
 import logging
 import math
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -1140,12 +1140,81 @@ def scored_sections(
     return _classify_sections(ctx, anchors, tail)
 
 
+def _lookup_section_target_asl(
+    label: str | None, section_target_asl: Mapping[str, float] | None
+) -> float | None:
+    """Resolve a positive finite ``target_asl_sec`` for ``label`` from an optional section map."""
+    norm_label = " ".join((label or "").strip().casefold().split())
+    if not section_target_asl or not norm_label:
+        return None
+    family, partial = _section_family(label)[1], None
+    for raw_key, raw_val in section_target_asl.items():
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            continue
+        val, norm_key = float(raw_val), " ".join(str(raw_key).strip().casefold().split())
+        if not (math.isfinite(val) and val > 0.0 and norm_key):
+            continue
+        if norm_key == norm_label:
+            return val
+        if partial is None and (
+            norm_key in norm_label
+            or norm_label in norm_key
+            or (family is not None and _section_family(raw_key)[1] == family)
+        ):
+            partial = val
+    return partial
+
+
+def _tighten_climactic_section_for_asl(
+    ctx: _Context, section: ScoredSection, inside: list[float], salience: list[float],
+    sec_cuts: list[float], *, locks: Sequence[TimeSpan], drop_payoff: bool,
+    section_target_asl: Mapping[str, float] | None,
+) -> list[float]:  # fmt: skip
+    """Tighten a climactic/high section when planned ASL lags ``target_asl_sec``."""
+    span = section.end - section.start
+    if section.kind != "high" or len(sec_cuts) < 2 or span <= 0.0:
+        return sec_cuts
+    actual_asl = span / max(1, len(sec_cuts) - 1)
+    target_asl = _lookup_section_target_asl(section.label, section_target_asl)
+    if target_asl is None and section.final:
+        hi_s = max(section.window_beats) * ctx.beat_s
+        target_asl = hi_s if hi_s > 0.0 else None
+    if target_asl is None or target_asl <= 0.0:
+        return sec_cuts
+    floor = _floor(ctx, section.start, section.end, section.profile, section.kind)
+    eff = max(floor, target_asl)
+    if actual_asl <= eff * 1.15:
+        return sec_cuts
+    scale = max(0.45 if section.final else 0.55, min(0.90, eff / actual_asl))
+    fl_b = floor / max(1e-6, ctx.beat_s)
+    new_lo = max(fl_b, round(section.window_beats[0] * scale, 3))
+    tightened = replace(
+        section,
+        window_beats=(new_lo, max(new_lo, round(section.window_beats[1] * scale, 3))),
+        ramp_beats=tuple(max(fl_b, round(v * scale, 3)) for v in section.ramp_beats),
+    )
+    cand = _solve_section(
+        ctx, tightened, inside, salience, locks=locks,
+        drop_payoff=False if section.final else drop_payoff,
+    )  # fmt: skip
+    if len(cand) > len(sec_cuts) and abs(span / max(1, len(cand) - 1) - eff) < abs(
+        actual_asl - eff
+    ):
+        log.info(
+            "Scored cutter: tightened climactic %r ASL %.2fs -> %.2fs (target %.2fs)",
+            section.label or section.kind, actual_asl, span / max(1, len(cand) - 1), eff,
+        )  # fmt: skip
+        return cand
+    return sec_cuts
+
+
 def scored_cut_points(
     analysis: Analysis,
     video: VideoConfig,
     *,
     handoff_cuts: Sequence[float] = (),
     genre_override: str = "auto",
+    section_target_asl: Mapping[str, float] | None = None,
 ) -> list[float]:
     """Cut points from the scored engine, or ``[]`` when there is no usable beat grid."""
     ctx = _context(analysis, video, genre_override)
@@ -1210,11 +1279,20 @@ def scored_cut_points(
         )
         inside = [t for t in times if section.start < t < section.end]
         salience = _candidate_salience(ctx, inside, section.profile, hints)
-        cuts.extend(
-            _solve_section(ctx, section, inside, salience, locks=locks, drop_payoff=follows_rising)[
-                1:
-            ]
+        sec_cuts = _solve_section(
+            ctx, section, inside, salience, locks=locks, drop_payoff=follows_rising
         )
+        sec_cuts = _tighten_climactic_section_for_asl(
+            ctx,
+            section,
+            inside,
+            salience,
+            sec_cuts,
+            locks=locks,
+            drop_payoff=follows_rising,
+            section_target_asl=section_target_asl,
+        )
+        cuts.extend(sec_cuts[1:])
     cuts = sorted({round(c, 3) for c in cuts})
     if cuts[0] != 0.0:
         cuts.insert(0, 0.0)

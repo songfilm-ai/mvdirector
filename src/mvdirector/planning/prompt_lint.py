@@ -27,6 +27,7 @@ from mvdirector.models import (
     MouthStateMode,
     Shot,
     ShotType,
+    current_motion_facts,
 )
 from mvdirector.planning.age import AgeBand, age_band_from_text
 from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE, _FRAMING_PHRASES
@@ -550,6 +551,25 @@ def _check_cross_section_leak(
             )
 
 
+def _norm_prop_text(text: str) -> str:
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in text.casefold()).split())
+
+
+def _audio_jargon_exempt_by_bible_props(manifest: Manifest, matched_phrase: str) -> bool:
+    """Return True when a matched audio-jargon term names a declared visual-bible prop."""
+    props = getattr(manifest.visual_bible, "props", None)
+    phrase = _norm_prop_text(matched_phrase)
+    if not props or not phrase:
+        return False
+    p_pad = f" {phrase} "
+    for prop in props:
+        for raw in (prop.name, prop.id.replace("_", " ").replace("-", " ")):
+            cand = _norm_prop_text(raw)
+            if len(cand) >= 2 and (p_pad in f" {cand} " or f" {cand} " in p_pad):
+                return True
+    return False
+
+
 def _check_typed_shot_spec(
     shot: Shot,
     issues: list[LintIssue],
@@ -625,6 +645,42 @@ def _check_typed_shot_spec(
                 snippet=_excerpt(still_scene, m),
             )
         )
+
+    if (facts := current_motion_facts(spec)) is not None:
+        eff_cam = spec.camera_move
+        typed_checks: tuple[tuple[bool, str, LintModality, str], ...] = (
+            (
+                facts.liquid_or_multi_stage is True and not shot.allow_cuts,
+                "liquid_or_multi_stage_motion",
+                "motion",
+                "Motion requests active liquid physics or multi-stage actions in one take; "
+                "simplify to one continuous stage or split across cuts.",
+            ),
+            (
+                facts.static_prop_moves is True
+                and shot.type is ShotType.BROLL
+                and bool(shot.props)
+                and eff_cam is CameraMove.STATIC,
+                "broll_static_prop_drift",
+                "motion",
+                "Locked-off B-roll shot animates a resting hero prop; keep props stationary.",
+            ),
+            (
+                facts.doorway_parallax is True and eff_cam not in (None, CameraMove.STATIC),
+                "doorway_parallax_hazard",
+                "motion",
+                "Moving camera pushes through a narrow doorway/threshold; stage cleanly or lock.",
+            ),
+            (
+                facts.mood_mismatch is True,
+                "mood_tone_mismatch",
+                "still",
+                "Shot mood/expression clashes with the declared section tone.",
+            ),
+        )
+        for triggered, rule, mod, msg in typed_checks:
+            if triggered:
+                issues.append(LintIssue(rule, "warning", shot.id, mod, msg))
 
 
 def _is_ambient_singing_match(text: str, match: re.Match[str]) -> bool:
@@ -1446,8 +1502,10 @@ def lint_shot_prompts(
         _check_common_hygiene(motion_prompt, shot_id=shot.id, modality="motion", issues=issues)
         _check_cross_section_leak(motion_prompt, shot=shot, modality="motion", issues=issues)
 
-        if (aj_m := _AUDIO_PRODUCTION_JARGON_RE.search(motion_prompt)) and not (
-            _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(f"{still_prompt} {motion_prompt}")
+        if (
+            (aj_m := _AUDIO_PRODUCTION_JARGON_RE.search(motion_prompt))
+            and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(f"{still_prompt} {motion_prompt}")
+            and not _audio_jargon_exempt_by_bible_props(manifest, aj_m.group(0))
         ):
             issues.append(
                 LintIssue(
@@ -1527,6 +1585,7 @@ def lint_shot_prompts(
         still_prompt
         and (aj_s := _AUDIO_PRODUCTION_JARGON_RE.search(still_prompt))
         and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(f"{still_prompt} {motion_prompt}")
+        and not _audio_jargon_exempt_by_bible_props(manifest, aj_s.group(0))
     ):
         issues.append(
             LintIssue(
@@ -1756,7 +1815,10 @@ def lint_manifest_prompts(
                     )
                 )
 
-    from mvdirector.planning.prop_continuity import find_prop_state_regressions
+    from mvdirector.planning.prop_continuity import (
+        find_prop_placement_jumps,
+        find_prop_state_regressions,
+    )
 
     for regression in find_prop_state_regressions(manifest):
         report.issues.append(
@@ -1766,6 +1828,17 @@ def lint_manifest_prompts(
                 shot_id=regression.shot_id,
                 modality="manifest",
                 message=regression.message,
+            )
+        )
+
+    for jump in find_prop_placement_jumps(manifest):
+        report.issues.append(
+            LintIssue(
+                rule="prop_placement_jump",
+                severity="warning",
+                shot_id=jump.shot_id,
+                modality="manifest",
+                message=jump.message,
             )
         )
 
@@ -2140,6 +2213,7 @@ def check_shot_invariants(
         and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(
             f"{compiled.still_scene} {compiled.motion_action} {gen_prompt}"
         )
+        and not _audio_jargon_exempt_by_bible_props(manifest, aj.group(0))
     ):
         issues.append(
             LintIssue(

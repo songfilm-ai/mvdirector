@@ -42,6 +42,7 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "framing",
     "mouth_state",
     "scene",
+    "blocking",
     "rear_crowd",
     "mirror",
     "composited_surface",
@@ -1787,11 +1788,36 @@ def render_still_prompt_with_report(
             resolved, min_silence_seconds=pre_onset_silence_min_seconds
         )
     )
+    wide_perf_blocking_clause = ""
+    if (
+        resolved.shot_type is ShotType.PERFORMANCE
+        and resolved.framing is Framing.WIDE
+        and not resolved.is_tight_insert
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+        and len(resolved.characters) <= 1
+        and not any(tok in scene_text.lower() for tok in ("center", "symmetr", "third"))
+    ):
+        _side_cues = {
+            "left": (
+                "Off-center rule-of-thirds blocking with the performer in the right third "
+                "and open depth to the left."
+            ),
+            "right": (
+                "Off-center rule-of-thirds blocking with the performer in the left third "
+                "and open depth to the right."
+            ),
+        }
+        wide_perf_blocking_clause = _side_cues.get(
+            resolved.camera_side or "",
+            "Off-center rule-of-thirds blocking with balanced negative space rather than "
+            "dead-center symmetry.",
+        )
 
     sections: dict[str, str] = {
         "framing": framing_clause,
         "mouth_state": still_mouth_clause,
         "scene": scene_text,
+        "blocking": wide_perf_blocking_clause,
         "rear_crowd": rear_crowd_clause,
         "mirror": (
             ""
@@ -2344,6 +2370,21 @@ def render_motion_prompt_with_report(
                 text=f"Maintain {resolved.palette_mode_cue}.",
                 tier="flavor",
                 label="palette_mode",
+            )
+        )
+    if (
+        resolved.shot_type is ShotType.BROLL
+        and resolved.camera_move is CameraMove.STATIC
+        and resolved.props
+    ):
+        clauses.append(
+            BudgetClause(
+                text=(
+                    "Keep foreground prop(s) completely stationary and rigidly grounded in place; "
+                    "animate only subtle ambient light or atmosphere."
+                ),
+                tier="flavor",
+                label="broll_static_prop_anchor",
             )
         )
     if (

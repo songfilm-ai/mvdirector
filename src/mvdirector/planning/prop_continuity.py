@@ -27,6 +27,7 @@ from mvdirector.models import (
     Framing,
     Manifest,
     PropDesign,
+    PropPlacement,
     Shot,
     ShotType,
     update_shot_spec,
@@ -216,3 +217,130 @@ def held_regression_glitch_findings(manifest: Manifest) -> list[GlitchFinding]:
                     )
                 )
     return findings
+
+
+@dataclass
+class PropPlacementStats:
+    """Summary of carried/mounted/resting prop placement continuity fixes."""
+
+    placements_inherited: list[str] = field(default_factory=list)
+    broll_normalized: list[str] = field(default_factory=list)
+    blips_stabilized: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PropPlacementJump:
+    """Advisory discontinuity where a visible prop teleports placement inside one scene."""
+
+    shot_id: str
+    prop_id: str
+    previous_placement: PropPlacement
+    current_placement: PropPlacement
+    message: str
+
+
+def _shares_cast(a: Shot, b: Shot) -> bool:
+    ac = set(a.characters) | ({a.character} if a.character else set())
+    bc = set(b.characters) | ({b.character} if b.character else set())
+    return (not ac and not bc) or bool(ac & bc)
+
+
+def _same_set_performer_runs(ordered: list[Shot]) -> list[list[Shot]]:
+    runs: list[list[Shot]] = []
+    cur: list[Shot] = []
+    active_set = ""
+    for shot in ordered:
+        scene_set = " ".join((shot.setting or "").split()).casefold()
+        if shot.is_flashback or scene_set != active_set:
+            if cur:
+                runs.append(cur)
+                cur = []
+            active_set = "" if shot.is_flashback else scene_set
+            if shot.is_flashback:
+                continue
+        if shot.type is not ShotType.BROLL:
+            cur.append(shot)
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def _run_effective_placements(run: list[Shot]) -> list[dict[str, PropPlacement]]:
+    eff: list[dict[str, PropPlacement]] = []
+    last: dict[str, tuple[Shot, PropPlacement]] = {}
+    for shot in run:
+        cur: dict[str, PropPlacement] = {}
+        for pid in shot.props:
+            val = shot.prop_placements.get(pid)
+            if val is None and pid in last and _shares_cast(last[pid][0], shot):
+                val = last[pid][1]
+            if val is not None:
+                cur[pid] = val
+                last[pid] = (shot, val)
+        eff.append(cur)
+    return eff
+
+
+def _iter_placement_blips(
+    runs: list[list[Shot]],
+) -> list[tuple[Shot, str, PropPlacement, PropPlacement]]:
+    blips: list[tuple[Shot, str, PropPlacement, PropPlacement]] = []
+    for run in runs:
+        eff = _run_effective_placements(run)
+        for i in range(1, len(run) - 1):
+            if not (_shares_cast(run[i - 1], run[i]) and _shares_cast(run[i], run[i + 1])):
+                continue
+            for pid in run[i].props:
+                p_prev, p_mid = eff[i - 1].get(pid), eff[i].get(pid)
+                if (
+                    p_prev is not None
+                    and p_mid is not None
+                    and p_prev is eff[i + 1].get(pid)
+                    and p_mid is not p_prev
+                ):
+                    blips.append((run[i], pid, p_prev, p_mid))
+    return blips
+
+
+def apply_prop_placement_continuity(manifest: Manifest) -> PropPlacementStats:
+    """Track carried/mounted/resting prop placement across consecutive shots in the same set."""
+    stats = PropPlacementStats()
+    ordered = _timeline(manifest)
+    for shot in ordered:
+        if not shot.is_flashback and shot.type is ShotType.BROLL:
+            for pid in shot.props:
+                if shot.prop_placements.get(pid) is not PropPlacement.RESTING:
+                    shot.prop_placements[pid] = PropPlacement.RESTING
+                    stats.broll_normalized.append(shot.id)
+    runs = _same_set_performer_runs(ordered)
+    for run in runs:
+        for shot, eff in zip(run, _run_effective_placements(run)):
+            for pid, val in eff.items():
+                if pid not in shot.prop_placements:
+                    shot.prop_placements[pid] = val
+                    stats.placements_inherited.append(shot.id)
+    for mid, pid, p_prev, p_mid in _iter_placement_blips(runs):
+        log.info(
+            "%s: stabilizing prop %r placement blip (%s -> %s -> %s)",
+            mid.id, pid, p_prev.value, p_mid.value, p_prev.value,
+        )  # fmt: skip
+        mid.prop_placements[pid] = p_prev
+        stats.blips_stabilized.append(mid.id)
+    return stats
+
+
+def find_prop_placement_jumps(manifest: Manifest) -> list[PropPlacementJump]:
+    """Detect abrupt same-set ``A -> B -> A`` prop placement teleports on consecutive shots."""
+    blips = _iter_placement_blips(_same_set_performer_runs(_timeline(manifest)))
+    return [
+        PropPlacementJump(
+            mid.id,
+            pid,
+            p_prev,
+            p_mid,
+            f"Prop '{(p.name if (p := manifest.visual_bible.find_prop(pid)) else pid)}' "
+            f"teleports '{p_prev.value}' -> '{p_mid.value}' -> '{p_prev.value}' "
+            f"in '{mid.setting}'.",
+        )
+        for mid, pid, p_prev, p_mid in blips
+    ]

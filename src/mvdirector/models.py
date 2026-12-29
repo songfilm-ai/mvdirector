@@ -1418,6 +1418,14 @@ class Framing(str, Enum):
     WIDE = "wide"
 
 
+class PropPlacement(str, Enum):
+    """Physical placement state of a visible hero prop for cross-shot continuity."""
+
+    CARRIED = "carried"
+    MOUNTED = "mounted"
+    RESTING = "resting"
+
+
 class CameraMove(str, Enum):
     """Typed camera movement vocabulary for v2.0 hybrid ShotSpec."""
 
@@ -1646,6 +1654,10 @@ class MotionFacts(StrictModel):
             "manipulation prone to video generation failure."
         ),
     )
+    liquid_or_multi_stage: bool | None = None
+    static_prop_moves: bool | None = None
+    doorway_parallax: bool | None = None
+    mood_mismatch: bool | None = None
 
     @field_validator(
         "people_visible",
@@ -1654,6 +1666,10 @@ class MotionFacts(StrictModel):
         "rhythmic_gesture",
         "speaks",
         "complex_prop_or_timing",
+        "liquid_or_multi_stage",
+        "static_prop_moves",
+        "doorway_parallax",
+        "mood_mismatch",
         mode="before",
     )
     @classmethod
@@ -2388,6 +2404,18 @@ def sanitize_retry_override_for_kind(
     return override
 
 
+_EXHAUSTED_MINOR_SPEC_MIN_SCORE = 0.35
+_EXHAUSTED_VITALITY_CHECKS = frozenset({
+    "upper_face_vitality", "upper_face_motion", "brow_vitality", "eye_brow_vitality",
+    "face_vitality", "vitality", "blink_rate", "eyeline_coherence", "silence_mouth_closure",
+})  # fmt: skip
+_EXHAUSTED_VITALITY_ALERT_KEYS = ("advisory_alert", "upper_face_frozen", "frozen_upper_face")
+_EXHAUSTED_ARTIFACT_CHECKS = frozenset({
+    "vision_artifacts", "hand_anatomy_crop", "anatomy_bone_stability",
+    "anatomy_hand_stability", "anatomy_teeth_collapse", "optical_flow_warp_error",
+})  # fmt: skip
+
+
 class AssetState(StrictModel):
     status: AssetStatus = AssetStatus.PENDING
     attempts: list[Attempt] = Field(default_factory=list)
@@ -2624,6 +2652,12 @@ class AssetState(StrictModel):
     def best_attempt(self, *, beat_motion_bonus: float = 0.0) -> Attempt | None:
         """Highest-scoring non-regressed attempt with a file; hard failures rank last.
 
+        Clean passing takes always rank highest. On exhausted shots (no passing take),
+        lip-sync accuracy, facial vitality, and artifact cleanliness take precedence over
+        minor verified ``vision_spec`` nitpicks while keeping fatal hard failures (corrupted,
+        static, wrong-duration, fatal identity/artifact/lip-sync, or unverified vision)
+        penalized at the bottom.
+
         When ``beat_motion_bonus > 0``, adds a bounded tie-break bonus from positive advisory
         ``beat_motion`` z-scores (without ever allowing a hard failure to outrank a passing take).
         """
@@ -2637,21 +2671,88 @@ class AssetState(StrictModel):
             else 0.0
         )
 
-        def _rank(attempt: Attempt) -> tuple[bool, bool, float]:
+        def _is_minor_vision_spec(c: CheckResult) -> bool:
+            return (
+                c.name == "vision_spec"
+                and c.status is CheckStatus.FAILED
+                and c.metrics.get("vision_unverified", 0.0) < 0.5
+                and (
+                    c.score is None
+                    or (math.isfinite(c.score) and c.score >= _EXHAUSTED_MINOR_SPEC_MIN_SCORE)
+                )
+            )
+
+        def _vitality_flagged(c: CheckResult) -> bool:
+            if c.status is CheckStatus.SKIPPED:
+                return False
+            keys = (
+                _EXHAUSTED_VITALITY_ALERT_KEYS
+                if c.name in _EXHAUSTED_VITALITY_CHECKS
+                else ("upper_face_frozen", "frozen_upper_face")
+            )
+            return (c.name in _EXHAUSTED_VITALITY_CHECKS and c.status is CheckStatus.FAILED) or any(
+                c.metrics.get(k, 0.0) >= 0.5 for k in keys
+            )
+
+        def _exhausted_priority_score(qc: QCReport) -> float:
+            buckets: dict[str, list[float]] = {"lipsync": [], "vitality": [], "artifacts": []}
+            for c in qc.checks:
+                if c.status is CheckStatus.SKIPPED or c.score is None or not math.isfinite(c.score):
+                    continue
+                key = (
+                    "lipsync"
+                    if c.name == "lipsync"
+                    else "vitality"
+                    if c.name in _EXHAUSTED_VITALITY_CHECKS
+                    else "artifacts"
+                    if c.name in _EXHAUSTED_ARTIFACT_CHECKS
+                    else ""
+                )
+                if key:
+                    buckets[key].append(float(c.score))
+            weights = (("lipsync", 0.40), ("vitality", 0.30), ("artifacts", 0.30))
+            total_w = sum(w for k, w in weights if buckets[k])
+            if total_w <= 0.0:
+                return qc.score
+            return (
+                0.70 * (sum(w * min(buckets[k]) for k, w in weights if buckets[k]) / total_w)
+                + 0.30 * qc.score
+            )
+
+        def _rank(attempt: Attempt) -> tuple[bool, bool, bool, bool, bool, bool, float, bool]:
             qc = attempt.qc
             assert qc is not None
             bonus = 0.0
             if max_bonus > 0.0:
                 bm = next((c for c in qc.checks if c.name == "beat_motion"), None)
-                if bm is not None:
-                    z_val = bm.metrics.get("z_score", 0.0)
-                    if math.isfinite(z_val) and z_val > 0.0:
-                        bonus = min(max_bonus, z_val * (max_bonus / 3.0))
-            vision_fast_failed = any(
+                z_val = bm.metrics.get("z_score", 0.0) if bm is not None else 0.0
+                if math.isfinite(z_val) and z_val > 0.0:
+                    bonus = min(max_bonus, z_val * (max_bonus / 3.0))
+            vision_ok = not any(
                 c.name == "vision_fast_failed" and c.status is CheckStatus.SKIPPED
                 for c in qc.checks
             )
-            return (not qc.has_hard_failure, not vision_fast_failed, qc.score + bonus)
+            if qc.passed and not qc.has_hard_failure:
+                return (True, True, vision_ok, True, True, True, qc.score + bonus, True)
+            has_fatal = any(c.hard and not _is_minor_vision_spec(c) for c in qc.failed_checks)
+            lipsync_ok = not any(
+                c.name == "lipsync" and c.status is CheckStatus.FAILED for c in qc.checks
+            )
+            artifacts_ok = not any(
+                c.name in _EXHAUSTED_ARTIFACT_CHECKS and c.status is CheckStatus.FAILED
+                for c in qc.checks
+            )
+            vitality_ok = not any(_vitality_flagged(c) for c in qc.checks)
+            return (
+                False,
+                not has_fatal,
+                vision_ok,
+                lipsync_ok,
+                artifacts_ok,
+                vitality_ok,
+                _exhausted_priority_score(qc) + bonus,
+                not qc.has_hard_failure,
+            )
 
         return max(usable, key=_rank)
 
@@ -2890,6 +2991,13 @@ class Shot(StrictModel):
     prop_states: dict[str, str] = Field(
         default_factory=dict,
         description="Hero prop id -> PropDesign.states id shown in this shot.",
+    )
+    prop_placements: dict[str, PropPlacement] = Field(
+        default_factory=dict,
+        description=(
+            "Hero prop id -> physical placement ('carried', 'mounted', or 'resting') "
+            "tracked across consecutive shots in the same setting."
+        ),
     )
     _held_prop_regressions: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
     lyrics: str = ""
@@ -3452,6 +3560,8 @@ class Shot(StrictModel):
             data.pop("anchor_asset_ids", None)
         if not data.get("prop_states"):
             data.pop("prop_states", None)
+        if not data.get("prop_placements"):
+            data.pop("prop_placements", None)
         if not data.get("prompt_audit_findings"):
             data.pop("prompt_audit_findings", None)
         for key in (

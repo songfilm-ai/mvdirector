@@ -1161,6 +1161,54 @@
           "default": null,
           "description": "The action involves multi-actor physical timing/handoffs or fine-motor prop manipulation prone to video generation failure.",
           "title": "Complex Prop Or Timing"
+        },
+        "liquid_or_multi_stage": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Liquid Or Multi Stage"
+        },
+        "static_prop_moves": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Static Prop Moves"
+        },
+        "doorway_parallax": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Doorway Parallax"
+        },
+        "mood_mismatch": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mood Mismatch"
         }
       },
       "required": [
@@ -1308,6 +1356,16 @@
       ],
       "title": "PropDesign",
       "type": "object"
+    },
+    "PropPlacement": {
+      "description": "Physical placement state of a visible hero prop for cross-shot continuity.",
+      "enum": [
+        "carried",
+        "mounted",
+        "resting"
+      ],
+      "title": "PropPlacement",
+      "type": "string"
     },
     "PropState": {
       "additionalProperties": false,
@@ -2115,6 +2173,14 @@
           },
           "description": "Hero prop id -> PropDesign.states id shown in this shot.",
           "title": "Prop States",
+          "type": "object"
+        },
+        "prop_placements": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PropPlacement"
+          },
+          "description": "Hero prop id -> physical placement ('carried', 'mounted', or 'resting') tracked across consecutive shots in the same setting.",
+          "title": "Prop Placements",
           "type": "object"
         },
         "lyrics": {
