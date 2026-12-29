@@ -23,6 +23,7 @@ from mvdirector import media
 from mvdirector.assemble import (
     ClipPlan,
     _compute_xfade_overlaps,
+    _supersampled_zoompan_filter,
     assemble,
     clip_command,
     halation_filter,
@@ -31,6 +32,7 @@ from mvdirector.assemble import (
     resolve_section_transition,
     same_set_color_references,
     static_micro_push_filter,
+    still_ken_burns_filter,
 )
 from mvdirector.config import ProjectConfig, VideoConfig
 from mvdirector.models import (
@@ -1086,29 +1088,179 @@ def test_qa_stress_parallel_assembly_glue_all_features_enabled(tmp_path: Path) -
 
 def test_qa_adversarial_filter_inputs_rejected_cleanly() -> None:
     """Adversarial / malformed values for glue filters never emit unsafe filtergraph tokens."""
-    for bad_fps in ("24;system(id)", "24,scale=1:1", "0", "-24", "24/0", ""):
+    for bad_fps in ("24;system(id)", "24,scale=1:1", "24\nformat=gray", "0", "-24", "24/0", ""):
         assert (
             static_micro_push_filter(0.05, frames=60, width=640, height=360, fps_expr=bad_fps)
             is None
         )
+        assert still_ken_burns_filter(frames=60, width=640, height=360, fps_expr=bad_fps) is None
     for bad_val in (float("nan"), float("inf"), float("-inf"), -0.5, True, False):
         assert halation_filter(bad_val, width=640, height=360) is None  # type: ignore[arg-type]
         assert (
             static_micro_push_filter(bad_val, frames=60, width=640, height=360, fps_expr="24")
             is None
         )  # type: ignore[arg-type]
+    assert static_micro_push_filter("0.05", frames=60, width=640, height=360, fps_expr="24") is None  # type: ignore[arg-type]
+    for bad_dim in (0, 1, -640, 16385, True, False, 640.5, "640;id"):
+        assert (
+            static_micro_push_filter(0.05, frames=60, width=bad_dim, height=360, fps_expr="24")  # type: ignore[arg-type]
+            is None
+        )
+        assert (
+            still_ken_burns_filter(frames=60, width=bad_dim, height=360, fps_expr="24")  # type: ignore[arg-type]
+            is None
+        )
+        assert (
+            still_ken_burns_filter(frames=60, width=640, height=bad_dim, fps_expr="24")  # type: ignore[arg-type]
+            is None
+        )
+    for bad_frames in (-1, 0, 1, True, False, 48.5, "48"):
+        assert (
+            still_ken_burns_filter(frames=bad_frames, width=640, height=360, fps_expr="24") is None
+        )  # type: ignore[arg-type]
+    for bad_zoom_expr in (
+        "",
+        "1+0.06'evil",
+        "1+0.06;scale=1:1",
+        "1+0.06:d=99",
+        "1+0.06[out]",
+        "1+0.06\\n",
+        "1+0.06\nscale=1:1",
+        "1\x00",
+    ):
+        assert (
+            _supersampled_zoompan_filter(bad_zoom_expr, width=640, height=360, fps_expr="24")
+            is None
+        )
     assert halation_filter(0.2, width=True, height=360) is None  # type: ignore[arg-type]
     assert static_micro_push_filter(0.05, frames=True, width=640, height=360, fps_expr="24") is None  # type: ignore[arg-type]
+    assert static_micro_push_filter(1e-6, frames=60, width=640, height=360, fps_expr="24") is None
+
+
+def test_still_ken_burns_filter_supersampling_bounds_and_clip_command_guards(
+    tmp_path: Path,
+) -> None:
+    """Shared bounded supersampling (4x <= 2048, 2x <= 8192, 1x <= 16384) applies cleanly."""
+    cases = [
+        (640, 360, 4),
+        (1280, 720, 4),
+        (1920, 1080, 4),
+        (1080, 1920, 4),
+        (2048, 1152, 4),
+        (1152, 2048, 4),
+        (2049, 1080, 2),
+        (1080, 2049, 2),
+        (3840, 2160, 2),
+        (2160, 3840, 2),
+        (7680, 4320, 2),
+        (8192, 4320, 2),
+        (8193, 4320, 1),
+        (16384, 4320, 1),
+    ]
+    for width, height, factor in cases:
+        kb = still_ken_burns_filter(frames=48, width=width, height=height, fps_expr="24")
+        push = static_micro_push_filter(0.04, frames=48, width=width, height=height, fps_expr="24")
+        assert kb is not None and push is not None
+        if factor > 1:
+            assert width * factor <= 16384 and height * factor <= 16384
+            assert kb.startswith(
+                f"scale={width * factor}:{height * factor}:"
+                f"flags=bicubic:{media.SDR_BT709_SCALE_OPTS},format=yuv444p,zoompan="
+            )
+            assert push.startswith(
+                f"scale={width * factor}:{height * factor}:flags=bicubic,format=yuv444p,zoompan="
+            )
+        else:
+            assert kb.startswith("format=yuv444p,zoompan=")
+            assert push.startswith("format=yuv444p,zoompan=")
+        assert f"s={width}x{height}:fps=24,setsar=1" in kb
+        assert f"s={width}x{height}:fps=24,setsar=1" in push
+
+    still = tmp_path / "still.png"
+    mask = tmp_path / "mask.png"
+    still.write_bytes(b"0")
+    mask.write_bytes(b"0")
+    out = tmp_path / "out.mp4"
+
+    # Standard still clip gets supersampled Ken Burns with extra_frames folded into denom.
+    cmd = clip_command(
+        ClipPlan("s001", 48, still, False, 0.0),
+        out,
+        640,
+        360,
+        Fraction(24000, 1001),
+        extra_frames=12,
+    )
+    vf = cmd[cmd.index("-vf") + 1]
+    assert f"scale=2560:1440:flags=bicubic:{media.SDR_BT709_SCALE_OPTS},format=yuv444p," in vf
+    assert "zoompan=z='1+0.06*min(on/59,1)':d=1:" in vf
+    assert "s=640x360:fps=24000/1001,setsar=1" in vf
+
+    # 2-frame still applies Ken Burns with denom=1.
+    cmd_2f = clip_command(ClipPlan("s002", 2, still, False, 0.0), out, 320, 180, 24)
+    vf_2f = cmd_2f[cmd_2f.index("-vf") + 1]
+    assert "scale=1280:720:flags=bicubic:" in vf_2f
+    assert "zoompan=z='1+0.06*min(on/1,1)'" in vf_2f
+
+    # 4K still caps pre-scale at 2x (7680x4320 <= 16384 px).
+    cmd_4k = clip_command(ClipPlan("s003", 24, still, False, 0.0), out, 3840, 2160, 24)
+    assert "scale=7680:4320:flags=bicubic:" in cmd_4k[cmd_4k.index("-vf") + 1]
+
+    # 1-frame still and post-recolor masked still skip zoompan.
+    cmd_1f = clip_command(ClipPlan("s004", 1, still, False, 0.0), out, 320, 180, 24)
+    assert "zoompan=" not in cmd_1f[cmd_1f.index("-vf") + 1]
+    cmd_mask = clip_command(
+        ClipPlan(
+            "s005",
+            24,
+            still,
+            False,
+            0.0,
+            post_recolor_mask=mask,
+            post_recolor_hex="#ff0000",
+        ),
+        out,
+        320,
+        180,
+        24,
+    )
+    assert "zoompan=" not in " ".join(cmd_mask)
+
+
+def _blob_track_from_video(video: Path, *, width: int, height: int) -> np.ndarray:
+    """Decode ``video`` to luma frames and return per-frame (x, y) centroid of the bright blob."""
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(video), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width).astype(np.float64)
+    bg = float(np.median(frames[:, -16:, -16:]))
+    fg = np.clip(frames - bg, 0.0, None)
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float64)
+    weights = fg.sum(axis=(1, 2))
+    return np.stack(
+        [(fg * xx).sum(axis=(1, 2)) / weights, (fg * yy).sum(axis=(1, 2)) / weights],
+        axis=1,
+    )
+
+
+def _write_offcenter_blob_png(
+    path: Path, *, width: int = 640, height: int = 360, sigma: float | None = None
+) -> Path:
+    """Write a static off-center Gaussian blob PNG for sub-pixel motion tracking."""
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float64)
+    cx0, cy0 = width * 0.2, height * 0.25
+    rad = sigma if sigma is not None else max(4.0, min(width, height) * (6.0 / 360.0))
+    blob = np.exp(-(((xx - cx0) ** 2) + ((yy - cy0) ** 2)) / (2.0 * rad**2))
+    img = np.clip(blob * 255.0, 0, 255).astype(np.uint8)
+    Image.fromarray(np.stack([img] * 3, axis=-1)).save(path)
+    return path
 
 
 def _push_blob_track(tmp_path: Path, vf: str, *, width: int = 640, height: int = 360) -> np.ndarray:
-    """Render a static off-centre Gaussian blob through ``vf``; return its per-frame centroid."""
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float64)
-    cx0, cy0 = width * 0.2, height * 0.25
-    blob = np.exp(-(((xx - cx0) ** 2) + ((yy - cy0) ** 2)) / (2.0 * 6.0**2))
-    img = np.clip(blob * 255.0, 0, 255).astype(np.uint8)
-    still = tmp_path / "blob.png"
-    Image.fromarray(np.stack([img] * 3, axis=-1)).save(still)
+    """Render a static off-center Gaussian blob through ``vf``; return its per-frame centroid."""
+    still = _write_offcenter_blob_png(tmp_path / "blob.png", width=width, height=height)
     out = tmp_path / "push.mkv"
     subprocess.run(
         [
@@ -1130,33 +1282,122 @@ def _push_blob_track(tmp_path: Path, vf: str, *, width: int = 640, height: int =
         ],
         check=True,
     )
-    raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
-        check=True,
-        capture_output=True,
-    ).stdout
-    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width).astype(np.float64)
-    weights = frames.sum(axis=(1, 2))
-    return np.stack(
-        [(frames * xx).sum(axis=(1, 2)) / weights, (frames * yy).sum(axis=(1, 2)) / weights],
-        axis=1,
-    )
+    return _blob_track_from_video(out, width=width, height=height)
 
 
 @needs_ffmpeg
 def test_static_micro_push_moves_smoothly_without_integer_crop_jitter(tmp_path: Path) -> None:
     # Review fix: zoompan crops at whole pixels, so an unsupersampled slow push steps back and
-    # forth. The supersampled filter must move an off-centre point outward monotonically.
+    # forth. The supersampled filter must move an off-center point outward monotonically.
     vf = static_micro_push_filter(0.04, frames=48, width=640, height=360, fps_expr="24")
-    assert vf is not None and vf.startswith("scale=2560:1440:flags=bicubic,zoompan=")
+    assert vf is not None and vf.startswith("scale=2560:1440:flags=bicubic,format=yuv444p,zoompan=")
     track = _push_blob_track(tmp_path, vf)
     steps = np.diff(track, axis=0)
-    # The blob sits up-left of centre, so a push-in moves it further up-left every frame.
+    # The blob sits up-left of center, so a push-in moves it further up-left every frame.
     # (Measured: supersampled max backward step ~0.07 px, step-to-step change ~0.28 px.)
     assert np.all(steps[:, 0] <= 0.1) and np.all(steps[:, 1] <= 0.1)
     assert float(np.abs(np.diff(steps, axis=0)).max()) < 0.4
 
-    naive = vf.split(",", 1)[1]
+    naive = "zoompan=" + vf.split("zoompan=", 1)[1]
     naive_steps = np.diff(_push_blob_track(tmp_path, naive), axis=0)
     # The un-supersampled crop jitters (~1.0 px step-to-step change on the same input).
     assert float(np.abs(np.diff(naive_steps, axis=0)).max()) > 0.6
+
+
+@needs_ffmpeg
+def test_still_ken_burns_clip_command_moves_smoothly_without_integer_crop_jitter(
+    tmp_path: Path,
+) -> None:
+    """Composed still-image ``clip_command`` Ken Burns moves smoothly without crop jitter."""
+    width, height, frames = 640, 360, 48
+    still = _write_offcenter_blob_png(tmp_path / "still_blob.png", width=width, height=height)
+    out = tmp_path / "still_kb.mp4"
+    plan = ClipPlan("s001", frames, still, False, 0.0)
+    cmd = clip_command(plan, out, width, height, 24)
+    media.run(cmd)
+
+    info = media.probe(out)
+    assert info.width == width and info.height == height
+    assert _frame_count(out) == frames
+
+    track = _blob_track_from_video(out, width=width, height=height)
+    assert len(track) == frames
+    steps = np.diff(track, axis=0)
+    # Up-left blob moves steadily outward in both axes with sub-pixel step-to-step stability.
+    assert float(track[-1, 0] - track[0, 0]) < -9.0
+    assert float(track[-1, 1] - track[0, 1]) < -4.0
+    assert np.all(steps[:, 0] <= 0.1) and np.all(steps[:, 1] <= 0.1)
+    assert float(np.abs(np.diff(steps, axis=0)).max()) < 0.45
+
+    # Compare against the unsupersampled zoompan filter in the exact same clip_command pipeline.
+    naive_out = tmp_path / "still_kb_naive.mp4"
+    naive_cmd = list(cmd)
+    vf_idx = naive_cmd.index("-vf") + 1
+    kb_vf = still_ken_burns_filter(frames=frames, width=width, height=height, fps_expr="24")
+    assert kb_vf is not None
+    naive_zp = "zoompan=" + kb_vf.split("zoompan=", 1)[1]
+    naive_cmd[vf_idx] = naive_cmd[vf_idx].replace(kb_vf, naive_zp)
+    naive_cmd[-1] = str(naive_out.resolve())
+    media.run(naive_cmd)
+
+    naive_steps = np.diff(_blob_track_from_video(naive_out, width=width, height=height), axis=0)
+    # Native-resolution yuv420p zoompan jumps by ~2 px every crop step on the exact same clip.
+    assert float(np.abs(np.diff(naive_steps, axis=0)).max()) > 1.5
+
+
+@needs_ffmpeg
+def test_still_ken_burns_boundary_geometries_portrait_odd_source_rational_and_2x(
+    tmp_path: Path,
+) -> None:
+    """Real FFmpeg boundary tests: portrait, odd source, 2-frame, rational fps, and >2048px 2x."""
+    # 1. Portrait output (360x640, 4x supersample) on rational 24000/1001 fps with smooth motion.
+    portrait_still = _write_offcenter_blob_png(tmp_path / "portrait.png", width=360, height=640)
+    portrait_out = tmp_path / "portrait.mp4"
+    media.run(
+        clip_command(
+            ClipPlan("p001", 24, portrait_still, False, 0.0),
+            portrait_out,
+            360,
+            640,
+            Fraction(24000, 1001),
+        )
+    )
+    p_info = media.probe(portrait_out)
+    assert p_info.width == 360 and p_info.height == 640
+    assert _frame_count(portrait_out) == 24
+    p_steps = np.diff(_blob_track_from_video(portrait_out, width=360, height=640), axis=0)
+    assert np.all(p_steps[:, 0] <= 0.1) and np.all(p_steps[:, 1] <= 0.1)
+    assert float(np.abs(np.diff(p_steps, axis=0)).max()) < 0.45
+
+    # 2. Odd-sized RGBA source still padded into even output, plus 1-frame and 2-frame durations.
+    odd_still = tmp_path / "odd_rgba.png"
+    Image.new("RGBA", (333, 217), (190, 110, 70, 255)).save(odd_still)
+    for n_frames in (1, 2):
+        out = tmp_path / f"odd_{n_frames}f.mp4"
+        media.run(
+            clip_command(
+                ClipPlan(f"o{n_frames}", n_frames, odd_still, False, 0.0), out, 320, 180, 24
+            )
+        )
+        assert _frame_count(out) == n_frames
+        o_info = media.probe(out)
+        assert o_info.width == 320 and o_info.height == 180
+
+    # 3. >2048 px width triggers 2x supersample (4100x2308) and stays sub-pixel smooth.
+    hi_w, hi_h, hi_frames = 2050, 1154, 16
+    hi_still = _write_offcenter_blob_png(tmp_path / "hi.png", width=hi_w, height=hi_h, sigma=12.0)
+    hi_out = tmp_path / "hi.mp4"
+    hi_cmd = clip_command(
+        ClipPlan("h001", hi_frames, hi_still, False, 0.0),
+        hi_out,
+        hi_w,
+        hi_h,
+        24,
+        encode_args=media.encode_args_for("libx264", draft=True),
+    )
+    assert "scale=4100:2308:flags=bicubic:" in hi_cmd[hi_cmd.index("-vf") + 1]
+    media.run(hi_cmd)
+    assert _frame_count(hi_out) == hi_frames
+    hi_steps = np.diff(_blob_track_from_video(hi_out, width=hi_w, height=hi_h), axis=0)
+    assert np.all(hi_steps[:, 0] <= 0.1) and np.all(hi_steps[:, 1] <= 0.1)
+    assert float(np.abs(np.diff(hi_steps, axis=0)).max()) < 0.65
