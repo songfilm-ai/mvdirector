@@ -10,8 +10,10 @@ first generation. A missing asset otherwise shows up as a run of failed or incon
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shlex
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
@@ -26,6 +28,7 @@ from mvdirector.models import (
     Manifest,
     ShotType,
     ascii_fold,
+    sanitize_prompt_text,
 )
 from mvdirector.project import Project
 
@@ -327,1281 +330,14 @@ def check_assets(
 
 # ------------------------------------------------------------------------- reference coverage lint
 
-_WORD_RE = re.compile(r"[a-z]+(?:-[a-z]+)?")
-_PREPOSITION_PREFIX = r"(?:with|holding|carrying|on|beside|near|inside|under|over|by|of)"
-_DETERMINER_PREFIX = (
-    r"(?:a|an|the|this|that|these|those|their|his|her|its|"
-    r"several|some|many|few|two|three|both|each|every)"
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_LEADING_ARTICLE_RE = re.compile(r"^(?:a|an|the)\s+", re.IGNORECASE)
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
+_NEGATION_CLAUSE_RE = re.compile(
+    r"\b(?:no|not|without|never|neither|nor|lacking|missing|absent)\b[^,.;:!?()\[\]\n]*",
+    re.IGNORECASE,
 )
-_CHUNK_RE = re.compile(
-    rf"(?:^|[\s,(;:])(?:{_PREPOSITION_PREFIX}(?:\s+{_DETERMINER_PREFIX})?|{_DETERMINER_PREFIX})\s+"
-    r"([a-z]{3,}(?:-[a-z]{2,})?(?:\s+[a-z]{3,}(?:-[a-z]{2,})?)?)\b"
-)
-
-_MATERIAL_MODIFIERS = frozenset(
-    {
-        "brass",
-        "brick",
-        "bronze",
-        "ceramic",
-        "chrome",
-        "copper",
-        "crystal",
-        "glass",
-        "iron",
-        "ivory",
-        "leather",
-        "marble",
-        "metal",
-        "oak",
-        "paper",
-        "pine",
-        "plastic",
-        "silk",
-        "steel",
-        "stone",
-        "velvet",
-        "wood",
-        "wooden",
-    }
-)
-
-_SET_LOCATION_NOUNS = frozenset(
-    {
-        "alley",
-        "alleyway",
-        "attic",
-        "balcony",
-        "bar",
-        "basement",
-        "beach",
-        "bedroom",
-        "bridge",
-        "cafe",
-        "canyon",
-        "cathedral",
-        "chapel",
-        "club",
-        "corridor",
-        "courtyard",
-        "desert",
-        "diner",
-        "forest",
-        "garage",
-        "hallway",
-        "kitchen",
-        "library",
-        "lobby",
-        "meadow",
-        "pier",
-        "platform",
-        "rooftop",
-        "stairwell",
-        "station",
-        "street",
-        "studio",
-        "subway",
-        "theater",
-        "theatre",
-        "tunnel",
-        "warehouse",
-    }
-)
-
-_SINGULAR_KEEP = frozenset(
-    {
-        "brass",
-        "canvas",
-        "compass",
-        "dress",
-        "glass",
-        "grass",
-        "lens",
-        "pass",
-        "series",
-        "species",
-        "wings",
-    }
-)
-
-_COVERAGE_STOPWORDS = frozenset(
-    {
-        # Articles, pronouns, prepositions, conjunctions, common adverbs
-        "about",
-        "above",
-        "across",
-        "after",
-        "against",
-        "almost",
-        "alone",
-        "along",
-        "already",
-        "also",
-        "although",
-        "always",
-        "amid",
-        "among",
-        "another",
-        "around",
-        "away",
-        "back",
-        "because",
-        "before",
-        "behind",
-        "below",
-        "beneath",
-        "beside",
-        "between",
-        "beyond",
-        "both",
-        "down",
-        "during",
-        "each",
-        "either",
-        "else",
-        "enough",
-        "even",
-        "ever",
-        "every",
-        "everywhere",
-        "from",
-        "here",
-        "hers",
-        "herself",
-        "himself",
-        "however",
-        "inside",
-        "into",
-        "itself",
-        "just",
-        "less",
-        "like",
-        "more",
-        "most",
-        "much",
-        "must",
-        "near",
-        "neither",
-        "never",
-        "next",
-        "none",
-        "nothing",
-        "nowhere",
-        "only",
-        "onto",
-        "other",
-        "others",
-        "ours",
-        "outside",
-        "over",
-        "past",
-        "perhaps",
-        "quite",
-        "rather",
-        "really",
-        "same",
-        "several",
-        "should",
-        "since",
-        "some",
-        "someone",
-        "something",
-        "somewhere",
-        "soon",
-        "still",
-        "such",
-        "than",
-        "that",
-        "their",
-        "theirs",
-        "them",
-        "themselves",
-        "then",
-        "there",
-        "these",
-        "they",
-        "thing",
-        "things",
-        "this",
-        "those",
-        "though",
-        "through",
-        "throughout",
-        "together",
-        "toward",
-        "towards",
-        # Directional adverbs from motion prompts ("a gentle forward push", "tilts upward")
-        "backward",
-        "backwards",
-        "downward",
-        "downwards",
-        "forward",
-        "forwards",
-        "inward",
-        "onward",
-        "outward",
-        "sideways",
-        "upward",
-        "upwards",
-        "under",
-        "until",
-        "upon",
-        "very",
-        "well",
-        "what",
-        "whatever",
-        "when",
-        "where",
-        "whether",
-        "which",
-        "while",
-        "whom",
-        "whose",
-        "will",
-        "with",
-        "within",
-        "without",
-        "would",
-        "your",
-        "yours",
-        "yourself",
-        # Camera, framing, composition, shot direction, lighting, texture, atmosphere
-        "ambient",
-        "angle",
-        "angles",
-        "atmosphere",
-        "atmospheric",
-        "background",
-        "beam",
-        "beams",
-        "blur",
-        "blurred",
-        "blurry",
-        "bokeh",
-        "border",
-        "bright",
-        "calm",
-        "camera",
-        "center",
-        "centered",
-        "cinematic",
-        "close",
-        "closeup",
-        "close-up",
-        "color",
-        "colors",
-        "colour",
-        "composition",
-        "contrast",
-        "crane",
-        "crop",
-        "cutaway",
-        "cuts",
-        "dark",
-        "darkness",
-        "dawn",
-        "depth",
-        "detail",
-        "details",
-        "distance",
-        "distant",
-        "dolly",
-        "dramatic",
-        "drift",
-        "dusk",
-        "dust",
-        "edge",
-        "edges",
-        "empty",
-        "energy",
-        "establishing",
-        "evening",
-        "exposure",
-        "extreme",
-        "fade",
-        "field",
-        "film",
-        "flare",
-        "floor",
-        "focus",
-        "focused",
-        "fog",
-        "foreground",
-        "frame",
-        "framed",
-        "frames",
-        "framing",
-        "front",
-        "frontal",
-        "full",
-        "gentle",
-        "glare",
-        "glint",
-        "glow",
-        "glowing",
-        "grade",
-        "grain",
-        "ground",
-        "handheld",
-        "haze",
-        "high",
-        "highlight",
-        "highlights",
-        "horizon",
-        "huge",
-        "image",
-        "images",
-        "insert",
-        "intensity",
-        "interior",
-        "intimate",
-        "keep",
-        "large",
-        "left",
-        "lens",
-        "light",
-        "lighting",
-        "lights",
-        "line",
-        "lines",
-        "long",
-        "look",
-        "looks",
-        "low",
-        "medium",
-        "medium-close",
-        # Hyphenated shot jargon that reads as a noun phrase ("at eye-level", "a two-shot")
-        "deep-focus",
-        "eye-level",
-        "head-on",
-        "high-angle",
-        "low-angle",
-        "oblique",
-        "straight-on",
-        "three-quarter",
-        "two-shot",
-        "midground",
-        "mist",
-        "moment",
-        "mood",
-        "morning",
-        "motion",
-        "move",
-        "movement",
-        "moves",
-        "moving",
-        "natural",
-        "neon",
-        "night",
-        "noon",
-        "open",
-        "orbit",
-        "overhead",
-        "pace",
-        "palette",
-        "pan",
-        "panorama",
-        "part",
-        "parts",
-        "particle",
-        "particles",
-        "pattern",
-        "perspective",
-        "place",
-        "placement",
-        "plain",
-        "plane",
-        "point",
-        "portrait",
-        "position",
-        "profile",
-        "pull",
-        "pull-back",
-        "push",
-        "push-in",
-        "rain",
-        "rear",
-        "reflection",
-        "reflections",
-        "right",
-        "room",
-        "scale",
-        "scene",
-        "second",
-        "section",
-        "sequence",
-        "shadow",
-        "shadows",
-        "shallow",
-        "sharp",
-        "shift",
-        "shifts",
-        "short",
-        "shot",
-        "shots",
-        "side",
-        "sightline",
-        "silhouette",
-        "single",
-        "size",
-        "slow",
-        "small",
-        "smoke",
-        "soft",
-        "space",
-        "spark",
-        "sparks",
-        "static",
-        "steady",
-        "style",
-        "subject",
-        "subtle",
-        "sunlight",
-        "surface",
-        "sway",
-        "symmetry",
-        "take",
-        "texture",
-        "textures",
-        "tight",
-        "tilt",
-        "time",
-        "tiny",
-        "tone",
-        "tones",
-        "track",
-        "tracking",
-        "view",
-        "visual",
-        "wall",
-        "walls",
-        "warm",
-        "water",
-        "weather",
-        "wide",
-        "widescreen",
-        "wind",
-        "zoom",
-        # People, body, expression, generic performance & clothing adjectives/verbs
-        "acts",
-        "acting",
-        "ankle",
-        "ankles",
-        "arms",
-        "audience",
-        "backlit",
-        "beard",
-        "body",
-        "breath",
-        "breathing",
-        "brow",
-        "brows",
-        "bystander",
-        "bystanders",
-        "calf",
-        "calves",
-        "character",
-        "characters",
-        "cheek",
-        "cheeks",
-        "chest",
-        "chin",
-        "closed",
-        "collarbone",
-        "column",
-        "columns",
-        "commuter",
-        "commuters",
-        "crowd",
-        "crowds",
-        "dance",
-        "dancer",
-        "dancers",
-        "dancing",
-        "elbow",
-        "elbows",
-        "expression",
-        "eyes",
-        "face",
-        "faces",
-        "figure",
-        "figures",
-        "finger",
-        "fingers",
-        "foot",
-        "feet",
-        "forearm",
-        "forearms",
-        "formation",
-        "formations",
-        "gathering",
-        "gaze",
-        "gesture",
-        "group",
-        "groups",
-        "guest",
-        "guests",
-        "hair",
-        "hand",
-        "hands",
-        "head",
-        "heads",
-        "heel",
-        "heels",
-        "hip",
-        "hips",
-        "human",
-        "jaw",
-        "knee",
-        "knees",
-        "knuckle",
-        "knuckles",
-        "lean",
-        "leaning",
-        "legs",
-        "lips",
-        "listen",
-        "listens",
-        "listening",
-        "looking",
-        "march",
-        "marcher",
-        "marchers",
-        "marches",
-        "marching",
-        "mouth",
-        "mouths",
-        "musician",
-        "neck",
-        "neighbor",
-        "neighbors",
-        "nose",
-        "onlooker",
-        "onlookers",
-        "paces",
-        "pacing",
-        "palm",
-        "palms",
-        "passerby",
-        "passersby",
-        "pedestrian",
-        "pedestrians",
-        "people",
-        "perform",
-        "performance",
-        "performer",
-        "performers",
-        "person",
-        "play",
-        "playing",
-        "plays",
-        "pose",
-        "posture",
-        "react",
-        "reacting",
-        "reacts",
-        "ribs",
-        "shoulder",
-        "shoulders",
-        "sing",
-        "singer",
-        "singers",
-        "singing",
-        "sings",
-        "sits",
-        "sitting",
-        "smile",
-        "smiling",
-        "spectator",
-        "spectators",
-        "spine",
-        "sprint",
-        "sprinting",
-        "stage",
-        "stand",
-        "standing",
-        "stands",
-        "step",
-        "steps",
-        "stepping",
-        "stranger",
-        "strangers",
-        "strides",
-        "striding",
-        "stroll",
-        "strolling",
-        "thigh",
-        "thighs",
-        "toe",
-        "toes",
-        "torso",
-        "turn",
-        "turning",
-        "turns",
-        "vocal",
-        "vocalist",
-        "vocals",
-        "voice",
-        "waist",
-        "waistline",
-        "walk",
-        "walking",
-        "walks",
-        "wear",
-        "wearing",
-        "wears",
-        "worker",
-        "workers",
-        "wrist",
-        "wrists",
-        # Colors, materials/qualities that shouldn't stand alone as props, common verbs
-        "amber",
-        "appear",
-        "appears",
-        "bare",
-        "begin",
-        "begins",
-        "black",
-        "blue",
-        "brightly",
-        "broken",
-        "brown",
-        "carry",
-        "carrying",
-        "change",
-        "changes",
-        "changing",
-        "clear",
-        "cold",
-        "come",
-        "comes",
-        "coming",
-        "cool",
-        "crimson",
-        "cyan",
-        "deep",
-        "dim",
-        "does",
-        "done",
-        "draw",
-        "draws",
-        "drop",
-        "drops",
-        "emerald",
-        "enter",
-        "enters",
-        "fades",
-        "fall",
-        "falling",
-        "falls",
-        "feel",
-        "feels",
-        "fill",
-        "fills",
-        "find",
-        "first",
-        "flicker",
-        "flickering",
-        "float",
-        "floating",
-        "flow",
-        "flowing",
-        "gently",
-        "gold",
-        "golden",
-        "gray",
-        "green",
-        "grey",
-        "hang",
-        "hanging",
-        "hangs",
-        "hard",
-        "have",
-        "heavy",
-        "held",
-        "hold",
-        "holding",
-        "holds",
-        "indigo",
-        "keeping",
-        "keeps",
-        "last",
-        "late",
-        "lead",
-        "leads",
-        "leaves",
-        "leaving",
-        "lie",
-        "lies",
-        "lift",
-        "lifting",
-        "lifts",
-        "little",
-        "live",
-        "living",
-        "lower",
-        "make",
-        "makes",
-        "making",
-        "match",
-        "middle",
-        "moonlight",
-        "narrow",
-        "orange",
-        "pale",
-        "pass",
-        "passes",
-        "passing",
-        "pink",
-        "pool",
-        "pools",
-        "purple",
-        "quiet",
-        "raise",
-        "raised",
-        "raises",
-        "reach",
-        "reaches",
-        "reaching",
-        "rest",
-        "resting",
-        "rests",
-        "rise",
-        "rises",
-        "rising",
-        "row",
-        "rows",
-        "ruby",
-        "runs",
-        "running",
-        "rust",
-        "rusted",
-        "scarlet",
-        "seen",
-        "settle",
-        "settles",
-        "shine",
-        "shines",
-        "shining",
-        "show",
-        "showing",
-        "shows",
-        "silver",
-        "slowly",
-        "smooth",
-        "softly",
-        "stay",
-        "stays",
-        "strike",
-        "striking",
-        "strong",
-        "takes",
-        "taking",
-        "tall",
-        "one-eighth",
-        "one-fifth",
-        "one-half",
-        "one-quarter",
-        "one-sixth",
-        "one-third",
-        "teal",
-        "thin",
-        "third",
-        "tightly",
-        "touch",
-        "touches",
-        "touching",
-        "two-third",
-        "upper",
-        "violet",
-        "wait",
-        "waiting",
-        "waits",
-        "warmth",
-        "watch",
-        "watches",
-        "watching",
-        "white",
-        "worn",
-        "yellow",
-        # Short (3-letter) non-prop words (beyond dim/fog/jaw/low/pan above)
-        "act",
-        "age",
-        "ago",
-        "aid",
-        "aim",
-        "air",
-        "all",
-        "and",
-        "any",
-        "are",
-        "arm",
-        "art",
-        "ash",
-        "ask",
-        "bad",
-        "big",
-        "bit",
-        "but",
-        "can",
-        "cue",
-        "cut",
-        "day",
-        "did",
-        "dry",
-        "due",
-        "ear",
-        "end",
-        "era",
-        "eye",
-        "far",
-        "few",
-        "fit",
-        "for",
-        "fun",
-        "get",
-        "got",
-        "had",
-        "has",
-        "her",
-        "him",
-        "his",
-        "hot",
-        "how",
-        "hue",
-        "ice",
-        "icy",
-        "its",
-        "leg",
-        "let",
-        "lip",
-        "lit",
-        "lot",
-        "man",
-        "may",
-        "men",
-        "met",
-        "mid",
-        "mix",
-        "new",
-        "nod",
-        "nor",
-        "not",
-        "now",
-        "odd",
-        "off",
-        "old",
-        "one",
-        "our",
-        "out",
-        "own",
-        "pay",
-        "per",
-        "pov",
-        "put",
-        "raw",
-        "ray",
-        "red",
-        "rib",
-        "rim",
-        "rub",
-        # Lighting/optical/motion/framing/measurement/color/shape terms that recur in shot prose
-        # without naming a physical prop
-        "axis",
-        "beat",
-        "brighten",
-        "brightens",
-        "burgundy",
-        "centimeter",
-        "cerulean",
-        "charcoal",
-        "circular",
-        "cobalt",
-        "contact",
-        "darken",
-        "darkens",
-        "deepen",
-        "deepens",
-        "degree",
-        "diagonal",
-        "elevation",
-        "eyeline",
-        "flickers",
-        "glide",
-        "glides",
-        "gradual",
-        "headroom",
-        "height",
-        "horizontal",
-        "inch",
-        "ivory",
-        "lateral",
-        "magenta",
-        "margin",
-        "maroon",
-        "meter",
-        "millimeter",
-        "ochre",
-        "offset",
-        "operator",
-        "oval",
-        "pastel",
-        "percent",
-        "pivot",
-        "pulse",
-        "ratio",
-        "rectangular",
-        "round",
-        "sharpen",
-        "sharpens",
-        "shimmer",
-        "slate",
-        "sliver",
-        "soften",
-        "softens",
-        "spill",
-        "square",
-        "stance",
-        "stride",
-        "sweep",
-        "tempo",
-        "tighten",
-        "tightens",
-        "triangular",
-        "vantage",
-        "vermilion",
-        "vertical",
-        "vignette",
-        "wash",
-        "wedge",
-        "weight",
-        "widen",
-        "widens",
-        "width",
-        # Abstract emotional, thematic, or descriptive nouns/adjectives that recur across lyric
-        # and narrative shot prose without naming a physical prop
-        "ambiguity",
-        "anonymity",
-        "anonymous",
-        "anticipation",
-        "clarity",
-        "conviction",
-        "courage",
-        "defiance",
-        "determination",
-        "devotion",
-        "dignity",
-        "empathy",
-        "hesitation",
-        "longing",
-        "melancholy",
-        "momentum",
-        "nostalgia",
-        "presence",
-        "resilience",
-        "resolve",
-        "restraint",
-        "serenity",
-        "solidarity",
-        "solitude",
-        "stillness",
-        "tension",
-        "urgency",
-        "vulnerability",
-        "run",
-        "sad",
-        "sat",
-        "saw",
-        "say",
-        "sea",
-        "see",
-        "set",
-        "she",
-        "shy",
-        "sit",
-        "six",
-        "sky",
-        "sun",
-        "tan",
-        "ten",
-        "the",
-        "too",
-        "top",
-        "try",
-        "two",
-        "use",
-        "via",
-        "was",
-        "way",
-        "wet",
-        "who",
-        "why",
-        "win",
-        "won",
-        "yes",
-        "yet",
-        "you",
-        # Numbers, ordinals, and group quantifiers
-        "zero",
-        "three",
-        "four",
-        "five",
-        "seven",
-        "eight",
-        "nine",
-        "eleven",
-        "twelve",
-        "dozen",
-        "hundred",
-        "thousand",
-        "half",
-        "pair",
-        "couple",
-        "trio",
-        "quartet",
-        # Facial expressions, gestures, posture, and body parts (not physical props)
-        "grin",
-        "smirk",
-        "frown",
-        "scowl",
-        "glance",
-        "stare",
-        "wink",
-        "blink",
-        "laugh",
-        "sigh",
-        "fist",
-        "thumb",
-        "throat",
-        "forehead",
-        "eyebrow",
-        "eyelid",
-        "tongue",
-        "tooth",
-        "teeth",
-        "mustache",
-        "moustache",
-        "stubble",
-        "skin",
-        "clap",
-        "shrug",
-        # Irregular past participles and common action verbs not ending in -ed/-ing
-        "thrown",
-        "drawn",
-        "grown",
-        "known",
-        "shown",
-        "blown",
-        "flown",
-        "torn",
-        "sworn",
-        "borne",
-        "chosen",
-        "spoken",
-        "frozen",
-        "stolen",
-        "woven",
-        "driven",
-        "given",
-        "taken",
-        "shaken",
-        "fallen",
-        "risen",
-        "written",
-        "ridden",
-        "hidden",
-        "bitten",
-        "beaten",
-        "eaten",
-        "forgotten",
-        "gotten",
-        "begun",
-        "sung",
-        "rung",
-        "hung",
-        "swung",
-        "clung",
-        "flung",
-        "strung",
-        "stung",
-        "struck",
-        "stuck",
-        "sunk",
-        "drunk",
-        "shrunk",
-        "sprung",
-        "bent",
-        "sent",
-        "spent",
-        "lent",
-        "meant",
-        "kept",
-        "slept",
-        "swept",
-        "wept",
-        "crept",
-        "leapt",
-        "felt",
-        "dealt",
-        "built",
-        "burnt",
-        "learnt",
-        "spilt",
-        "spoilt",
-        "caught",
-        "taught",
-        "bought",
-        "brought",
-        "fought",
-        "thought",
-        "sought",
-        "told",
-        "sold",
-        "found",
-        "bound",
-        "wound",
-        "heard",
-        "made",
-        "paid",
-        "said",
-        "laid",
-        "stood",
-        "understood",
-        "lost",
-        "cost",
-        "spread",
-        "split",
-        "shut",
-        "hurt",
-        "burst",
-        # Predicative adjectives and non-object state words
-        "ready",
-        "silent",
-        "loud",
-        "tense",
-        "loose",
-        "solo",
-        "apart",
-        "alive",
-        "awake",
-        "asleep",
-        "aware",
-        "sure",
-        "certain",
-        "vivid",
-        "rough",
-        "fresh",
-        "clean",
-        "neat",
-        "simple",
-        "real",
-        "true",
-        "false",
-        "wrong",
-        "good",
-        "great",
-        "best",
-        "fine",
-        "nice",
-        "kind",
-        "wild",
-        "free",
-        "busy",
-        "early",
-        "final",
-        "whole",
-        "entire",
-        "double",
-        "triple",
-        "extra",
-        "different",
-        "similar",
-        "opposite",
-        # Generic human roles and abstract speech/music/time nouns (not physical props)
-        "mentor",
-        "leader",
-        "partner",
-        "friend",
-        "mate",
-        "buddy",
-        "peer",
-        "rival",
-        "host",
-        "owner",
-        "member",
-        "rapper",
-        "artist",
-        "actor",
-        "team",
-        "crew",
-        "duo",
-        "choir",
-        "ensemble",
-        "word",
-        "verse",
-        "chorus",
-        "intro",
-        "outro",
-        "lyric",
-        "phrase",
-        "chord",
-        "rhythm",
-        "groove",
-        "melody",
-        "harmony",
-        "sound",
-        "noise",
-        "echo",
-        "whisper",
-        "shout",
-        "call",
-        "response",
-        "story",
-        "minute",
-        "hour",
-        "afternoon",
-        "midnight",
-        "today",
-        "tonight",
-        "speed",
-        "action",
-        "start",
-        "beginning",
-        "finish",
-        "area",
-        "corner",
-        "centre",
-        "bottom",
-        "level",
-        "sight",
-        "vibe",
-        "feeling",
-        "sense",
-        "idea",
-        "mind",
-        "heart",
-        "soul",
-        "spirit",
-        "life",
-        "world",
-        "dream",
-        "memory",
-        "truth",
-        "secret",
-        "promise",
-        "chance",
-        "choice",
-        "reason",
-        "purpose",
-        "goal",
-        "plan",
-        "sort",
-        "type",
-        "form",
-        "shape",
-        "tint",
-    }
-)
+_SINGULAR_KEEP = frozenset({"lens", "series", "species"})
 
 
 @dataclass(frozen=True)
@@ -1620,222 +356,64 @@ class CoverageFinding:
 
 
 def _singularize(word: str) -> str:
-    if len(word) <= 3 or word in _SINGULAR_KEEP:
+    if (
+        not word.isascii()
+        or len(word) <= 3
+        or word in _SINGULAR_KEEP
+        or not (word[-1].isalpha() and word[-2].isalpha())
+    ):
         return word
+    if word == "lenses":
+        return "lens"
     if word.endswith("ies") and len(word) > 4:
         return word[:-3] + "y"
     if word.endswith(("ches", "shes", "xes", "zes", "sses")) and len(word) > 4:
         return word[:-2]
-    if word.endswith("s") and not word.endswith(("ss", "us", "is")):
+    if word.endswith("s") and not word.endswith(("ss", "us", "is", "as")):
         return word[:-1]
     return word
 
 
 def _normalize_phrase(text: str) -> str:
-    folded = ascii_fold(text).lower()
+    folded = unicodedata.normalize("NFC", ascii_fold(text)).casefold()
     words = _WORD_RE.findall(folded)
     if not words:
         return ""
-    norm = [_singularize(w) for w in words]
-    return " ".join(norm)
+    return " ".join(_singularize(w) for w in words)
 
 
-# Words that end a noun phrase: once a chunk is followed by one of these (or by punctuation or
-# the end of the text), its last word is a noun rather than the verb of a clause.
-_PHRASE_CLOSERS = frozenset(
-    {
-        "above",
-        "across",
-        "against",
-        "along",
-        "amid",
-        "among",
-        "and",
-        "around",
-        "as",
-        "at",
-        "behind",
-        "below",
-        "beneath",
-        "beside",
-        "between",
-        "beyond",
-        "but",
-        "by",
-        "for",
-        "from",
-        "in",
-        "inside",
-        "into",
-        "near",
-        "nor",
-        "of",
-        "on",
-        "onto",
-        "or",
-        "over",
-        "past",
-        "through",
-        "to",
-        "toward",
-        "towards",
-        "under",
-        "upon",
-        "while",
-        "with",
-        "within",
-        "without",
-    }
-)
-# Stopword nouns that usually start a clause in shot prompts ("the camera holds steady").
-_CLAUSE_SUBJECTS = frozenset({"camera", "focus", "frame", "lens", "light", "lights", "shot"})
-_NEXT_WORD_RE = re.compile(r"[ \t]*([a-z]+)?")
-_DETERMINER_WORD_RE = re.compile(_DETERMINER_PREFIX)
+def _clean_display_label(raw: str, *, max_chars: int = 160) -> str:
+    stripped = _ANSI_CSI_RE.sub(" ", raw)
+    return sanitize_prompt_text(stripped, max_chars=max_chars)
 
 
-def _is_stopword_token(word: str) -> bool:
-    """True for non-prop stopwords, ``mid-*`` pose states, and hyphenated descriptors."""
-    if word in _COVERAGE_STOPWORDS:
-        return True
-    if word.startswith("mid-"):
-        return True
-    if "-" in word:
-        tail = _singularize(word.rsplit("-", 1)[1])
-        if tail in _COVERAGE_STOPWORDS:
-            return True
-    return False
+def _strip_negation_clauses(text: str) -> str:
+    return _NEGATION_CLAUSE_RE.sub(" ", text)
 
 
-_GARMENT_SUFFIXES = (
-    "coat",
-    "jacket",
-    "shirt",
-    "sleeve",
-    "dress",
-    "pants",
-    "trousers",
-    "jeans",
-    "skirt",
-    "shoes",
-    "boots",
-    "suit",
-    "vest",
-    "tie",
-    "hat",
-    "cap",
-    "hood",
-    "scarf",
-    "gloves",
-)
+def _normalize_object_label(raw: str) -> str:
+    cleaned = _clean_display_label(raw, max_chars=120).replace("_", " ").replace("-", " ").strip()
+    if not cleaned:
+        return ""
+    stripped = _LEADING_ARTICLE_RE.sub("", cleaned).strip()
+    norm = _normalize_phrase(stripped)
+    return norm if (len(norm) >= 2 or (norm and not norm.isascii())) else ""
 
 
-def _expand_garment_tokens(tokens: set[str]) -> None:
-    """Expand compound wardrobe words (e.g. ``overcoat`` -> ``coat``)."""
-    for tok in list(tokens):
-        for suffix in _GARMENT_SUFFIXES:
-            if len(tok) > len(suffix) and tok.endswith(suffix):
-                tokens.add(suffix)
-
-
-def _extract_noun_candidates(text: str) -> tuple[set[str], dict[str, str], set[str]]:
-    """Return ``(noun_phrases, phrase_to_head, loose_words)`` normalized from ``text``.
-
-    ``noun_phrases`` come from determiner/preposition-led chunks that are closed by punctuation,
-    the end of the text, or a preposition/conjunction ("a brass lantern on wet stone"), which is
-    reliable evidence the last word is a noun. ``loose_words`` holds everything weaker: heads of
-    chunks running into a verb ("the lantern swings" -> "swing") and every remaining content word.
-    They only count as mentions of a noun some closed chunk in the project already established.
-    """
-    folded = ascii_fold(text).lower()
-    candidates: set[str] = set()
-    phrase_to_head: dict[str, str] = {}
-    loose: set[str] = set()
-
-    for match in _CHUNK_RE.finditer(folded):
-        raw_words = match.group(1).split()
-        closed = False
-        if len(raw_words) == 2 and raw_words[1] in _PHRASE_CLOSERS:
-            raw_words.pop()
-            closed = True
-        else:
-            nxt = _NEXT_WORD_RE.match(folded, match.end())
-            next_word = nxt.group(1) if nxt else None
-            # A chunk's last word reads as a verb when an object or adverb follows it
-            # ("pushes the door", "swings gently"); otherwise it is taken as the noun.
-            closed = (
-                next_word is None
-                or next_word in _PHRASE_CLOSERS
-                or not (_DETERMINER_WORD_RE.fullmatch(next_word) or next_word.endswith("ly"))
-            )
-        stripped = False
-        while raw_words and (
-            _is_stopword_token(raw_words[0]) or raw_words[0].endswith("ly") or len(raw_words[0]) < 3
-        ):
-            stripped = stripped or raw_words[0] in _CLAUSE_SUBJECTS
-            raw_words.pop(0)
-        if not raw_words:
-            continue
-        head = _singularize(raw_words[-1])
-        if len(head) < 3 or _is_stopword_token(head) or head.endswith(("ly", "ing", "ed")):
-            continue
-        # "the camera remains rooted": once a subject noun is dropped as a stopword, the word
-        # left over is the clause's verb, not a noun.
-        bucket = candidates if closed and not stripped else loose
-        if len(raw_words) == 2:
-            mod = _singularize(raw_words[0])
-            if len(mod) >= 3 and not _is_stopword_token(mod) and not mod.endswith(("ly", "ed")):
-                phrase = f"{mod} {head}"
-                bucket.add(phrase)
-                phrase_to_head[phrase] = head
-        if head not in _MATERIAL_MODIFIERS:
-            bucket.add(head)
-            phrase_to_head[head] = head
-
-    for token in _WORD_RE.findall(folded):
-        if len(token) < 3 or token.endswith(("ly", "ing")):
-            continue
-        lemma = _singularize(token)
-        if (
-            len(lemma) < 3
-            or _is_stopword_token(lemma)
-            or lemma in _MATERIAL_MODIFIERS
-            or lemma.endswith("ed")
-        ):
-            continue
-        loose.add(lemma)
-
-    return candidates, phrase_to_head, loose
-
-
-def _entity_tokens(text: str) -> set[str]:
-    """Extract normalized tokens and phrases from an entity name/id/description."""
-    cleaned = text.replace("_", " ")
-    norm = _normalize_phrase(cleaned)
-    out: set[str] = set()
-    if norm:
-        out.add(norm)
-    cands, _, bare = _extract_noun_candidates(cleaned)
-    out.update(cands)
-    out.update(bare)
-    # Also capture adjacent non-stopword bigrams in determiner-free descriptions / set_dressing
-    # lists (e.g. "carved oak balcony rail" -> "balcony rail").
-    words = [_singularize(w) for w in _WORD_RE.findall(ascii_fold(cleaned).lower())]
-    for prev, curr in zip(words, words[1:], strict=False):
-        if (
-            len(prev) >= 3
-            and len(curr) >= 3
-            and not _is_stopword_token(prev)
-            and not _is_stopword_token(curr)
-            and not prev.endswith(("ly", "ed"))
-            and not curr.endswith(("ly", "ing", "ed"))
-        ):
-            out.add(f"{prev} {curr}")
-    return out
+def _display_object_label(raw: str, norm_key: str) -> str:
+    cleaned = _clean_display_label(raw, max_chars=80).replace("_", " ").strip()
+    cleaned = " ".join(_LEADING_ARTICLE_RE.sub("", cleaned).split())
+    if not cleaned or cleaned.isascii():
+        return norm_key
+    return cleaned
 
 
 def _safe_prop_slug(noun: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", ascii_fold(noun).lower()).strip("_")
-    return slug or "prop"
+    if slug:
+        return slug
+    digest = hashlib.sha1(noun.encode("utf-8")).hexdigest()[:8]
+    return f"prop_{digest}"
 
 
 @dataclass
@@ -1844,7 +422,10 @@ class _DeclaredEntity:
     key: str
     display_name: str
     aliases: set[str]
-    tokens: set[str]
+    raw_keys: set[str]
+    alias_words: set[str]
+    affirmative_texts: tuple[str, ...]
+    affirmative_words: set[str]
     locked: bool
     suggested_command: str
 
@@ -1855,15 +436,76 @@ class _NormalizedShot:
     section: str
     setting: str
     props: list[str]
+    prop_focus: list[str]
+    focal_objects: list[str]
     characters: list[str]
     text: str
-    still_text: str = ""
+    still_override: str = ""
+    spec_still_scene: str = ""
+    shows_singer: bool = True
 
 
 def _as_dict_list(value: Any) -> list[Mapping[str, Any]]:
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
         return [item for item in value if isinstance(item, Mapping)]
     return []
+
+
+def _as_str_list(value: Any) -> list[str]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _opt_str(mapping: Mapping[str, Any] | Any, key: str) -> str:
+    if not isinstance(mapping, Mapping):
+        return ""
+    val = mapping.get(key)
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _build_entity_coverage(
+    affirmative_parts: Sequence[str],
+    aliases: set[str],
+    *,
+    strip_negations: bool = False,
+) -> tuple[set[str], tuple[str, ...], set[str]]:
+    alias_words = {word for alias in aliases for word in alias.split()}
+    seen_texts: set[str] = set()
+    affirmative_texts: list[str] = []
+    affirmative_words: set[str] = set(alias_words)
+    for alias in aliases:
+        padded_alias = f" {alias} "
+        if padded_alias not in seen_texts:
+            seen_texts.add(padded_alias)
+            affirmative_texts.append(padded_alias)
+    for raw in affirmative_parts:
+        if not raw:
+            continue
+        source = _strip_negation_clauses(raw) if strip_negations else raw
+        norm = _normalize_phrase(source)
+        if not norm:
+            continue
+        padded = f" {norm} "
+        if padded not in seen_texts:
+            seen_texts.add(padded)
+            affirmative_texts.append(padded)
+            affirmative_words.update(norm.split())
+    return alias_words, tuple(affirmative_texts), affirmative_words
+
+
+def _object_matches_entity(norm_obj: str, entity: _DeclaredEntity) -> bool:
+    if norm_obj in entity.aliases:
+        return True
+    if entity.kind == "prop":
+        words = norm_obj.split()
+        return (
+            bool(words)
+            and words[-1] in entity.alias_words
+            and all(w in entity.affirmative_words for w in words)
+        )
+    padded = f" {norm_obj} "
+    return any(padded in text for text in entity.affirmative_texts)
 
 
 def _extract_inputs(
@@ -1884,79 +526,125 @@ def _extract_inputs(
         )
         single_unnamed = not manifest.characters
         for cid, char in chars.items():
+            clean_cid = _clean_display_label(cid) or cid
+            clean_cname = _clean_display_label(char.name) if char.name else ""
             locked = char.default_reference is not None or any(
                 bool(ref.sheet or ref.panels) for ref in char.references.values()
             )
+            role_aliases = _as_str_list(getattr(char, "role_aliases", ()))
             aliases = {
-                _normalize_phrase(v)
-                for v in (cid.replace("_", " "), char.name)
-                if v and _normalize_phrase(v)
+                norm
+                for v in (clean_cid, clean_cname, *role_aliases)
+                if v and (norm := _normalize_phrase(v))
+            }
+            raw_keys = {
+                v.strip().casefold()
+                for v in (cid, clean_cid, char.name, clean_cname)
+                if v and v.strip()
             }
             desc_parts = [
-                char.name,
                 char.appearance,
                 char.all_invariants,
-                *(part for w in char.wardrobe for part in (w.id, w.description) if part),
+                *(
+                    part
+                    for w in char.wardrobe
+                    for part in (w.id, w.description, *w.accessories)
+                    if part
+                ),
             ]
-            tokens = set(aliases)
-            for part in desc_parts:
-                if part:
-                    tokens.update(_entity_tokens(part))
-            _expand_garment_tokens(tokens)
+            alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+                desc_parts, aliases, strip_negations=True
+            )
             cmd = (
                 "mvd reference generate"
                 if single_unnamed
-                else f"mvd reference generate --character {shlex.quote(cid)}"
+                else f"mvd reference generate --character {shlex.quote(clean_cid)}"
             )
             entities.append(
                 _DeclaredEntity(
                     kind="character",
-                    key=cid,
-                    display_name=char.name or cid,
+                    key=clean_cid,
+                    display_name=clean_cname or clean_cid,
                     aliases=aliases,
-                    tokens=tokens,
+                    raw_keys=raw_keys,
+                    alias_words=alias_words,
+                    affirmative_texts=affirmative_texts,
+                    affirmative_words=affirmative_words,
                     locked=locked,
                     suggested_command=cmd,
                 )
             )
         for scene in manifest.visual_bible.settings:
+            clean_sname = _clean_display_label(scene.name)
+            if not clean_sname:
+                continue
             locked = bool(scene.plate or scene.panels)
-            aliases = {_normalize_phrase(scene.name)} - {""}
-            set_text = " ".join([scene.name, scene.description, *(scene.set_dressing or ())])
-            tokens = set(aliases) | _entity_tokens(set_text)
+            aliases = {_normalize_phrase(clean_sname)} - {""}
+            raw_keys = {v.strip().casefold() for v in (scene.name, clean_sname) if v and v.strip()}
+            # Scope set object coverage strictly to aliases + explicit set_dressing items.
+            alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+                list(scene.set_dressing or ()), aliases
+            )
             entities.append(
                 _DeclaredEntity(
                     kind="set",
-                    key=scene.name,
-                    display_name=scene.name,
+                    key=clean_sname,
+                    display_name=clean_sname,
                     aliases=aliases,
-                    tokens=tokens,
+                    raw_keys=raw_keys,
+                    alias_words=alias_words,
+                    affirmative_texts=affirmative_texts,
+                    affirmative_words=affirmative_words,
                     locked=locked,
-                    suggested_command=f"mvd plates generate --set {shlex.quote(scene.name)}",
+                    suggested_command=f"mvd plates generate --set {shlex.quote(clean_sname)}",
                 )
             )
         for prop in manifest.visual_bible.props:
+            clean_pid = _clean_display_label(prop.id)
+            clean_pname = _clean_display_label(prop.name) or clean_pid
+            clean_pid = clean_pid or clean_pname
+            if not clean_pid:
+                continue
             locked = bool(prop.plate)
             aliases = {
-                _normalize_phrase(v)
-                for v in (prop.id.replace("_", " "), prop.name)
-                if v and _normalize_phrase(v)
+                norm for v in (clean_pid, clean_pname) if v and (norm := _normalize_phrase(v))
             }
-            tokens = set(aliases) | _entity_tokens(f"{prop.name} {prop.description}")
+            raw_keys = {
+                v.strip().casefold()
+                for v in (prop.id, prop.name, clean_pid, clean_pname)
+                if v and v.strip()
+            }
+            alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+                [prop.description], aliases, strip_negations=True
+            )
             entities.append(
                 _DeclaredEntity(
                     kind="prop",
-                    key=prop.id,
-                    display_name=prop.name,
+                    key=clean_pid,
+                    display_name=clean_pname,
                     aliases=aliases,
-                    tokens=tokens,
+                    raw_keys=raw_keys,
+                    alias_words=alias_words,
+                    affirmative_texts=affirmative_texts,
+                    affirmative_words=affirmative_words,
                     locked=locked,
-                    suggested_command=f"mvd props generate --prop {shlex.quote(prop.id)}",
+                    suggested_command=f"mvd props generate --prop {shlex.quote(clean_pid)}",
                 )
             )
         for shot in manifest.shots:
+            raw_ov = getattr(shot, "raw_override", None)
+            raw_still_ov = (
+                raw_ov.still.strip()
+                if raw_ov is not None
+                and bool(getattr(raw_ov, "bypass_structured_render", False))
+                and isinstance(getattr(raw_ov, "still", None), str)
+                and raw_ov.still.strip()
+                else ""
+            )
+            still_override = raw_still_ov or (shot.still.prompt_override or "").strip()
+            spec = shot.spec
             still_parts = [
-                shot.still.prompt_override or shot.still_prompt,
+                still_override or shot.still_prompt,
                 shot.sketch_guidance,
             ]
             text_parts = [
@@ -1967,17 +655,19 @@ def _extract_inputs(
             char_ids = list(shot.characters)
             if shot.character and shot.character not in char_ids:
                 char_ids.insert(0, shot.character)
-            full_text = "\n".join(p for p in text_parts if p)
-            still_text = "\n".join(p for p in still_parts if p) or full_text
             shots_out.append(
                 _NormalizedShot(
                     shot_id=shot.id,
                     section=(shot.section or "").strip(),
                     setting=shot.setting.strip(),
                     props=list(shot.props),
+                    prop_focus=list(spec.prop_focus) if spec is not None else [],
+                    focal_objects=list(spec.focal_objects) if spec is not None else [],
                     characters=char_ids,
-                    text=full_text,
-                    still_text=still_text,
+                    text="\n".join(p for p in text_parts if p),
+                    still_override=still_override,
+                    spec_still_scene=(spec.still_scene or "").strip() if spec is not None else "",
+                    shows_singer=bool(shot.type.shows_singer),
                 )
             )
         return shots_out, entities
@@ -1992,7 +682,7 @@ def _extract_inputs(
     elif isinstance(raw_chars, Sequence) and not isinstance(raw_chars, (str, bytes)):
         for cdata in raw_chars:
             if isinstance(cdata, Mapping):
-                cid = str(cdata.get("id") or cdata.get("name") or "character")
+                cid = _opt_str(cdata, "id") or _opt_str(cdata, "name") or "character"
                 char_items.append((cid, cdata, False))
     elif isinstance(manifest.get("character"), Mapping):
         cdata = manifest["character"]
@@ -2000,6 +690,7 @@ def _extract_inputs(
             char_items.append(("lead", cdata, True))
 
     for cid, cdata, single_unnamed in char_items:
+        clean_cid = _clean_display_label(cid) or "character"
         refs = cdata.get("references")
         locked = False
         if isinstance(refs, Mapping):
@@ -2007,41 +698,49 @@ def _extract_inputs(
                 isinstance(r, Mapping) and bool(r.get("sheet") or r.get("panels"))
                 for r in refs.values()
             )
-        cname = str(cdata.get("name") or "")
+        raw_cname = _opt_str(cdata, "name")
+        clean_cname = _clean_display_label(raw_cname) if raw_cname else ""
+        role_aliases = _as_str_list(cdata.get("role_aliases"))
         aliases = {
-            _normalize_phrase(v)
-            for v in (cid.replace("_", " "), cname)
-            if v and _normalize_phrase(v)
+            norm
+            for v in (clean_cid, clean_cname, *role_aliases)
+            if v and (norm := _normalize_phrase(v))
         }
-        wardrobe_parts = [
-            val
-            for w in _as_dict_list(cdata.get("wardrobe"))
-            for field in ("id", "name", "description")
-            if isinstance((val := w.get(field)), str) and val
-        ]
+        raw_keys = {
+            v.strip().casefold()
+            for v in (cid, clean_cid, raw_cname, clean_cname)
+            if v and v.strip()
+        }
+        wardrobe_parts: list[str] = []
+        for w in _as_dict_list(cdata.get("wardrobe")):
+            for field_name in ("id", "name", "description"):
+                val = _opt_str(w, field_name)
+                if val:
+                    wardrobe_parts.append(val)
+            wardrobe_parts.extend(_as_str_list(w.get("accessories")))
         desc_parts = [
-            cname,
-            str(cdata.get("appearance") or ""),
-            str(cdata.get("invariants") or ""),
+            _opt_str(cdata, "appearance"),
+            _opt_str(cdata, "invariants"),
             *wardrobe_parts,
         ]
-        tokens = set(aliases)
-        for part in desc_parts:
-            if part:
-                tokens.update(_entity_tokens(part))
-        _expand_garment_tokens(tokens)
+        alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+            desc_parts, aliases, strip_negations=True
+        )
         cmd = (
             "mvd reference generate"
             if single_unnamed
-            else f"mvd reference generate --character {shlex.quote(cid)}"
+            else f"mvd reference generate --character {shlex.quote(clean_cid)}"
         )
         entities.append(
             _DeclaredEntity(
                 kind="character",
-                key=cid,
-                display_name=cname or cid,
+                key=clean_cid,
+                display_name=clean_cname or clean_cid,
                 aliases=aliases,
-                tokens=tokens,
+                raw_keys=raw_keys,
+                alias_words=alias_words,
+                affirmative_texts=affirmative_texts,
+                affirmative_words=affirmative_words,
                 locked=locked,
                 suggested_command=cmd,
             )
@@ -2050,102 +749,114 @@ def _extract_inputs(
     vb = manifest.get("visual_bible")
     vb_map = vb if isinstance(vb, Mapping) else {}
     for sdata in _as_dict_list(vb_map.get("settings")):
-        sname = str(sdata.get("name") or "").strip()
-        if not sname:
+        raw_sname = _opt_str(sdata, "name")
+        clean_sname = _clean_display_label(raw_sname)
+        if not clean_sname:
             continue
         locked = bool(sdata.get("plate") or sdata.get("panels"))
-        aliases = {_normalize_phrase(sname)} - {""}
-        raw_dressing = sdata.get("set_dressing")
-        dressing_items = (
-            [item for item in raw_dressing if isinstance(item, str) and item]
-            if isinstance(raw_dressing, Sequence) and not isinstance(raw_dressing, (str, bytes))
-            else []
+        aliases = {_normalize_phrase(clean_sname)} - {""}
+        raw_keys = {v.casefold() for v in (raw_sname, clean_sname) if v}
+        dressing_items = _as_str_list(sdata.get("set_dressing"))
+        alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+            dressing_items, aliases
         )
-        set_text = " ".join([sname, str(sdata.get("description") or ""), *dressing_items])
-        tokens = set(aliases) | _entity_tokens(set_text)
         entities.append(
             _DeclaredEntity(
                 kind="set",
-                key=sname,
-                display_name=sname,
+                key=clean_sname,
+                display_name=clean_sname,
                 aliases=aliases,
-                tokens=tokens,
+                raw_keys=raw_keys,
+                alias_words=alias_words,
+                affirmative_texts=affirmative_texts,
+                affirmative_words=affirmative_words,
                 locked=locked,
-                suggested_command=f"mvd plates generate --set {shlex.quote(sname)}",
+                suggested_command=f"mvd plates generate --set {shlex.quote(clean_sname)}",
             )
         )
     for pdata in _as_dict_list(vb_map.get("props")):
-        pid = str(pdata.get("id") or pdata.get("name") or "").strip()
-        pname = str(pdata.get("name") or pid).strip()
-        if not pid and not pname:
+        raw_pid = _opt_str(pdata, "id")
+        raw_pname = _opt_str(pdata, "name")
+        clean_pid = _clean_display_label(raw_pid)
+        clean_pname = _clean_display_label(raw_pname)
+        clean_pid = clean_pid or clean_pname
+        clean_pname = clean_pname or clean_pid
+        if not clean_pid:
             continue
         locked = bool(pdata.get("plate"))
-        aliases = {
-            _normalize_phrase(v)
-            for v in (pid.replace("_", " "), pname)
-            if v and _normalize_phrase(v)
-        }
-        tokens = set(aliases) | _entity_tokens(f"{pname} {pdata.get('description') or ''}")
+        aliases = {norm for v in (clean_pid, clean_pname) if v and (norm := _normalize_phrase(v))}
+        raw_keys = {v.casefold() for v in (raw_pid, raw_pname, clean_pid, clean_pname) if v}
+        pdesc = _opt_str(pdata, "description")
+        alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+            [pdesc], aliases, strip_negations=True
+        )
         entities.append(
             _DeclaredEntity(
                 kind="prop",
-                key=pid or pname,
-                display_name=pname or pid,
+                key=clean_pid,
+                display_name=clean_pname,
                 aliases=aliases,
-                tokens=tokens,
+                raw_keys=raw_keys,
+                alias_words=alias_words,
+                affirmative_texts=affirmative_texts,
+                affirmative_words=affirmative_words,
                 locked=locked,
-                suggested_command=f"mvd props generate --prop {shlex.quote(pid or pname)}",
+                suggested_command=f"mvd props generate --prop {shlex.quote(clean_pid)}",
             )
         )
 
     for idx, sdata in enumerate(_as_dict_list(manifest.get("shots")), start=1):
-        sid = str(sdata.get("id") or f"s{idx:03d}")
+        sid = _clean_display_label(_opt_str(sdata, "id")) or f"s{idx:03d}"
         still_obj = sdata.get("still")
         video_obj = sdata.get("video")
-        still_override = (
-            str(still_obj.get("prompt_override") or "") if isinstance(still_obj, Mapping) else ""
+        spec_obj = sdata.get("spec")
+        raw_ov_obj = sdata.get("raw_override")
+        spec_map = spec_obj if isinstance(spec_obj, Mapping) else {}
+        raw_still_ov = (
+            _opt_str(raw_ov_obj, "still")
+            if isinstance(raw_ov_obj, Mapping)
+            and raw_ov_obj.get("bypass_structured_render") is True
+            else ""
         )
-        video_override = (
-            str(video_obj.get("prompt_override") or "") if isinstance(video_obj, Mapping) else ""
-        )
+        still_override = raw_still_ov or _opt_str(still_obj, "prompt_override")
+        video_override = _opt_str(video_obj, "prompt_override")
+        spec_still_scene = _opt_str(spec_map, "still_scene")
         still_parts = [
-            still_override or str(sdata.get("still_prompt") or ""),
-            str(sdata.get("description") or ""),
-            str(sdata.get("sketch_guidance") or ""),
-            str(sdata.get("prompt") or ""),
+            still_override or _opt_str(sdata, "still_prompt"),
+            _opt_str(sdata, "description"),
+            _opt_str(sdata, "sketch_guidance"),
+            _opt_str(sdata, "prompt"),
         ]
         text_parts = [
             *still_parts,
-            video_override or str(sdata.get("motion_prompt") or ""),
-            str(sdata.get("continuity_note") or ""),
-            str(sdata.get("previz_mapping") or ""),
+            video_override or _opt_str(sdata, "motion_prompt"),
+            _opt_str(sdata, "continuity_note"),
+            _opt_str(sdata, "previz_mapping"),
         ]
-        raw_props = sdata.get("props")
-        prop_list = (
-            [str(p) for p in raw_props if p]
-            if isinstance(raw_props, Sequence) and not isinstance(raw_props, (str, bytes))
-            else []
-        )
-        raw_chars = sdata.get("characters")
-        char_list = (
-            [str(c) for c in raw_chars if c]
-            if isinstance(raw_chars, Sequence) and not isinstance(raw_chars, (str, bytes))
-            else []
-        )
-        primary_char = sdata.get("character")
-        if isinstance(primary_char, str) and primary_char and primary_char not in char_list:
+        prop_list = _as_str_list(sdata.get("props"))
+        prop_focus = _as_str_list(spec_map.get("prop_focus"))
+        focal_objects = [
+            *_as_str_list(spec_map.get("focal_objects")),
+            *_as_str_list(sdata.get("focal_objects")),
+        ]
+        char_list = _as_str_list(sdata.get("characters"))
+        primary_char = _opt_str(sdata, "character")
+        if primary_char and primary_char not in char_list:
             char_list.insert(0, primary_char)
-        full_text = "\n".join(p for p in text_parts if p)
-        still_text = "\n".join(p for p in still_parts if p) or full_text
+        shot_type_norm = _opt_str(sdata, "type").casefold()
         shots_out.append(
             _NormalizedShot(
                 shot_id=sid,
-                section=str(sdata.get("section") or "").strip(),
-                setting=str(sdata.get("setting") or "").strip(),
+                section=_opt_str(sdata, "section"),
+                setting=_opt_str(sdata, "setting"),
                 props=prop_list,
+                prop_focus=prop_focus,
+                focal_objects=focal_objects,
                 characters=char_list,
-                text=full_text,
-                still_text=still_text,
+                text="\n".join(p for p in text_parts if p),
+                still_override=still_override,
+                spec_still_scene=spec_still_scene,
+                shows_singer=shot_type_norm != "broll",
             )
         )
     return shots_out, entities
@@ -2161,13 +872,15 @@ def lint_reference_coverage(
 ) -> list[CoverageFinding]:
     """Flag recurring objects, places, or performers lacking a locked visual reference.
 
-    Zero-LLM deterministic check over shot prompts and visual-bible metadata, reported with
-    shot IDs and a suggested ``mvd props`` / ``mvd plates`` command.
+    Zero-LLM deterministic check over structured shot bindings (``ShotSpec.focal_objects``,
+    ``shot.props``, ``shot.setting``, ``shot.characters``) and declared ``visual_bible``
+    metadata, reported with shot IDs and a suggested ``mvd props`` / ``mvd plates`` command.
 
-    A declared-but-unlocked character, set or prop is reported once it appears in at least
+    A declared-but-unlocked character, set, or prop is reported once it appears in at least
     ``min_shots`` shots *or* across at least ``min_sections`` distinct song sections. An
-    undeclared noun phrase is only a guess at a hero object, so it must recur more: in at least
-    ``undeclared_min_shots`` shots *and* across at least ``undeclared_min_sections`` sections.
+    undeclared recurring object (from ``ShotSpec.focal_objects`` or undeclared ``shot.props``)
+    or undeclared ``shot.setting`` must recur across at least ``undeclared_min_shots`` shots
+    *and* at least ``undeclared_min_sections`` distinct sections.
     """
     for name, value in (
         ("min_shots", min_shots),
@@ -2182,23 +895,26 @@ def lint_reference_coverage(
     if not shots:
         return []
 
-    locked_tokens: set[str] = set()
-    declared_wardrobe_tokens: set[str] = set()
-    unlocked_entities: list[_DeclaredEntity] = []
-    for entity in entities:
-        if entity.locked:
-            locked_tokens.update(entity.tokens)
-        else:
-            unlocked_entities.append(entity)
-            if entity.kind == "character":
-                declared_wardrobe_tokens.update(entity.tokens)
+    unlocked_entities = [entity for entity in entities if not entity.locked]
+    locked_props = [entity for entity in entities if entity.locked and entity.kind == "prop"]
+    locked_sets = [entity for entity in entities if entity.locked and entity.kind == "set"]
+    locked_chars = [entity for entity in entities if entity.locked and entity.kind == "character"]
+    total_char_entities = sum(1 for entity in entities if entity.kind == "character")
+    declared_set_aliases: set[str] = {
+        alias for entity in entities if entity.kind == "set" for alias in entity.aliases
+    }
+    declared_set_raw_keys: set[str] = {
+        rk for entity in entities if entity.kind == "set" for rk in entity.raw_keys
+    }
 
-    # Track occurrences per unlocked declared entity and per undeclared noun phrase.
     entity_shots: dict[tuple[str, str], list[str]] = {}
     entity_sections: dict[tuple[str, str], list[str]] = {}
-    noun_shots: dict[str, list[str]] = {}
-    noun_sections: dict[str, list[str]] = {}
-    phrase_heads: dict[str, str] = {}
+    undeclared_prop_shots: dict[str, list[str]] = {}
+    undeclared_prop_sections: dict[str, list[str]] = {}
+    undeclared_prop_display: dict[str, str] = {}
+    undeclared_set_shots: dict[str, list[str]] = {}
+    undeclared_set_sections: dict[str, list[str]] = {}
+    undeclared_set_display: dict[str, str] = {}
 
     def _record(
         bucket_shots: dict[Any, list[str]],
@@ -2215,49 +931,131 @@ def lint_reference_coverage(
             if section not in seclist:
                 seclist.append(section)
 
-    # Extract undeclared physical prop/set nouns from still/scene descriptions rather than
-    # motion/camera-choreography prompts (which are dominated by camera directions and verbs),
-    # while still matching declared entities against the shot's full text.
-    extracted = [_extract_noun_candidates(shot.still_text or shot.text) for shot in shots]
-    # A loose word counts as a noun mention only once some shot uses it in a closed noun chunk
-    # ("beside a lantern."). Otherwise every verb, adverb and camera direction ("forward",
-    # "maintain", "level") recurs across sections and floods the report.
-    noun_vocabulary: set[str] = {cand for cands, _, _ in extracted for cand in cands}
-    for shot, (noun_phrases, head_map, loose_words) in zip(shots, extracted, strict=True):
-        cands = noun_phrases | (loose_words & noun_vocabulary)
-        head_map = {**{word: word for word in loose_words}, **head_map}
-        phrase_heads.update(head_map)
+    def _mentioned_in_text(entity: _DeclaredEntity, padded_text: str) -> bool:
+        return any(
+            f" {alias} " in padded_text
+            for alias in entity.aliases
+            if len(alias) >= 3 or (not alias.isascii() and len(alias) >= 2)
+        )
+
+    for shot in shots:
         norm_text = _normalize_phrase(shot.text)
         padded_norm_text = f" {norm_text} " if norm_text else ""
-        norm_prop_refs = {_normalize_phrase(p.replace("_", " ")) for p in shot.props if p}
+        explicit_prop_raw = {
+            p.strip().casefold() for p in (*shot.props, *shot.prop_focus) if p.strip()
+        }
+        norm_prop_refs: dict[str, str] = {}
+        for raw_prop in (*shot.props, *shot.prop_focus):
+            norm_p = _normalize_object_label(raw_prop)
+            if norm_p and norm_p not in norm_prop_refs:
+                norm_prop_refs[norm_p] = _display_object_label(raw_prop, norm_p)
         norm_setting = _normalize_phrase(shot.setting)
-        norm_char_refs = {_normalize_phrase(c.replace("_", " ")) for c in shot.characters if c}
+        raw_setting_key = shot.setting.strip().casefold()
+        norm_char_refs = {norm for c in shot.characters if (norm := _normalize_phrase(c))}
+        raw_char_keys = {c.strip().casefold() for c in shot.characters if c.strip()}
 
-        matched_unlocked_tokens: set[str] = set()
+        # Guard ShotSpec.focal_objects against stale still.prompt_override or raw_override.still:
+        # when an override replaces the still scene with different text, keep a focal object only
+        # if it (or its head token) still appears in the override text. Explicit shot.props always
+        # stay active because the workflow binds them directly.
+        override_norm = _normalize_phrase(shot.still_override) if shot.still_override else ""
+        spec_scene_norm = _normalize_phrase(shot.spec_still_scene) if shot.spec_still_scene else ""
+        override_stale = bool(override_norm and override_norm != spec_scene_norm)
+        padded_override = f" {override_norm} " if override_stale else ""
+
+        active_focal_objs: dict[str, str] = {}
+        for raw_obj in shot.focal_objects:
+            norm_obj = _normalize_object_label(raw_obj)
+            if not norm_obj:
+                continue
+            if override_stale:
+                head = norm_obj.rsplit(" ", 1)[-1]
+                head_ok = len(head) >= 3 or (not head.isascii() and len(head) >= 2)
+                if f" {norm_obj} " not in padded_override and not (
+                    head_ok and f" {head} " in padded_override
+                ):
+                    continue
+            if norm_obj not in active_focal_objs:
+                active_focal_objs[norm_obj] = _display_object_label(raw_obj, norm_obj)
+
+        all_prop_cands: dict[str, str] = {**norm_prop_refs, **active_focal_objs}
+        recorded_unlocked: list[_DeclaredEntity] = []
         for entity in unlocked_entities:
             ekey = (entity.kind, entity.key)
             explicitly_referenced = (
-                (entity.kind == "prop" and bool(norm_prop_refs & entity.aliases))
-                or (entity.kind == "set" and norm_setting in entity.aliases)
-                or (entity.kind == "character" and bool(norm_char_refs & entity.aliases))
+                (
+                    entity.kind == "prop"
+                    and (
+                        bool(explicit_prop_raw & entity.raw_keys)
+                        or any(_object_matches_entity(obj, entity) for obj in all_prop_cands)
+                    )
+                )
+                or (
+                    entity.kind == "set"
+                    and (
+                        (bool(raw_setting_key) and raw_setting_key in entity.raw_keys)
+                        or (bool(norm_setting) and norm_setting in entity.aliases)
+                    )
+                )
+                or (
+                    entity.kind == "character"
+                    and (
+                        bool(raw_char_keys & entity.raw_keys)
+                        or bool(norm_char_refs & entity.aliases)
+                    )
+                )
             )
-            mentioned_in_text = bool(cands & entity.aliases) or any(
-                f" {alias} " in padded_norm_text for alias in entity.aliases if len(alias) >= 3
-            )
-            if explicitly_referenced or mentioned_in_text:
+            if explicitly_referenced or _mentioned_in_text(entity, padded_norm_text):
                 _record(entity_shots, entity_sections, ekey, shot.shot_id, shot.section)
-                matched_unlocked_tokens.update(entity.aliases)
-                matched_unlocked_tokens.update(entity.tokens)
+                recorded_unlocked.append(entity)
 
-        for cand in cands:
-            if cand in locked_tokens or cand in declared_wardrobe_tokens:
+        if (
+            norm_setting
+            and norm_setting not in declared_set_aliases
+            and raw_setting_key not in declared_set_raw_keys
+        ):
+            clean_set = _clean_display_label(shot.setting) or norm_setting
+            undeclared_set_display.setdefault(norm_setting, clean_set)
+            _record(
+                undeclared_set_shots,
+                undeclared_set_sections,
+                norm_setting,
+                shot.shot_id,
+                shot.section,
+            )
+
+        # Build the exact set of entities allowed to suppress undeclared prop findings on THIS
+        # shot: locked props (globally declared), locked sets/characters active on this shot, and
+        # unlocked entities ONLY when they were recorded on this shot (preventing silent drops).
+        suppressing_entities: list[_DeclaredEntity] = list(locked_props)
+        for entity in locked_sets:
+            if (
+                (bool(raw_setting_key) and raw_setting_key in entity.raw_keys)
+                or (bool(norm_setting) and norm_setting in entity.aliases)
+                or _mentioned_in_text(entity, padded_norm_text)
+            ):
+                suppressing_entities.append(entity)
+        for entity in locked_chars:
+            if (
+                bool(raw_char_keys & entity.raw_keys)
+                or bool(norm_char_refs & entity.aliases)
+                or _mentioned_in_text(entity, padded_norm_text)
+                or (total_char_entities == 1 and shot.shows_singer)
+            ):
+                suppressing_entities.append(entity)
+        suppressing_entities.extend(recorded_unlocked)
+
+        for cand, display_label in all_prop_cands.items():
+            if any(_object_matches_entity(cand, entity) for entity in suppressing_entities):
                 continue
-            head = head_map.get(cand, cand)
-            if head in locked_tokens or head in declared_wardrobe_tokens:
-                continue
-            if cand in matched_unlocked_tokens or head in matched_unlocked_tokens:
-                continue
-            _record(noun_shots, noun_sections, cand, shot.shot_id, shot.section)
+            undeclared_prop_display.setdefault(cand, display_label)
+            _record(
+                undeclared_prop_shots,
+                undeclared_prop_sections,
+                cand,
+                shot.shot_id,
+                shot.section,
+            )
 
     findings: list[CoverageFinding] = []
     for entity in unlocked_entities:
@@ -2278,42 +1076,61 @@ def lint_reference_coverage(
                 )
             )
 
-    qualifying_nouns = {
-        cand: sids
-        for cand, sids in noun_shots.items()
+    qualifying_sets = {
+        norm_set: sids
+        for norm_set, sids in undeclared_set_shots.items()
         if len(sids) >= undeclared_min_shots
-        and len(noun_sections.get(cand, [])) >= undeclared_min_sections
+        and len(undeclared_set_sections.get(norm_set, [])) >= undeclared_min_sections
     }
-    # Suppress single-word head nouns when a 2-word modifier+noun phrase already covers the same
-    # or a superset of shots (e.g. "brass lantern" suppresses redundant "lantern").
-    suppressed_heads: set[str] = set()
-    for cand, sids in qualifying_nouns.items():
-        if " " not in cand:
-            continue
-        head = phrase_heads.get(cand, cand.rsplit(" ", 1)[-1])
-        head_sids = qualifying_nouns.get(head)
-        if head_sids is not None and set(head_sids) <= set(sids):
-            suppressed_heads.add(head)
-
-    for cand, sids in qualifying_nouns.items():
-        if cand in suppressed_heads:
-            continue
-        secs = noun_sections.get(cand, [])
-        head = phrase_heads.get(cand, cand.rsplit(" ", 1)[-1])
-        if head in _SET_LOCATION_NOUNS:
-            entity_kind: Literal["prop", "set"] = "set"
-            cmd = f"mvd plates generate --set {shlex.quote(cand)}"
-        else:
-            entity_kind = "prop"
-            cmd = f"mvd props generate --prop {shlex.quote(_safe_prop_slug(cand))}"
+    for norm_set, sids in qualifying_sets.items():
+        display_set = undeclared_set_display.get(norm_set, norm_set)
         findings.append(
             CoverageFinding(
-                noun=cand,
+                noun=display_set,
                 count=len(sids),
-                sections=secs,
+                sections=undeclared_set_sections.get(norm_set, []),
                 shot_ids=sids,
-                suggested_command=cmd,
-                entity_kind=entity_kind,
+                suggested_command=f"mvd plates generate --set {shlex.quote(display_set)}",
+                entity_kind="set",
+                declared=False,
+                locked=False,
+            )
+        )
+
+    qualifying_props = {
+        cand: sids
+        for cand, sids in undeclared_prop_shots.items()
+        if len(sids) >= undeclared_min_shots
+        and len(undeclared_prop_sections.get(cand, [])) >= undeclared_min_sections
+    }
+    # Suppress redundant single-word head nouns when a multi-word object covers a superset of
+    # the same shots (e.g. "brass lantern" suppresses redundant "lantern"), and avoid duplicating
+    # a qualifying undeclared set already reported above.
+    suppressed_props: set[str] = set()
+    for cand, sids in qualifying_props.items():
+        set_sids = qualifying_sets.get(cand)
+        if set_sids is not None and set(sids) <= set(set_sids):
+            suppressed_props.add(cand)
+            continue
+        if " " not in cand:
+            continue
+        head = cand.rsplit(" ", 1)[-1]
+        head_sids = qualifying_props.get(head)
+        if head_sids is not None and set(head_sids) <= set(sids):
+            suppressed_props.add(head)
+
+    for cand, sids in qualifying_props.items():
+        if cand in suppressed_props:
+            continue
+        display_prop = undeclared_prop_display.get(cand, cand)
+        findings.append(
+            CoverageFinding(
+                noun=display_prop,
+                count=len(sids),
+                sections=undeclared_prop_sections.get(cand, []),
+                shot_ids=sids,
+                suggested_command=f"mvd props generate --prop {shlex.quote(_safe_prop_slug(cand))}",
+                entity_kind="prop",
                 declared=False,
                 locked=False,
             )

@@ -19,7 +19,7 @@ from mvdirector.generation import plates
 from mvdirector.generation.preflight import lint_reference_coverage
 from mvdirector.llm.base import ChatBackend, Reply, TokenUsage, current_request_hints, text_block
 from mvdirector.llm.gemini_backend import GeminiChat
-from mvdirector.models import AudioSlice, Manifest, SetDesign, Shot, ShotType, VisualBible
+from mvdirector.models import AudioSlice, Manifest, SetDesign, Shot, ShotSpec, ShotType, VisualBible
 
 
 class _VerdictStub(BaseModel):
@@ -234,7 +234,9 @@ def test_generate_plates_all_sets_generates_base_sets_and_defers_unlocked_derive
 
 
 def test_lint_reference_coverage_ignores_cinematography_and_motion_terms() -> None:
-    def _make_shot(idx: int, section: str, still_prompt: str, motion_prompt: str) -> Shot:
+    def _make_shot(
+        idx: int, section: str, still_prompt: str, motion_prompt: str, focal_objects: list[str]
+    ) -> Shot:
         return Shot(
             id=f"s{idx:03d}",
             index=idx - 1,
@@ -244,6 +246,7 @@ def test_lint_reference_coverage_ignores_cinematography_and_motion_terms() -> No
             section=section,
             still_prompt=still_prompt,
             motion_prompt=motion_prompt,
+            spec=ShotSpec(still_scene=still_prompt, focal_objects=focal_objects),
             audio_slice=AudioSlice(
                 path="a.wav",
                 start=float((idx - 1) * 4),
@@ -269,6 +272,7 @@ def test_lint_reference_coverage_ignores_cinematography_and_motion_terms() -> No
                     "The operator glides ten centimeters with lateral drift as lights "
                     "brighten and tighten."
                 ),
+                ["brass telescope"],
             ),
             _make_shot(
                 2,
@@ -278,12 +282,14 @@ def test_lint_reference_coverage_ignores_cinematography_and_motion_terms() -> No
                     "Camera operator glides five centimeters laterally while highlights "
                     "brighten and tighten."
                 ),
+                ["brass telescope"],
             ),
             _make_shot(
                 3,
                 "Bridge",
                 "Clean headroom at chest height in cobalt backlight next to the brass telescope.",
                 "The operator glides along a lateral track as edges brighten and tighten.",
+                ["brass telescope"],
             ),
         ],
     )
