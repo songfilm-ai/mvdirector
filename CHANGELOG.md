@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-30
+
+Minor release: structured shot semantics replace prose dictionaries. The planner now emits typed people, locomotion, lighting and focal-object hints; QC waivers and preflight coverage read those hints instead of regex word lists. Vocal and language detection also moves to linear-time structural parsing (SF-115–SF-119).
+
+### Added
+
+- **Typed shot semantics** (#312, SF-115):
+  - New optional `ShotSpec` fields: `contains_people`, `subject_locomotion` (`stationary` / `in_place` / `traveling`), `is_flashback`, `lighting_change` (`none` / `darken` / `brighten` / `strobe` / `moving_source`), `expected_open_mouth`, `expected_oscillation`, `expected_extra_faces` and `ensemble_stage`.
+  - New optional `Character` fields: `role_aliases` and `is_nonhuman_or_stylized`.
+  - All of these are omitted when unset, so older manifests and workers are unaffected. `schemas/manifest.schema.json` is updated.
+  - The shot-writer prompts ask the LLM to fill these fields.
+- **`ShotSpec.focal_objects`** (#314, SF-117): the shot writer lists the distinct physical hero objects in each shot, leaving out characters, wardrobe, architecture and lighting.
+- **`CompiledAttempt` QC metadata** (#313, SF-116): `still_matches_spec`, `motion_matches_spec`, `mirror_staging` and `shot_intensity` record whether the rendered prompt still matched the spec.
+
+### Changed
+
+- **Uninhabited B-roll** (#312): this is resolved from `contains_people`, then `is_uninhabited`, then current `motion_facts.people_visible`. A minimal prose fallback is the last resort. Typed flags apply only while the still prose matches the spec.
+  - In the prose fallback, the shot's declared bible prop names are masked before scanning, so a prop like "Carved Hand Drum" never reads as a person.
+  - Role aliases shared by two characters are ignored.
+- **QC waivers from typed fields** (#313):
+  - Video and image QC waivers (lighting change, open mouth, oscillation, extra faces, non-human faces) come from `ShotSpec` / `Character` fields. They apply only when the spec is current: no prompt override, raw bypass or user-owned attempt.
+  - Legacy regex fallbacks are deliberately minimal. Projects planned before 2.16 may see more QC retries until they are re-planned.
+- **Preflight reference coverage** (#314): `lint_reference_coverage` checks structured bindings (`focal_objects`, `shot.props`, `prop_focus`, settings, characters) against declared bible entities. It no longer chunks prose nouns, and the 1,158-word stopword list is removed.
+- **Vocal and language detection** (#315, SF-119):
+  - `profile_track` parses vocal register, gender, group and language cues structurally and in linear time, replacing the instrument lookahead regexes.
+  - "Two female singers trading verses" now reads as a duet.
+  - `[Interlude: Quartet]` and `[Cello Quartet]` no longer force group vocals.
+- **Genre keywords** (#315): `mvdirector.audio.genre` classifies `gospel`, `choral` and `unplugged` styles as ballad.
+
+### Removed
+
+- Prose homonym dictionaries for B-roll people detection (#312) and the preflight noun-chunker stopword list (#314).
+
 ## [2.15.0] - 2026-12-30
 
 Minor release: downloadable lyric captions and YouTube chapters, a model-agnostic shot delete/merge primitive, stem-aware instrument grounding in planning, planner-set composited surfaces, and smoother still-image Ken Burns pushes.
