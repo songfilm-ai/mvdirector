@@ -857,13 +857,44 @@ class ShotCreative(_Reply):
     face_visibility: FaceVisibilityMode | None = None
     diegetic_text: str | None = None
     smile_intended: bool | None = None
-    contains_people: bool | None = None
-    subject_locomotion: SubjectLocomotion | None = None
-    lighting_change: LightingChange | None = None
-    expected_open_mouth: bool | None = None
-    expected_oscillation: bool | None = None
-    expected_extra_faces: bool | None = None
-    ensemble_stage: bool | None = None
+    contains_people: bool | None = Field(
+        default=None,
+        description=(
+            "True when any people, performers, hands, or crowds appear in frame; "
+            "False for uninhabited/empty/object-only B-roll."
+        ),
+    )
+    subject_locomotion: SubjectLocomotion | None = Field(
+        default=None,
+        description=(
+            "Subject travel state: 'stationary' (held/still), 'in_place' (swaying/gesturing "
+            "on one spot), or 'traveling' (walking/running/moving across space)."
+        ),
+    )
+    lighting_change: LightingChange | None = Field(
+        default=None,
+        description=(
+            "Intentional intra-shot lighting change: 'none', 'darken' (fade/lights off), "
+            "'brighten' (sunrise/lights on), 'strobe' (flashing lights), or 'moving_source' "
+            "(sweeping beam/headlights/flame)."
+        ),
+    )
+    expected_open_mouth: bool | None = Field(
+        default=None,
+        description="True when a non-lipsync shot intentionally shows an open mouth (shout/laugh).",
+    )
+    expected_oscillation: bool | None = Field(
+        default=None,
+        description="True when rhythmic oscillation (swaying, headbanging, pulsing) is staged.",
+    )
+    expected_extra_faces: bool | None = Field(
+        default=None,
+        description="True when extra non-lead faces (crowd, bandmates, passersby) are visible.",
+    )
+    ensemble_stage: bool | None = Field(
+        default=None,
+        description="True when this shot stages a multi-performer band or ensemble performance.",
+    )
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
     prop_states: dict[str, str] = Field(default_factory=dict)
@@ -973,8 +1004,12 @@ class ShotCreative(_Reply):
         if not isinstance(value, str):
             return None
         norm = "_".join(value.strip().lower().replace("-", " ").split())
-        if norm in ("stationary", "in_place", "traveling"):
-            return norm  # type: ignore[return-value]
+        if norm in ("stationary", "still", "none", "static"):
+            return "stationary"
+        if norm in ("in_place", "inplace"):
+            return "in_place"
+        if norm in ("traveling", "travelling", "travels", "moving"):
+            return "traveling"
         return None
 
     @field_validator("lighting_change", mode="before")
@@ -983,8 +1018,16 @@ class ShotCreative(_Reply):
         if not isinstance(value, str):
             return None
         norm = "_".join(value.strip().lower().replace("-", " ").split())
-        if norm in ("none", "darken", "brighten", "strobe", "moving_source"):
-            return norm  # type: ignore[return-value]
+        if norm in ("none", "steady", "constant"):
+            return "none"
+        if norm in ("darken", "darkening", "dim", "dimming", "fade_out"):
+            return "darken"
+        if norm in ("brighten", "brightening", "fade_in"):
+            return "brighten"
+        if norm in ("strobe", "strobing", "flash", "flashing"):
+            return "strobe"
+        if norm in ("moving_source", "moving_light", "sweeping_light"):
+            return "moving_source"
         return None
 
     @field_validator("prompt_labels", "motion_facts", mode="before")
@@ -5361,6 +5404,14 @@ def _promote_broll_to_character_shot(
             else f"{subject} shifts posture with expressive eyes and natural movement in rhythm."
         ),
         diegetic_text=None,
+        contains_people=True,
+        is_uninhabited=False,
+        subject_locomotion="in_place",
+        lighting_change=None,
+        expected_open_mouth=None,
+        expected_oscillation=None,
+        expected_extra_faces=None,
+        ensemble_stage=None,
     )
 
 
@@ -5938,7 +5989,10 @@ def _unique_descriptive_role_aliases(
         head_fold = ascii_fold(head_raw).casefold()
         if len(head_fold) < 3 or not head_fold.isalpha():
             continue
-        cid_tokens = {tok.casefold() for tok in re.findall(r"[A-Za-z]+", ascii_fold(cid))}
+        cid_tokens = {
+            tok.casefold()
+            for tok in "".join(ch if ch.isalpha() else " " for ch in ascii_fold(cid)).split()
+        }
         is_structural_role = (
             head_fold in cid_tokens
             or first_fold in _STAGE_ROLE_PREFIXES
@@ -8339,6 +8393,11 @@ def _direct_shots(
                 if shot.spec is not None and shot.spec.motion_action
                 else shot.motion_prompt
             )
+            ls_updates: dict[str, Any] = {}
+            if shot.spec is None or shot.spec.camera_move is not CameraMove.STATIC:
+                ls_updates["camera_move"] = CameraMove.STATIC
+            if shot.spec is not None and shot.spec.subject_locomotion == "traveling":
+                ls_updates["subject_locomotion"] = "in_place"
             if not prompts.motion_facts_bypass_travel_guard(
                 shot.spec,
                 base_action,
@@ -8349,7 +8408,9 @@ def _direct_shots(
             ):
                 constrained = prompts.constrain_stationary_lipsync_motion(base_action)
                 clean_action = constrained.removesuffix(" Steady locked-off camera.").strip()
-                update_shot_spec(shot, camera_move=CameraMove.STATIC, motion_action=clean_action)
+                ls_updates["motion_action"] = clean_action
+            if ls_updates:
+                update_shot_spec(shot, **ls_updates)
     relock_rewritten_ids: set[str] = set()
     if config.planning.section_continuity_lock:
         lock_stats = apply_section_continuity_lock(manifest)
@@ -9974,7 +10035,13 @@ def reconcile_empty_scene_lipsync_shot(
         shot,
         face_visibility=FaceVisibilityMode.NONE,
         mouth_state=MouthStateMode.NONE,
+        contains_people=False,
+        is_uninhabited=True,
+        subject_locomotion="stationary",
         smile_intended=None,
+        expected_open_mouth=None,
+        expected_extra_faces=None,
+        ensemble_stage=None,
     )
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None, raw_still=check_still)
     return True
@@ -9997,13 +10064,13 @@ def reconcile_empty_performance_shot(shot: Shot) -> bool:
     if shot.type is not ShotType.PERFORMANCE or shot.user_locked_type:
         return False
     spec = shot.spec
+    if spec is None or spec.face_visibility is not FaceVisibilityMode.NONE:
+        return False
     facts = current_motion_facts(spec)
-    if (
-        spec is None
-        or facts is None
-        or facts.people_visible is not False
-        or spec.face_visibility is not FaceVisibilityMode.NONE
-    ):
+    reports_empty = (facts is not None and facts.people_visible is False) or (
+        spec.contains_people is False
+    )
+    if not reports_empty:
         return False
     log.info("%s: performance shot reports no one in frame; converting to broll", shot.id)
     shot.type = ShotType.BROLL
@@ -10018,8 +10085,13 @@ def reconcile_empty_performance_shot(shot: Shot) -> bool:
         shot,
         face_visibility=FaceVisibilityMode.NONE,
         mouth_state=MouthStateMode.NONE,
+        contains_people=False,
         is_uninhabited=True,
+        subject_locomotion="stationary",
         smile_intended=None,
+        expected_open_mouth=None,
+        expected_extra_faces=None,
+        ensemble_stage=None,
     )
     return True
 
@@ -10965,6 +11037,7 @@ def _apply_creative(
                 broll_variant=broll_fallback_variant,
             )
             return
+    converted_empty_perf_to_broll = False
     if shot.type is ShotType.PERFORMANCE and creative.type is not ShotType.LIPSYNC:
         effective_type = creative.type
         if effective_type is ShotType.PERFORMANCE and _is_empty_scene_prompt(
@@ -10977,6 +11050,7 @@ def _apply_creative(
                     shot.id,
                 )
                 effective_type = ShotType.BROLL
+                converted_empty_perf_to_broll = True
             else:
                 log.warning(
                     "%s: performance still_prompt omitted the performer after %d cutaways; "
@@ -11102,7 +11176,14 @@ def _apply_creative(
             kept_props.append(pid)
         shot.props = kept_props
 
-    effective_contains_people = creative.contains_people
+    effective_contains_people = (
+        False
+        if (converted_empty_perf_to_broll and shot.type is ShotType.BROLL)
+        else creative.contains_people
+    )
+    effective_is_uninhabited = (
+        True if (converted_empty_perf_to_broll and shot.type is ShotType.BROLL) else None
+    )
     effective_subject_locomotion = creative.subject_locomotion
     if (
         shot.type is ShotType.BROLL
@@ -11118,6 +11199,7 @@ def _apply_creative(
         clean_motion_action = _clean_spec_motion_action(_BROLL_PACE_MOTION[broll_pace])
         reported_facts = None
         effective_contains_people = False
+        effective_is_uninhabited = True
         effective_subject_locomotion = None
 
     is_tight_insert = (
@@ -11144,28 +11226,30 @@ def _apply_creative(
         and parsed_vis is not FaceVisibilityMode.NONE
         and shot.composited_surface != "mirror"
     )
-    update_shot_spec(
-        shot,
-        framing=chosen_framing,
-        camera_angle=parsed_angle,
-        camera_move=parsed_move,
-        face_visibility=parsed_vis,
-        still_scene=clean_still_scene,
-        motion_action=clean_motion_action,
-        diegetic_text=effective_diegetic_text,
-        smile_intended=smile_intended,
-        is_tight_insert=is_tight_insert,
-        contains_people=effective_contains_people,
-        subject_locomotion=effective_subject_locomotion,
-        is_flashback=creative.is_flashback,
-        lighting_change=creative.lighting_change,
-        expected_open_mouth=creative.expected_open_mouth,
-        expected_oscillation=creative.expected_oscillation,
-        expected_extra_faces=creative.expected_extra_faces,
-        ensemble_stage=creative.ensemble_stage,
-        background_crowd_receding=background_crowd_receding,
-        mirror_staging=effective_mirror_staging,
-    )
+    spec_kwargs: dict[str, Any] = {
+        "framing": chosen_framing,
+        "camera_angle": parsed_angle,
+        "camera_move": parsed_move,
+        "face_visibility": parsed_vis,
+        "still_scene": clean_still_scene,
+        "motion_action": clean_motion_action,
+        "diegetic_text": effective_diegetic_text,
+        "smile_intended": smile_intended,
+        "is_tight_insert": is_tight_insert,
+        "contains_people": effective_contains_people,
+        "subject_locomotion": effective_subject_locomotion,
+        "is_flashback": creative.is_flashback,
+        "lighting_change": creative.lighting_change,
+        "expected_open_mouth": creative.expected_open_mouth,
+        "expected_oscillation": creative.expected_oscillation,
+        "expected_extra_faces": creative.expected_extra_faces,
+        "ensemble_stage": creative.ensemble_stage,
+        "background_crowd_receding": background_crowd_receding,
+        "mirror_staging": effective_mirror_staging,
+    }
+    if effective_is_uninhabited is not None:
+        spec_kwargs["is_uninhabited"] = effective_is_uninhabited
+    update_shot_spec(shot, **spec_kwargs)
     if reported_facts is not None and shot.spec is not None:
         # Stamp against the stored (validated) prose so the fingerprint matches exactly.
         update_shot_spec(
@@ -11778,6 +11862,9 @@ def _apply_rule_based(
             mouth_state=MouthStateMode.SINGING,
             still_scene=f"The singer singing directly to camera, {energy} mood, {shot.setting}.",
             motion_action="The singer performs the line to camera with natural head movement.",
+            contains_people=True,
+            is_uninhabited=False,
+            subject_locomotion="in_place",
         )
         return
     perf_face_vis = FaceVisibilityMode.FRONTAL
@@ -11797,6 +11884,9 @@ def _apply_rule_based(
         mouth_state=MouthStateMode.CLOSED,
         still_scene=f"The singer moving to the music, {energy} mood, {shot.setting}.",
         motion_action="The singer moves naturally with the music.",
+        contains_people=True,
+        is_uninhabited=False,
+        subject_locomotion="in_place",
     )
 
 

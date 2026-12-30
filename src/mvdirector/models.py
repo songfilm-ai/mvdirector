@@ -4092,7 +4092,15 @@ def motion_facts_rule_out_travel(
         and spec.subject_locomotion is not None
         and (motion_text is None or motion_text.strip() == (spec.motion_action or "").strip())
     ):
-        return spec.subject_locomotion in ("stationary", "in_place")
+        if spec.subject_locomotion not in ("stationary", "in_place"):
+            return False
+        probe_text = motion_text if motion_text is not None else (spec.motion_action or "")
+        if probe_text:
+            from mvdirector.planning.resolver import find_camera_move_matches
+
+            if find_camera_move_matches(probe_text, include_static=False, include_negated=False):
+                return False
+        return True
     facts = current_motion_facts(spec, still_scene=still_text, motion_action=motion_text)
     if facts is None:
         return False

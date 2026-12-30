@@ -1117,6 +1117,9 @@ def _infer_is_uninhabited_broll(
     face_visibility: FaceVisibilityMode,
     still_scene: str,
     atmosphere_cue: str,
+    *,
+    still_matches_spec: bool = True,
+    motion_facts: MotionFacts | None = None,
 ) -> bool:
     """Compute once whether a B-roll shot is uninhabited (shared by pos & neg renderers)."""
     if (
@@ -1125,11 +1128,16 @@ def _infer_is_uninhabited_broll(
         or face_visibility is not FaceVisibilityMode.NONE
     ):
         return False
-    if spec.contains_people is not None:
-        return not bool(spec.contains_people)
-    if spec.is_uninhabited is not None:
-        return bool(spec.is_uninhabited)
-    facts = current_motion_facts(spec, still_scene=still_scene)
+    if still_matches_spec:
+        if spec.contains_people is not None:
+            return not bool(spec.contains_people)
+        if spec.is_uninhabited is not None:
+            return bool(spec.is_uninhabited)
+    facts = (
+        motion_facts
+        if motion_facts is not None
+        else current_motion_facts(spec, still_scene=still_scene)
+    )
     if facts is not None and facts.people_visible is not None:
         return not bool(facts.people_visible)
     combined = " ".join(p for p in (still_scene, atmosphere_cue) if p and p.strip())
@@ -2260,6 +2268,11 @@ def resolve_shot_intent(
             )
         )
 
+    still_matches_spec = (
+        not (shot.still.prompt_override or "").strip()
+        and ov_still_replace is None
+        and still_base.strip() == (spec.still_scene or "").strip()
+    )
     bounded_still_scene = bound_prose(still_base, STILL_SCENE_MAX_CHARS)
     background_crowd_silhouetted = _infer_background_crowd_silhouetted(
         face_visibility,
@@ -2273,6 +2286,8 @@ def resolve_shot_intent(
         face_visibility,
         bounded_still_scene,
         atmosphere_cue,
+        still_matches_spec=still_matches_spec,
+        motion_facts=motion_facts,
     )
 
     resolved_vocal_dynamics = shot.vocal_dynamics

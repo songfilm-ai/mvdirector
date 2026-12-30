@@ -216,10 +216,10 @@ Hard ShotSpec rules:
    forward-only prop_states {prop: state}, prop_placements {prop: carried|mounted|resting} held
    steady across same-set shots unless moved, leave smile_intended null unless a vocal shot intends
    a visible smile (true) or a suppressed one (false), and write visual descriptions in English.
-8. Structured semantics & motion_facts: set contains_people, subject_locomotion
-   (stationary|in_place|traveling), optional QC hints (lighting_change, expected_open_mouth,
-   expected_oscillation, expected_extra_faces, ensemble_stage) when relevant, and truthful
-   motion_facts for YOUR prose.
+8. Semantics & motion_facts: set contains_people, subject_locomotion
+   (stationary|in_place|traveling), optional QC hints (lighting_change:
+   none|darken|brighten|strobe|moving_source, expected_open_mouth, expected_oscillation,
+   expected_extra_faces, ensemble_stage) when relevant, and truthful motion_facts.
 9. Instrument Grounding: align visible performance with present_stems/absent_stems — never show
    active drumming when drums are absent, keep silent-band breakdowns vocal/atmospheric, and
    reserve percussion peaks for shots with active drums.
@@ -240,9 +240,9 @@ emotion. Set composited_surface ("screen", "mirror", or "sign") ONLY when reserv
 display, mirror, or sign cleanly blank for planar replacement (leave null otherwise). Honor
 present_stems/absent_stems: forbid active drumming or band performance when those stems are absent,
 and align percussion peaks with active drums. Populate contains_people, subject_locomotion
-(stationary|in_place|traveling), optional lighting_change/expected_open_mouth/expected_oscillation/
-expected_extra_faces/ensemble_stage hints when relevant, and fill motion_facts truthfully for the
-prose you wrote.
+(stationary|in_place|traveling), lighting_change (none|darken|brighten|strobe|moving_source),
+optional expected_open_mouth/expected_oscillation/expected_extra_faces/ensemble_stage hints when
+relevant, and truthful motion_facts for the prose you wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -1691,7 +1691,11 @@ def is_locked_off_non_locomotion_shot(shot: Shot) -> bool:
         and sp.subject_locomotion in ("stationary", "in_place")
         and not (shot.video.prompt_override or "").strip()
     ):
-        return True
+        from mvdirector.planning.resolver import find_camera_move_matches
+
+        return not find_camera_move_matches(
+            _effective_motion_text(shot), include_static=False, include_negated=False
+        )
     return not has_camera_or_subject_travel(_effective_motion_text(shot))
 
 
@@ -2221,7 +2225,15 @@ def motion_facts_bypass_travel_guard(
     if probe_text and has_camera_or_subject_travel(probe_text):
         facts = current_motion_facts(spec, still_scene=still_text, motion_action=motion_text)
         travel_val = (
-            facts.travel.value if facts is not None and facts.travel is not None else "none"
+            spec.subject_locomotion
+            if (
+                spec is not None
+                and spec.subject_locomotion is not None
+                and (
+                    motion_text is None or motion_text.strip() == (spec.motion_action or "").strip()
+                )
+            )
+            else (facts.travel.value if facts is not None and facts.travel is not None else "none")
         )
         global _TRAVEL_FACT_DISAGREEMENTS
         with _TRAVEL_DISAGREEMENT_LOCK:

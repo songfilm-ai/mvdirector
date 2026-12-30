@@ -454,3 +454,372 @@ def test_wave2_adversarial_and_legacy_migration_boundaries() -> None:
     resolved = resolve_shot_intent(_make_manifest(clock_shot), clock_shot, kind=AssetKind.STILL)
     assert resolved.is_uninhabited_broll is True
     assert not prompts.is_hands_detail_prompt(clock_shot.still_prompt)
+
+
+def test_broll_still_override_and_overlay_bypass_stale_contains_people() -> None:
+    from mvdirector.planning.resolver import PromptOverlay
+
+    # 1. prompt_override to a crowd overrides stale spec.contains_people=False.
+    shot = _make_shot(
+        still_scene="Empty cobblestone alley under dusk lamps.",
+        spec_kwargs={"contains_people": False, "is_uninhabited": True},
+    )
+    shot.still.prompt_override = "A crowd of pedestrians crossing the rain-slicked avenue."
+    res_ov = resolve_shot_intent(_make_manifest(shot), shot, kind=AssetKind.STILL)
+    assert res_ov.is_uninhabited_broll is False
+
+    # 2. PromptOverlay(still_scene_replace=...) also invalidates stale spec.contains_people=False.
+    shot2 = _make_shot(
+        still_scene="Empty cobblestone alley under dusk lamps.",
+        spec_kwargs={"contains_people": False, "is_uninhabited": True},
+    )
+    overlay = PromptOverlay(
+        priority=1,
+        source="user_edit",
+        still_scene_replace="Dancers spinning across the sunlit courtyard.",
+    )
+    res_ol = resolve_shot_intent(
+        _make_manifest(shot2), shot2, kind=AssetKind.STILL, overlays=[overlay]
+    )
+    assert res_ol.is_uninhabited_broll is False
+
+    # 3. Retry rewrite with prompt_override + fresh motion_facts(people_visible=False) overrides
+    # stale spec.contains_people=True.
+    empty_override = "Empty timber hall with rain on tall windows."
+    shot3 = _make_shot(
+        still_scene="Crowded ballroom with spinning dancers.",
+        spec_kwargs={
+            "contains_people": True,
+            "is_uninhabited": False,
+            "motion_facts": MotionFacts(
+                prose_hash=shot_prose_fingerprint(empty_override, ""),
+                people_visible=False,
+            ),
+        },
+    )
+    shot3.still.prompt_override = empty_override
+    res_retry = resolve_shot_intent(_make_manifest(shot3), shot3, kind=AssetKind.STILL)
+    assert res_retry.is_uninhabited_broll is True
+
+
+def test_stationary_lipsync_camera_travel_and_traveling_sync() -> None:
+    from mvdirector.comfy.profiles import ProfileCapabilities
+    from mvdirector.planning import prompt_repair
+    from mvdirector.planning.renderer import render_motion_prompt
+    from mvdirector.planning.resolver import ResolveContext
+
+    # 1. subject_locomotion='in_place' must NOT bypass camera-travel stripping on stationary
+    # lip-sync profiles, while still bypassing subject-locomotion homonyms ("running board").
+    cam_shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_scene="Singer faces camera beside a glowing doorway.",
+        motion_action="Camera slowly orbits as singer nods in place.",
+        spec_kwargs={
+            "camera_move": CameraMove.ORBIT,
+            "subject_locomotion": "in_place",
+        },
+    )
+    assert not motion_facts_rule_out_travel(cam_shot.spec)
+    assert not prompts.is_locked_off_non_locomotion_shot(
+        cam_shot.model_copy(
+            update={
+                "type": ShotType.PERFORMANCE,
+                "spec": cam_shot.spec.model_copy(update={"camera_move": CameraMove.STATIC}),
+            }
+        )
+    )
+    resolved = resolve_shot_intent(
+        _make_manifest(cam_shot),
+        cam_shot,
+        kind=AssetKind.VIDEO,
+        context=ResolveContext(
+            capabilities=ProfileCapabilities(
+                modality=AssetKind.VIDEO,
+                supports_camera_motion=False,
+            ),
+        ),
+    )
+    rendered_motion = render_motion_prompt(resolved)
+    assert "orbits" not in rendered_motion.lower()
+    assert prompt_repair._apply_stationary_lipsync_constraint(cam_shot) is True
+    assert cam_shot.spec is not None
+    assert cam_shot.spec.camera_move is CameraMove.STATIC
+    assert "orbits" not in cam_shot.spec.motion_action.lower()
+
+    homonym_shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_scene="Singer leans near a pickup running board.",
+        motion_action="Singer taps the running board while singing in place.",
+        spec_kwargs={"camera_move": CameraMove.STATIC, "subject_locomotion": "in_place"},
+    )
+    assert motion_facts_rule_out_travel(homonym_shot.spec) is True
+
+    # 2. Constraining a traveling lip-sync shot syncs subject_locomotion to 'in_place'.
+    travel_ls = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_scene="Singer stands in the hallway.",
+        motion_action="Singer walks forward down the corridor while singing.",
+        spec_kwargs={"camera_move": CameraMove.TRACK_LATERAL, "subject_locomotion": "traveling"},
+    )
+    assert prompt_repair._apply_stationary_lipsync_constraint(travel_ls) is True
+    assert travel_ls.spec is not None
+    assert travel_ls.spec.camera_move is CameraMove.STATIC
+    assert travel_ls.spec.subject_locomotion == "in_place"
+    assert not prompts.is_locomotion_shot(travel_ls)
+
+
+def test_planner_reconcilers_and_promotions_keep_typed_semantics_coherent() -> None:
+    from mvdirector.models import FaceVisibilityMode
+
+    # 1. reconcile_empty_performance_shot triggers on contains_people=False even without
+    # motion_facts, and resets stale contains_people=True when triggered via motion_facts.
+    perf_flag = _make_shot(
+        "s010",
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_scene="Sunlit courtyard with swaying cypress trees.",
+        spec_kwargs={"face_visibility": FaceVisibilityMode.NONE, "contains_people": False},
+    )
+    assert planner.reconcile_empty_performance_shot(perf_flag) is True
+    assert perf_flag.type is ShotType.BROLL
+    assert perf_flag.spec is not None
+    assert perf_flag.spec.contains_people is False
+    assert perf_flag.spec.is_uninhabited is True
+    assert (
+        resolve_shot_intent(
+            _make_manifest(perf_flag), perf_flag, kind=AssetKind.STILL
+        ).is_uninhabited_broll
+        is True
+    )
+
+    perf_stale = _make_shot(
+        "s011",
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_scene="Quiet stone archway in golden light.",
+        spec_kwargs={
+            "face_visibility": FaceVisibilityMode.NONE,
+            "contains_people": True,
+            "motion_facts": MotionFacts(
+                prose_hash=shot_prose_fingerprint("Quiet stone archway in golden light.", ""),
+                people_visible=False,
+            ),
+        },
+    )
+    assert planner.reconcile_empty_performance_shot(perf_stale) is True
+    assert perf_stale.spec is not None
+    assert perf_stale.spec.contains_people is False
+    assert perf_stale.spec.is_uninhabited is True
+    assert (
+        resolve_shot_intent(
+            _make_manifest(perf_stale), perf_stale, kind=AssetKind.STILL
+        ).is_uninhabited_broll
+        is True
+    )
+
+    # 2. reconcile_empty_scene_lipsync_shot marks converted broll uninhabited.
+    empty_ls = _make_shot(
+        "s012",
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_scene="Empty deserted chapel aisle at dusk with nobody around.",
+        spec_kwargs={"contains_people": True},
+    )
+    assert planner.reconcile_empty_scene_lipsync_shot(empty_ls, has_other_lipsync=True) is True
+    assert empty_ls.type is ShotType.BROLL
+    assert empty_ls.spec is not None
+    assert empty_ls.spec.contains_people is False
+    assert empty_ls.spec.is_uninhabited is True
+    assert (
+        resolve_shot_intent(
+            _make_manifest(empty_ls), empty_ls, kind=AssetKind.STILL
+        ).is_uninhabited_broll
+        is True
+    )
+
+    # 3. Promoting a rule-based cutaway to a singer shot clears stale uninhabited flags.
+    cutaway = _make_shot("s013", shot_type=ShotType.BROLL, framing=Framing.CLOSE_UP)
+    manifest = _make_manifest(
+        cutaway,
+        characters={"lead": Character(name="Sora", appearance="Woman in dark coat.")},
+    )
+    planner.apply_rule_based_cutaway(cutaway, manifest.visual_bible)
+    assert cutaway.spec is not None and cutaway.spec.contains_people is False
+    planner._promote_broll_to_character_shot(
+        cutaway,
+        manifest,
+        target_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+    )
+    assert cutaway.spec.contains_people is True
+    assert cutaway.spec.is_uninhabited is False
+    assert cutaway.spec.subject_locomotion == "in_place"
+
+
+def test_bible_reply_and_shot_creative_coercion_and_section_flashback() -> None:
+    from mvdirector.models import LyricLine, SectionBeat, SongInterpretation
+
+    # 1. End-to-end BibleReply -> _write_bible persists role_aliases & is_nonhuman_or_stylized
+    # on both multi-character and solo-character manifests.
+    class _BibleStubLLM:
+        def __init__(self, chars: list[dict[str, object]]) -> None:
+            self._chars = chars
+
+        def complete_json(self, *args: Any, schema: Any, **_kw: Any) -> Any:
+            return schema.model_validate(
+                {
+                    "style": "35mm documentary film with natural grain.",
+                    "palette": "Warm ochre and slate shadows.",
+                    "lighting": "Warm practical tungsten.",
+                    "negative_prompt": "watermark",
+                    "is_realistic_style": False,
+                    "settings": [
+                        {
+                            "name": "Clockwork Loft",
+                            "is_exterior": False,
+                            "description": "Dim timber loft with brass gears.",
+                        }
+                    ],
+                    "characters": self._chars,
+                }
+            )
+
+    multi_manifest = _make_manifest(_make_shot("s001"))
+    planner._write_bible(
+        multi_manifest,
+        "[Verse 1]\nLine one\n",
+        "Chamber pop.",
+        _BibleStubLLM(
+            [
+                {
+                    "id": "lead",
+                    "name": "Sora",
+                    "appearance": "Woman in cobalt coat.",
+                    "role_aliases": "the courier, night runner",
+                    "is_nonhuman_or_stylized": "false",
+                },
+                {
+                    "id": "automaton",
+                    "name": "Clockwork Dancer",
+                    "appearance": "Porcelain mechanical dancer.",
+                    "role_aliases": "the puppet, mechanical dancer",
+                    "is_nonhuman_or_stylized": "true",
+                },
+            ]
+        ),  # type: ignore[arg-type]
+    )
+    assert multi_manifest.characters["lead"].role_aliases == ["courier", "night runner"]
+    assert multi_manifest.characters["lead"].is_nonhuman_or_stylized is False
+    assert multi_manifest.characters["automaton"].role_aliases == ["puppet", "mechanical dancer"]
+    assert multi_manifest.characters["automaton"].is_nonhuman_or_stylized is True
+
+    solo_manifest = _make_manifest(_make_shot("s001"))
+    planner._write_bible(
+        solo_manifest,
+        "[Verse 1]\nLine one\n",
+        "Electronic synth pop.",
+        _BibleStubLLM(
+            [
+                {
+                    "id": "automaton",
+                    "name": "Clockwork Dancer",
+                    "appearance": "Porcelain mechanical dancer.",
+                    "role_aliases": ["the puppet"],
+                    "is_nonhuman_or_stylized": True,
+                }
+            ]
+        ),  # type: ignore[arg-type]
+    )
+    assert solo_manifest.character.role_aliases == ["puppet"]
+    assert solo_manifest.character.is_nonhuman_or_stylized is True
+
+    # 2. ShotCreative inflection/spelling coercion.
+    sc = planner.ShotCreative.model_validate(
+        {
+            "id": "s020",
+            "type": "performance",
+            "setting": "Main Set",
+            "still_scene": "Singer under flashing beams.",
+            "motion_action": "Moves across stage.",
+            "contains_people": "yes",
+            "subject_locomotion": "travelling",
+            "lighting_change": "strobing",
+            "expected_open_mouth": "true",
+            "expected_oscillation": "1",
+            "expected_extra_faces": "false",
+            "ensemble_stage": "no",
+        }
+    )
+    assert sc.contains_people is True
+    assert sc.subject_locomotion == "traveling"
+    assert sc.lighting_change == "strobe"
+    assert sc.expected_open_mouth is True
+    assert sc.expected_oscillation is True
+    assert sc.expected_extra_faces is False
+    assert sc.ensemble_stage is False
+
+    # 3. SectionBeat(is_flashback=True) syncs both shot.is_flashback and shot.spec.is_flashback.
+    class _FlashbackStubLLM:
+        def complete_json(self, *args: Any, schema: Any, **_kw: Any) -> Any:
+            if schema.__name__ == "ShotBatchReply":
+                return schema.model_validate(
+                    {
+                        "shots": [
+                            {
+                                "id": "s001",
+                                "type": "performance",
+                                "framing": "medium",
+                                "setting": "Main Set",
+                                "still_scene": "Sora stands quietly beside the rain-lit window.",
+                                "motion_action": "Sora turns slowly toward the pane.",
+                                "is_flashback": False,
+                            }
+                        ]
+                    }
+                )
+            return schema.model_validate({})
+
+    fb_shot = _make_shot(
+        "s001",
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_scene="Initial.",
+    )
+    fb_manifest = _make_manifest(
+        fb_shot,
+        characters={
+            "lead": Character(
+                name="Sora",
+                appearance="Woman in cobalt jacket.",
+                wardrobe=[WardrobeState(id="base", description="Cobalt jacket.")],
+            )
+        },
+    )
+    fb_manifest.visual_bible.interpretation = SongInterpretation(
+        section_beats=[SectionBeat(section="Bridge", is_flashback=True)]
+    )
+    analysis = Analysis(
+        duration=8.0,
+        tempo_bpm=120.0,
+        beats=[0.0, 2.0, 4.0, 6.0],
+        bars=[0.0, 4.0],
+        bar_intensity=[0.5, 0.7],
+        vocal_windows=[],
+        lyric_lines=[
+            LyricLine(start=0.0, end=8.0, text="Old photograph on the shelf", section="Bridge")
+        ],
+    )
+    out = planner.direct_manifest_shots(
+        fb_manifest,
+        ProjectConfig(),
+        analysis,
+        "[Bridge]\nOld photograph on the shelf\n",
+        "Acoustic folk ballad.",
+        _FlashbackStubLLM(),  # type: ignore[arg-type]
+    )
+    assert out.shots[0].is_flashback is True
+    assert out.shots[0].spec is not None and out.shots[0].spec.is_flashback is True
