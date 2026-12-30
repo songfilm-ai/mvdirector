@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-30
+
+Minor release: downloadable lyric captions and YouTube chapters, a model-agnostic shot delete/merge primitive, stem-aware instrument grounding in planning, planner-set composited surfaces, and smoother still-image Ken Burns pushes.
+
+### Added
+
+- **Lyric captions & YouTube chapters** (#299, SF-25): new `mvdirector.captions` module, `api.export_captions()` and `mvd captions` write non-burned `<output>.srt` / `<output>.vtt` from timed user lyrics and a single-song `<output>.chapters.txt` (first chapter at `00:00`, 10 s minimum spacing, rule problems returned as warnings). Supports `--intro-offset`, `--max-chars` and `--draft`. Opt-in `video.emit_captions` and `video.emit_chapters` (default `false`) write the sidecars during `mvd assemble`; failures only log a warning.
+- **Shot delete/merge primitive** (#305, SF-88): new `mvdirector.shot_edit` with `merge_or_delete_shot_in_manifest()` / `merge_or_delete_shot_in_manifest_dict()`, `ShotMergeError`, `ShotMergeResult` and `resolve_max_merged_shot_seconds()`, plus `api.merge_or_delete_shot()` (run lock + atomic save). The surviving neighbor absorbs the span with zero gaps or overlaps, keeps its still, and only its video is invalidated; dangling chapter, draft-grid and cutaway references are cleaned.
+- **Stem presence in planning** (#308, SF-97): `StemAutopsyReport.stem_active_spans` (bleed-suppressed, default `{}`), `CANONICAL_STEMS`, `StemPresence`, `stem_role_to_canonical()` and `resolve_stem_presence()`. The Visual Bible request gets track-wide instrument constraints and each shot batch gets `present_stems` / `absent_stems` plus instrument-grounding rules; unmeasured stems stay unknown. `check_stem_instrument_staging()` adds a report-only `absent_stem_instrument_staging` plan-lint warning. `schemas/analysis.schema.json` updated.
+
+### Changed
+
+- **Planner sets `Shot.composited_surface`** (#300, SF-68): the shot writer may reserve a blank `screen`, `mirror` or `sign` for planar replacement. Such shots skip coverage groups, multicut, burst and static-insert consolidation, null `diegetic_text` (screen/sign) or `mirror_staging` (mirror), and lose the surface on any rule-based, cutaway, promotion or pacing rewrite. Cutaway rescue snapshots round-trip it.
+- **Drum cues gated by stems** (#308): `drum_fill_transition` / `percussive_swell` motion cues are skipped on shots where drums are measured absent.
+
+### Fixed
+
+- **Still-image Ken Burns jitter** (#298, SF-69): still-image fallback and draft hold-still pushes now share the static micro-push's bounded supersampling (4x up to 2048 px, 2x up to 8192 px, 1x above), convert to `yuv444p` ahead of `zoompan` to avoid even-pixel 4:2:0 crop snapping, and round the crop center. Filter parameters are allowlisted. Expect about 2 s extra encode per 5 s 1080p still clip.
+
+### Tests
+
+- **FFmpeg 9.x mux deadlock** (#303): the synthetic mux helper no longer passes output `-t` with `-itsoffset` + rawvideo and caps FFmpeg threads, and the test session bounds unbounded `media.run()` calls at 60 s so a wedged tool fails fast.
+
 ## [2.14.0] - 2026-12-30
 
 Minor release: multi-angle set photo uploads with per-angle provenance, verbatim preservation of uploaded angles during turnaround synthesis, and angle-aware Vision QC user-photo precedence (SF-83).
