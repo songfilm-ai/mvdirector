@@ -175,11 +175,18 @@ _BROLL_MIN_FACE_CONFIDENCE = 0.80
 _PROMINENT_EXTRA_FACE_MIN_CONFIDENCE = 0.72
 _PROMINENT_EXTRA_FACE_MIN_HEIGHT = 0.06
 _PROMINENT_EXTRA_FACE_RELATIVE_RATIO = 0.55
-# Minimal legacy fallback used ONLY when ShotSpec.expected_extra_faces is unset or overridden.
-_LEGACY_EXTRA_FACE_EXEMPT_RE = re.compile(
+# Minimal legacy fallbacks used ONLY when ShotSpec.expected_extra_faces is unset or overridden.
+# Scene-level cues apply across shot + set prose; shot-only depicted-face cues apply strictly
+# to active_still so background set dressing (paintings, statues, screen doors) never disables
+# extra-face enforcement across an entire setting.
+_LEGACY_SCENE_EXTRA_FACE_EXEMPT_RE = re.compile(
     r"\b(?:mirrors?|mirrored|reflections?|reflected|crowd|audience|dancers|extras|"
-    r"bystanders|pedestrians|spectators|choir|orchestra|bandmates?|ensemble|"
-    r"split[\s-]?screen|portraits?|paintings?|statues?|mannequins?|monitors?|screens?)\b",
+    r"bystanders|pedestrians|spectators|choir|orchestra|bandmates?|ensemble)\b",
+    re.IGNORECASE,
+)
+_LEGACY_SHOT_EXTRA_FACE_EXEMPT_RE = re.compile(
+    r"\b(?:split[\s-]?screen|portraits?|paintings?|statues?|mannequins?|"
+    r"monitors?|tv\s+screens?|television)\b",
     re.IGNORECASE,
 )
 _MAX_REF_FACE_CACHE_ENTRIES = 256
@@ -239,18 +246,17 @@ def _is_context_relaxed_wide(
     if len(manifest.visible_characters(shot)) >= 2:
         return True
     spec = shot.spec
+    raw_bypass = bool(shot.raw_override is not None and shot.raw_override.bypass_structured_render)
     still_override = (shot.still.prompt_override or "").strip()
-    still_matches_spec = spec is not None and (
-        not still_override or still_override == (spec.still_scene or "").strip()
+    still_matches_spec = (
+        spec is not None
+        and not raw_bypass
+        and (not still_override or still_override == (spec.still_scene or "").strip())
     )
     if (
         still_matches_spec
         and spec is not None
-        and (
-            spec.ensemble_stage is True
-            or spec.expected_extra_faces is True
-            or spec.is_distant_subject is False
-        )
+        and (spec.ensemble_stage is True or spec.expected_extra_faces is True)
     ):
         return True
     raw_prompt = (
@@ -1128,22 +1134,28 @@ class ImageQC:
             expected_cast = len(expected_entries)
             if expected_cast >= 1 and len(faces) > expected_cast:
                 spec = shot.spec
+                raw_bypass = bool(
+                    shot.raw_override is not None and shot.raw_override.bypass_structured_render
+                )
                 still_override = (shot.still.prompt_override or "").strip()
                 spec_still = (spec.still_scene or "").strip() if spec is not None else ""
                 still_matches_spec = (
                     spec is not None
+                    and not raw_bypass
                     and not eff_compiled.user_owned
+                    and eff_compiled.still_matches_spec
                     and (not still_override or still_override == spec_still)
                 )
                 extra_faces_exempt: bool | None = None
                 if still_matches_spec and spec is not None:
-                    if spec.expected_extra_faces is not None:
+                    active_mirror = bool(
+                        spec.mirror_staging and shot.composited_surface != "mirror"
+                    )
+                    if active_mirror:
+                        extra_faces_exempt = True
+                    elif spec.expected_extra_faces is not None:
                         extra_faces_exempt = spec.expected_extra_faces
-                    elif (
-                        spec.mirror_staging
-                        or spec.ensemble_stage is True
-                        or spec.background_crowd_receding
-                    ):
+                    elif spec.ensemble_stage is True or spec.background_crowd_receding:
                         extra_faces_exempt = True
                 if extra_faces_exempt is None:
                     from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
@@ -1160,7 +1172,8 @@ class ImageQC:
                     combined_text = f"{active_still} {scene_text}"
                     extra_faces_exempt = bool(
                         _BACKGROUND_CROWD_RE.search(combined_text)
-                        or _LEGACY_EXTRA_FACE_EXEMPT_RE.search(combined_text)
+                        or _LEGACY_SCENE_EXTRA_FACE_EXEMPT_RE.search(combined_text)
+                        or _LEGACY_SHOT_EXTRA_FACE_EXEMPT_RE.search(active_still)
                     )
                 if not extra_faces_exempt:
                     largest_h = max(f.height_fraction for f in faces)

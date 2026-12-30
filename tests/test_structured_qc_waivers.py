@@ -307,3 +307,136 @@ def test_image_qc_nonhuman_flag_expected_extra_faces_and_wide_context(tmp_path: 
         _is_context_relaxed_wide(_make_manifest(s_wide), s_wide, Framing.WIDE, is_distant=True)
         is False
     )
+
+    # 4. Solo WIDE with is_distant_subject=False must NOT relax max_face_fraction by 1.6x.
+    s_solo_wide = _make_shot(
+        framing=Framing.WIDE,
+        still_scene="Elena stands alone in a sunlit stone plaza.",
+        spec_kwargs={"is_distant_subject": False},
+    )
+    assert _is_context_relaxed_wide(_make_manifest(s_solo_wide), s_solo_wide, Framing.WIDE) is False
+
+    # 5. Background set_dressing (portraits, paintings, screen door) must NOT exempt duplicated
+    # prominent faces when expected_extra_faces is unset on a multi-character manifest.
+    s_decor = _make_shot(
+        framing=Framing.MEDIUM,
+        still_scene="Elena stands calmly beside the window.",
+        spec_kwargs={},
+    ).model_copy(update={"character": "lead", "characters": ["lead"]})
+    m_decor = _make_manifest(s_decor, characters=two_cast)
+    m_decor.visual_bible.settings[0].set_dressing = [
+        "framed oil paintings",
+        "vintage portraits",
+        "weathered screen door",
+    ]
+    rep_decor = qc_two.evaluate(img_path, s_decor, m_decor, None, expected_size=(640, 360))
+    assert any(
+        c.name == "face_present" and c.status is CheckStatus.FAILED for c in rep_decor.checks
+    )
+
+    # 6. singing_only=True distinguishes a human lead singer from a stylized background dancer.
+    mixed_cast = {
+        "lead": Character(name="Elena", appearance="Woman in wool coat."),
+        "bot": Character(
+            name="Automaton",
+            appearance="Porcelain dancer.",
+            is_nonhuman_or_stylized=True,
+        ),
+    }
+    s_mixed = _make_shot(framing=Framing.MEDIUM).model_copy(
+        update={"character": "lead", "characters": ["lead", "bot"], "singers": ["lead"]}
+    )
+    m_mixed = _make_manifest(s_mixed, characters=mixed_cast)
+    assert _has_nonhuman_face(m_mixed, s_mixed, singing_only=False) is True
+    assert _has_nonhuman_face(m_mixed, s_mixed, singing_only=True) is False
+
+
+def test_wave3_raw_override_overlay_and_legacy_darkening_boundaries(tmp_path: Path) -> None:
+    from mvdirector.models import RawPromptOverride
+    from mvdirector.planning.compiled import compile_shot_for_qc
+    from mvdirector.planning.resolver import PromptOverlay
+
+    cfg = ProjectConfig()
+    gate = VideoQC(cfg.qc, cfg.video, None, None, None)
+
+    # 1. RawPromptOverride(bypass_structured_render=True) ignores stale lighting_change even when
+    # compiled is None.
+    raw_shot = _make_shot(
+        motion_action="Steady hallway walk.",
+        spec_kwargs={"lighting_change": "darken"},
+    )
+    raw_shot.raw_override = RawPromptOverride(
+        still="Bright daylight alley.",
+        motion="Performer walks calmly under steady daylight.",
+        bypass_structured_render=True,
+    )
+    res_raw = gate._color_exposure_drift_check(_exposure_clip(0.05), raw_shot, compiled=None)
+    assert res_raw is not None and res_raw.status is CheckStatus.FAILED
+
+    # 2. PromptOverlay(motion_action_replace=...) sets compiled.motion_matches_spec=False and
+    # invalidates stale spec.lighting_change='darken'.
+    ov_shot = _make_shot(
+        motion_action="Lights fade to black.",
+        spec_kwargs={"lighting_change": "darken"},
+    )
+
+    class _MotionReplaceHook:
+        def resolve_overlays(self, _m: Any, _s: Any, _c: Any) -> list[PromptOverlay]:
+            return [
+                PromptOverlay(
+                    priority=1,
+                    source="retry_rewrite",
+                    motion_action_replace="Performer stands under steady constant lamps.",
+                )
+            ]
+
+    compiled_ov = compile_shot_for_qc(
+        _make_manifest(ov_shot),
+        ov_shot,
+        overlay_hook=_MotionReplaceHook(),
+    )
+    assert compiled_ov.motion_matches_spec is False
+    res_ov = gate._color_exposure_drift_check(_exposure_clip(0.05), ov_shot, compiled=compiled_ov)
+    assert res_ov is not None and res_ov.status is CheckStatus.FAILED
+
+    # 3. Legacy _LEGACY_DARKENING_RE does NOT waive crush-to-black on static gaze prose.
+    for static_gaze in (
+        "She stares into darkness across the empty porch.",
+        "He gazes into the shadows beside the doorway.",
+    ):
+        gaze_shot = _make_shot(motion_action=static_gaze)
+        res_gaze = gate._color_exposure_drift_check(_exposure_clip(0.05), gaze_shot)
+        assert res_gaze is not None and res_gaze.status is CheckStatus.FAILED, static_gaze
+
+    # 4. Stale still.prompt_override invalidates expected_extra_faces=True on ImageQC.
+    img_path = tmp_path / "override.png"
+    rng = np.random.default_rng(19)
+    Image.fromarray(rng.integers(20, 230, size=(360, 640, 3), dtype=np.uint8)).save(img_path)
+
+    class _TwoFaces:
+        def faces(self, image: Any) -> list[Face]:
+            return [
+                Face(height_fraction=0.22, confidence=0.96),
+                Face(height_fraction=0.20, confidence=0.95),
+            ]
+
+    two_cast = {
+        "lead": Character(name="Elena", appearance="Woman in wool coat."),
+        "partner": Character(name="Marcus", appearance="Man in linen jacket."),
+    }
+    ov_img_shot = _make_shot(
+        framing=Framing.MEDIUM,
+        still_scene="Elena performs before a bustling festival crowd.",
+        spec_kwargs={"expected_extra_faces": True},
+    ).model_copy(update={"character": "lead", "characters": ["lead"]})
+    ov_img_shot.still.prompt_override = "Elena stands alone in a bare sunlit room."
+    rep_ov_img = ImageQC(QCConfig(), VideoConfig(), _TwoFaces(), None).evaluate(  # type: ignore[arg-type]
+        img_path,
+        ov_img_shot,
+        _make_manifest(ov_img_shot, characters=two_cast),
+        None,
+        expected_size=(640, 360),
+    )
+    assert any(
+        c.name == "face_present" and c.status is CheckStatus.FAILED for c in rep_ov_img.checks
+    )

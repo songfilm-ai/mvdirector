@@ -88,7 +88,9 @@ _LIPSYNC_BACKGROUND_FACE_SCALE = 0.60
 # raw prompt_override prose.
 _LEGACY_DARKENING_RE = re.compile(
     r"\b(?:fade(?:s|ing)?\s+(?:to\s+black|out)|blackout|darken(?:s|ing|ed)?|"
-    r"lights?\s+dim\b|dims|dimming|goes?\s+dark|into\s+(?:darkness|shadows?|black))\b",
+    r"lights?\s+dim\b|dims|dimming|goes?\s+dark|"
+    r"(?:fade(?:s|ing)?|sink(?:s|ing)?|melt(?:s|ing)?|vanish(?:es|ing)?|"
+    r"plung(?:e|es|ing)|fall(?:s|ing)?)\s+into\s+(?:darkness|shadows?|black))\b",
     re.IGNORECASE,
 )
 _LEGACY_BRIGHTENING_RE = re.compile(
@@ -108,8 +110,12 @@ _LEGACY_OSCILLATION_RE = re.compile(
 
 
 def _spec_motion_is_current(shot: Shot, compiled: CompiledAttempt | None = None) -> bool:
-    """True when ``shot.spec`` exists and motion prose was not overridden."""
-    if shot.spec is None or (compiled is not None and compiled.user_owned):
+    """True when ``shot.spec`` exists and motion prose was not overridden or replaced."""
+    if shot.spec is None:
+        return False
+    if shot.raw_override is not None and shot.raw_override.bypass_structured_render:
+        return False
+    if compiled is not None and (compiled.user_owned or not compiled.motion_matches_spec):
         return False
     spec_motion = (shot.spec.motion_action or "").strip()
     override = (shot.video.prompt_override or "").strip()
@@ -117,8 +123,12 @@ def _spec_motion_is_current(shot: Shot, compiled: CompiledAttempt | None = None)
 
 
 def _spec_still_is_current(shot: Shot, compiled: CompiledAttempt | None = None) -> bool:
-    """True when ``shot.spec`` exists and still prose was not overridden."""
-    if shot.spec is None or (compiled is not None and compiled.user_owned):
+    """True when ``shot.spec`` exists and still prose was not overridden or replaced."""
+    if shot.spec is None:
+        return False
+    if shot.raw_override is not None and shot.raw_override.bypass_structured_render:
+        return False
+    if compiled is not None and (compiled.user_owned or not compiled.still_matches_spec):
         return False
     spec_still = (shot.spec.still_scene or "").strip()
     override = (shot.still.prompt_override or "").strip()
