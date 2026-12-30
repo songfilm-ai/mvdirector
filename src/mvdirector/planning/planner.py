@@ -835,6 +835,7 @@ class ShotCreative(_Reply):
     allow_cuts: bool = False
     background_crowd_receding: bool = False
     mirror_staging: bool = False
+    composited_surface: Literal["screen", "mirror", "sign"] | None = None
     props: list[str] = Field(default_factory=list)
     camera_angle: CameraAnglePreset | None = None
     camera_side: Literal["", "left", "center", "right"] = ""
@@ -1010,6 +1011,18 @@ class ShotCreative(_Reply):
     def _tolerate_framing_spelling(cls, value: object) -> object:
         normalized = _normalize_choice(value)
         return None if normalized in ("", "none", "null", "n/a") else normalized
+
+    @field_validator("composited_surface", mode="before")
+    @classmethod
+    def _tolerate_composited_surface(
+        cls, value: object
+    ) -> Literal["screen", "mirror", "sign"] | None:
+        if not isinstance(value, str):
+            return None
+        norm = value.strip().lower()
+        if norm in ("screen", "mirror", "sign"):
+            return norm  # type: ignore[return-value]
+        return None
 
 
 class ShotBatchReply(_Reply):
@@ -4863,6 +4876,7 @@ def _shorten_overlong_static_inserts(
             not _is_static_detail_insert(shot)
             or shot.allow_cuts
             or (shot.coverage_group or "").strip()
+            or shot.composited_surface is not None
         ):
             new_shots.append(shot)
             i += 1
@@ -5244,6 +5258,7 @@ def _promote_broll_to_character_shot(
     shot.type = target_type
     shot.lock_mouth = (not is_ls) and bool((shot.lyrics or "").strip())
     shot.requires_audio_input = is_ls
+    shot.composited_surface = None
     shot.setting = shot.setting or (
         manifest.visual_bible.settings[0].name if manifest.visual_bible.settings else "stage"
     )
@@ -5403,6 +5418,7 @@ def _cap_pre_chorus_cutaways(
                     "props": [],
                     "prop_states": {},
                     "allow_cuts": False,
+                    "composited_surface": None,
                     "coverage_group": None,
                     "coverage_cut_times": [],
                     "audio_slice": AudioSlice(
@@ -5537,6 +5553,7 @@ def _enforce_viewer_retention_pacing(
                     f"{subject} clearly visible in {target.setting or 'the scene'}, "
                     "expressive face catching the key light."
                 )
+                target.composited_surface = None
             update_shot_spec(target, **patch)
         if target is not None:
             log.info(
@@ -5614,6 +5631,7 @@ def _enforce_viewer_retention_pacing(
                 f"{subject} singing directly toward camera in {chosen.setting or 'the scene'}."
             )
             ls_patch["diegetic_text"] = None
+            chosen.composited_surface = None
         update_shot_spec(chosen, **ls_patch)
     log.info(
         "%s: enforced active singing by %.1fs (vocal onset=%.2fs)",
@@ -8282,6 +8300,7 @@ def _direct_shots(
                         energy = (
                             "high-energy" if pace_label(shot.intensity) == "high" else "restrained"
                         )
+                        shot.composited_surface = None
                         update_shot_spec(
                             shot,
                             framing=Framing.MEDIUM_CLOSE,
@@ -9933,6 +9952,7 @@ def _apply_rule_based_with_set(
     broll_variant: int | None = None,
 ) -> None:
     """Apply rule-based direction while keeping a valid set (and b-roll props) from the bible."""
+    shot.composited_surface = None
     if shot.type is ShotType.BROLL:
         apply_rule_based_cutaway(
             shot,
@@ -11175,7 +11195,12 @@ def _apply_creative(
     ) > _TIGHT_TO_WIDE.index(lipsync_widest):
         chosen_framing = lipsync_widest  # a wider shot hides the mouth
     shot.setting = _resolve_set(bible, creative.setting, shot.id)
-    shot.allow_cuts = bool(allow_multicut and creative.allow_cuts)
+    shot.composited_surface = (
+        None if (shot.coverage_group or "").strip() else creative.composited_surface
+    )
+    shot.allow_cuts = bool(
+        allow_multicut and creative.allow_cuts and shot.composited_surface is None
+    )
     shot.props = _resolve_props(bible, creative.props, shot.id)
     shot.prop_states = _resolve_prop_states(bible, creative.prop_states, shot.props, shot.id)
     shot.prop_placements = _resolve_prop_placements(
@@ -11272,6 +11297,14 @@ def _apply_creative(
         and allows_receding_rear_crowd(shot.type, parsed_vis, parsed_angle, shot.ots_shoulder or "")
     )
     smile_intended = creative.smile_intended if shot.type.shows_singer else None
+    effective_diegetic_text = (
+        None if shot.composited_surface in ("screen", "sign") else creative.diegetic_text
+    )
+    effective_mirror_staging = bool(
+        creative.mirror_staging
+        and parsed_vis is not FaceVisibilityMode.NONE
+        and shot.composited_surface != "mirror"
+    )
     update_shot_spec(
         shot,
         framing=chosen_framing,
@@ -11280,11 +11313,11 @@ def _apply_creative(
         face_visibility=parsed_vis,
         still_scene=clean_still_scene,
         motion_action=clean_motion_action,
-        diegetic_text=creative.diegetic_text,
+        diegetic_text=effective_diegetic_text,
         smile_intended=smile_intended,
         is_tight_insert=is_tight_insert,
         background_crowd_receding=background_crowd_receding,
-        mirror_staging=bool(creative.mirror_staging and parsed_vis is not FaceVisibilityMode.NONE),
+        mirror_staging=effective_mirror_staging,
     )
     if reported_facts is not None and shot.spec is not None:
         # Stamp against the stored (validated) prose so the fingerprint matches exactly.
@@ -11685,6 +11718,7 @@ def apply_rule_based_cutaway(
     shot.lock_mouth = False
     shot.look_direction = ""
     shot.ots_shoulder = ""
+    shot.composited_surface = None
 
     prop = _select_cutaway_prop(
         shot,
@@ -11855,6 +11889,7 @@ def _apply_rule_based(
     preferred_framing: Framing | None = None,
     broll_variant: int | None = None,
 ) -> None:
+    shot.composited_surface = None
     if shot.type is ShotType.BROLL:
         apply_rule_based_cutaway(
             shot, bible=bible, preferred_framing=preferred_framing, variant=broll_variant

@@ -170,8 +170,7 @@ NARRATIVE_BIBLE_ADDENDUM = (
 
 SHOTS_SYSTEM = """You are a music video director directing a batch of shots using the hybrid v2.0
 ShotSpec contract. Return exactly one entry per shot id. Typed fields OWN framing, camera angle,
-camera move, face visibility, mouth state, and lighting polarity. Free-text prose fields hold ONLY
-concise creative scene/action detail.
+camera move, face visibility, mouth state, and lighting polarity; prose holds ONLY creative detail.
 
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
@@ -211,11 +210,12 @@ Hard ShotSpec rules:
    keep singular props singular; avoid single-take liquid pouring/splashing or multi-stage
    sequences; keep resting props stationary on locked-off B-roll; align mood with section emotion.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
-   diegetic_text for an in-world sign/note. Set is_flashback=true on flashbacks,
-   character_wardrobes for multi-cast, forward-only prop_states {prop: state}, prop_placements
-   {prop: carried|mounted|resting} held steady across same-set shots unless moved, leave
-   smile_intended null unless a vocal shot intends a visible smile (true) or a suppressed one
-   (false), and write visual descriptions in English.
+   diegetic_text for an in-world sign/note. Set composited_surface ("screen", "mirror", or "sign")
+   ONLY to reserve a blank display/mirror/sign for planar replacement (never with diegetic_text or
+   mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for multi-cast,
+   forward-only prop_states {prop: state}, prop_placements {prop: carried|mounted|resting} held
+   steady across same-set shots unless moved, leave smile_intended null unless a vocal shot intends
+   a visible smile (true) or a suppressed one (false), and write visual descriptions in English.
 8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
    framing, mouth, and hazard checks.
 9. Instrument Grounding: align visible performance with present_stems/absent_stems — never show
@@ -234,9 +234,10 @@ multi-phase splits. Align motion direction with Frame-1 facing unless turning or
 singular hero props singular in motion_action, avoid single-take liquid pouring/splashing or
 multi-stage sequences, keep resting hero props stationary on locked-off B-roll shots, avoid pushing
 the camera through narrow doorways/archways, and keep shot mood aligned with the declared section
-emotion. Honor present_stems/absent_stems: forbid active drumming or band performance when those
-stems are absent, and align percussion peaks with active drums. Fill motion_facts truthfully for
-the prose you wrote.
+emotion. Set composited_surface ("screen", "mirror", or "sign") ONLY when reserving a prominent
+display, mirror, or sign cleanly blank for planar replacement (leave null otherwise). Honor
+present_stems/absent_stems: forbid active drumming or band performance when those stems are absent,
+and align percussion peaks with active drums. Fill motion_facts truthfully for the prose you wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (

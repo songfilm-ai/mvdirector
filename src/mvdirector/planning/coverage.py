@@ -79,6 +79,8 @@ def _is_burst_eligible(
         return False
     if bool((shot.end_frame_path or "").strip()) or shot.requires_first_last_frame:
         return False
+    if shot.composited_surface is not None:
+        return False
     dur = shot.duration
     if not math.isfinite(dur) or dur <= 0.0:
         return False
