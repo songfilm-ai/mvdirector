@@ -927,60 +927,6 @@ def _infer_is_exterior(set_design: SetDesign | None) -> bool:
     return bool(_EXTERIOR_SET_RE.search(f"{set_design.name} {set_design.description}"))
 
 
-_REAR_VIEW_TEXT_RE = re.compile(
-    r"(?:"
-    r"\brear\s+(?:view|angle|shot|three[- ]quarter|3/4)\b|"
-    r"\b(?:rear|back)[- ]seat\s+(?:view|angle|shot|perspective|camera)\b|"
-    r"\bbacks?\s+(?:turned(?:\s+to(?:\s+the)?\s+camera)?|to\s+(?:the\s+)?camera|facing\s+(?:the\s+)?camera|of\s+(?:their|his|her)\s+heads?)\b|"
-    r"\bfacing\s+away(?:\s+from\s+(?:the\s+)?camera)?\b|"
-    r"\b(?:seen|viewed|shot|filmed|framed|captured|view|frame|angle)\s+from\s+behind\b|"
-    r"(?:^|[.,;:]\s*|\bthe\s+)camera\s+(?:(?:is|positioned|placed|mounted|angled|tracking|following)\s+)?"
-    r"(?:(?:just|directly|slightly|low|high)\s+)?behind\b|"
-    r"(?:^|[.,;:]\s*|\b(?:camera|framed|shot|filmed|viewed|seen|positioned|angled|mounted|"
-    r"close[- ]?up|medium|wide)\s+(?:(?:just|directly|slightly)\s+)?)"
-    r"(?:from\s+)?behind\s+(?:her|his|their)\s+(?:head|shoulders?|back)\b|"
-    r"(?:^|[.,;:]\s*|\b(?:camera|framed|shot|filmed)\s+)over[- ]the[- ]shoulder\b|"
-    r"\bover[- ]the[- ]shoulder(?:\s+\w+){0,2}\s+from\s+behind\b|"
-    r"(?:^|[.,;:]\s*|\b(?:shot|framed|filmed|camera|looking|gazing|view)\s+)"
-    r"over\s+(?:(?:her|his|their)|(?:the\s+)?[\w-]+['’]s)\s+(?:left\s+|right\s+)?shoulder\b"
-    r")",
-    re.IGNORECASE,
-)
-_OTS_TEXT_RE = re.compile(r"\bover[- ]?(?:the[- ]?)?shoulder\b", re.IGNORECASE)
-_OTS_FRONTAL_TEXT_RE = re.compile(
-    r"\b(?:eyes\s+locked|lips\s+pressed|glancing(?:\s+up)?\s+toward\s+(?:the\s+)?lens|"
-    r"facing\s+(?:the\s+)?(?:camera|lens))\b",
-    re.IGNORECASE,
-)
-_BG_SILHOUETTE_TEXT_RE = re.compile(
-    r"(?:"
-    r"\b(?:doorway|archway|window|skyline|cityscape|building|buildings|tree|trees|treeline|"
-    r"forest|mountain|mountains|hill|hills|ridge|bridge|tower|church|roof|rooftop|castle|"
-    r"fence|gate)\s+silhouettes?\b|"
-    r"\bsurrounded\s+by\s+(?:[\w-]+\s+){0,6}silhouettes?\b|"
-    r"\b(?:crowd|audience|background|rows\s+of|sea\s+of)\s+(?:[\w-]+\s+){0,5}silhouettes?\b|"
-    r"\bdistant\s+(?:[\w-]+\s+){0,2}silhouettes\b|"
-    r"\bsilhouettes?\s+(?:[\w-]+\s+){0,3}(?:stand|standing|sit|sitting|move|moving|sway|swaying|"
-    r"stretch\s+far\s+behind|surround\s+(?:her|him|them)|behind\s+(?:her|him|them|the)|"
-    r"in\s+the\s+background|in\s+the\s+distance)\b"
-    r")",
-    re.IGNORECASE,
-)
-
-_NONHUMAN_SILHOUETTE_NOUNS = (
-    r"doorways?|archways?|windows?|skylines?|cityscapes?|buildings?|trees?|treelines?|forests?|"
-    r"mountains?|hills?|ridges?|cliffs?|peaks?|bridges?|towers?|lighthouses?|churches?|roofs?|"
-    r"rooftops?|castles?|houses?|barns?|cabins?|chimneys?|cranes?|fences?|gates?|spires?|"
-    r"steeples?|ships?|boats?|masts?|cars?|buses?|trains?|planes?|walls?|pillars?|columns?|"
-    r"statues?|monuments?|pines?|palms?|branches?|streetlamps?|lampposts?|windmills?"
-)
-_NONHUMAN_SILHOUETTE_RE = re.compile(
-    r"\b(?:"
-    rf"(?:{_NONHUMAN_SILHOUETTE_NOUNS})\s+(?:in\s+)?silhouettes?"
-    rf"|silhouettes?\s+of\s+(?:(?:a|an|the)\s+)?(?:[\w-]+\s+){{0,2}}(?:{_NONHUMAN_SILHOUETTE_NOUNS})"
-    r")\b",
-    re.IGNORECASE,
-)
 _CROWD_HUMAN_NOUNS = (
     r"crowds?|audiences?|spectators?|onlookers?|bystanders?|commuters?|marchers?|"
     r"passersby|pedestrians?|dancers?|patrons?|shoppers?|villagers?|congregations?|"
@@ -990,14 +936,21 @@ _CROWD_GAP_BLOCK = (
     r"(?!(?:performers?|singers?|vocalists?|leads?|musicians?|frontm[ae]n|"
     r"facing|before|watching|addressing)\b)"
 )
+_CROWD_LANDMARK_PREP_BLOCK = (
+    r"(?!(?:beneath|under|past|beside|near|below|above|beyond|toward|towards|"
+    r"against|through|across|along|a|an)\b)"
+)
+_SILHOUETTE_ADJECTIVES = (
+    r"background|distant|anonymous|dark|backlit|shadowed|faceless|blurred|cropped|receding|human"
+)
 _CROWD_SILHOUETTE_CUE_RE = re.compile(
     r"\b(?:"
     rf"(?:silhouett(?:ed|ing)|backlit|shadowed|faceless)\s+"
     rf"(?:{_CROWD_GAP_BLOCK}[\w-]+\s+){{0,3}}"
     rf"(?:{_CROWD_HUMAN_NOUNS}|figures|people|silhouettes)"
-    rf"|(?:{_CROWD_HUMAN_NOUNS})\s+(?:[\w'-]+\s+){{0,6}}"
+    rf"|(?:{_CROWD_HUMAN_NOUNS})\s+(?:{_CROWD_LANDMARK_PREP_BLOCK}[\w'-]+\s+){{0,6}}"
     r"(?:silhouettes?|silhouetted|backlit|shadowed|faceless)"
-    r"|(?:background|distant|anonymous|dark)\s+(?:[\w-]+\s+){0,2}silhouettes"
+    rf"|(?:background|distant|anonymous|dark)\s+(?:(?:{_SILHOUETTE_ADJECTIVES})\s+){{0,2}}silhouettes"
     rf"|silhouettes?\s+of\s+(?:{_CROWD_GAP_BLOCK}[\w-]+\s+){{0,3}}"
     rf"(?:{_CROWD_HUMAN_NOUNS}|figures|people)"
     r"|(?:rows|sea|band|column|wall|ring|group)\s+of\s+(?:[\w-]+\s+){0,3}silhouettes?"
@@ -1027,7 +980,7 @@ _FACELESS_NEG_OBJECTS = frozenset(
 
 _BROLL_PERSON_NOUNS = (
     r"people|persons?|humans?|men|man|women|woman|boy|boys|girl|girls|child|children|kids?|"
-    r"teens?|teenagers?|elders?|couples?|lovers?|friends?|strangers?|figures?|silhouettes?|"
+    r"teens?|teenagers?|elders?|couples?|lovers?|friends?|strangers?|"
     r"crowds?|audiences?|spectators?|onlookers?|bystanders?|commuters?|marchers?|walkers?|"
     r"runners?|joggers?|cyclists?|skaters?|skateboarders?|riders?|drivers?|passengers?|"
     r"pedestrians?|passersby|tourists?|shoppers?|patrons?|guests?|vendors?|villagers?|"
@@ -1037,7 +990,9 @@ _BROLL_PERSON_NOUNS = (
     r"saxophonists?|trumpeters?|actors?|bartenders?|waiters?|waitress(?:es)?|baristas?|"
     r"chefs?|guards?|officers?|soldiers?|choir|troupe|ensemble|bandmates?"
 )
-_EMPTY_OF_PEOPLE_NOUNS = rf"{_BROLL_PERSON_NOUNS}|hands?|faces?|footsteps?|footprints?"
+_EMPTY_OF_PEOPLE_NOUNS = (
+    rf"{_BROLL_PERSON_NOUNS}|figures?|silhouettes?|hands?|faces?|footsteps?|footprints?"
+)
 _EMPTY_OF_PEOPLE_RE = re.compile(
     r"\b(?:"
     r"(?:no|without|zero|free\s+of|empty\s+of|devoid\s+of|bereft\s+of|clear\s+of)\s+"
@@ -1049,53 +1004,30 @@ _EMPTY_OF_PEOPLE_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_INANIMATE_BROLL_HOMONYM_RE = re.compile(
-    r"\b(?:"
-    r"(?:drum|snare|tom|bass|mallet|hammer|nail|screw|bolt|axe|arrow|shower|flower|match|"
-    r"faucet|tap|pin|rail|trail|bed|bridge|fountain|statue|bust|mannequin|doll|figure)"
-    r"(?:['\u2019]s)?\s+heads?"
-    r"|heads?\s+of\s+(?:(?:a|an|the)\s+)?(?:drum|snare|bed|stairs?|staircase|table|river|"
-    r"valley|trail|nail|hammer|match)"
-    r"|palm[- ](?:sized|trees?|fronds?|leaves|leaf|oil|branch(?:es)?|groves?|trunks?)"
-    r"|bod(?:y|ies)\s+of\s+(?:water|light|glass|stone|wood|ice|sand|mist|fog|smoke|cloud|work)"
-    r"|(?:guitar|violin|cello|banjo|ukulele|mandolin|lute|instrument|car|bus|truck|van|train|"
-    r"ship|boat|plane|aircraft|lamp|bottle|kettle|clock|camera|water|celestial|heavenly)"
-    r"(?:['\u2019]s)?\s+bod(?:y|ies)"
-    r"|(?:table|chair|desk|bench|stool|bed|tripod|stand|piano|cabinet|sofa|couch|easel|"
-    r"ladder|frame|bridge|tower|journey|flight|race)(?:['\u2019]s)?\s+legs?"
-    r"|(?:river|stream|creek|cave|cavern|tunnel|harbor|harbour|canyon|volcano|bottle|jar|"
-    r"bell|horn|trumpet|cannon|bag|sack|drain|pipe|well|alley|doorway|bay|estuary)"
-    r"(?:['\u2019]s)?\s+mouths?"
-    r"|mouths?\s+of\s+(?:(?:a|an|the)\s+)?(?:river|stream|cave|cavern|tunnel|harbor|harbour|"
-    r"canyon|volcano|bottle|jar|alley|bay)"
-    r"|(?:highway|road|roadside|lane|asphalt|concrete|gravel|dirt|clay|mud|paved|soft|hard|"
-    r"mountain|hill|ridge|bottle|jar|arch|bridge)(?:['\u2019]s)?\s+shoulders?"
-    r"|(?:at|along|beside|on|by)\s+the\s+shoulders?"
-    r"|boot\s+(?:trunk|lid|compartment|space|floor|latch|camp|straps?)"
-    r"|(?:car|sedan|coupe|hatchback|trunk|rear)\s+boots?"
-    r"|(?:\d+|one|two|three|four|five|six|ten|twenty|fifty|hundred)\s+feet"
-    r"|foot\s+of\s+(?:(?:a|an|the)\s+)?(?:hill|mountain|stairs?|staircase|ladder|bed|wall|"
-    r"cliff|tree|bridge|tower|steps?)"
-    r"|(?:table|chair|bed|lamp|claw|pillar|column)\s+(?:foot|feet)"
-    r"|(?:guitar|violin|cello|banjo|bottle|jar|flask|vase|swan|goose|crane|land)"
-    r"(?:['\u2019]s)?\s+necks?"
-    r"|its\s+(?:head|face|body|neck|legs?|mouth|feet|foot|hands?|arms?|shoulders?)"
-    r"|(?:wax|stone|marble|bronze|brass|wooden|porcelain|ceramic|clay|plastic|toy|action|"
-    r"stick|chess|geometric)\s+figures?"
-    r")\b",
-    re.IGNORECASE,
+_ANIMATE_MOTION_VERBS = (
+    r"mov(?:e|es|ing)|walk(?:s|ing)?|danc(?:e|es|ing)|stand(?:s|ing)?|sway(?:s|ing)?|"
+    r"pass(?:es|ing)?|lean(?:s|ing)?|wait(?:s|ing)?|paus(?:e|es|ing)|step(?:s|ping)?|"
+    r"strid(?:e|es|ing)|gather(?:s|ed|ing)?|watch(?:es|ing)?|run(?:s|ning)?|sit(?:s|ting)?"
 )
+# Legacy prose fallback used only when ShotSpec.contains_people, ShotSpec.is_uninhabited,
+# and current motion_facts.people_visible are all unset. Polysemous bare nouns that routinely
+# name objects/landscapes (face, head, body, mouth, shoulder, leg, foot, palm, singular boot,
+# bare silhouette/figure) require human/animate context instead of a 258-word homonym blacklist.
 _INHABITED_BROLL_RE = re.compile(
     r"\b(?:"
     rf"{_BROLL_PERSON_NOUNS}|"
     r"(?:cheering|screaming|adoring|concert|rowdy|ecstatic|enthusiastic)\s+fans|"
-    r"silhouett(?:ed|ing)\s+(?:[\w-]+\s+){0,2}(?:figures?|silhouettes?|torso|bod(?:y|ies)|"
-    r"marchers?|crowd|people|person|man|woman|dancers?|walkers?|performers?)|"
+    r"(?:silhouett(?:ed|ing)|human|shadowy|lone|distant|dark)\s+"
+    rf"(?:(?:{_SILHOUETTE_ADJECTIVES})\s+){{0,2}}(?:figures?|silhouettes?|torso|bod(?:y|ies))|"
+    rf"(?:silhouettes?|figures?)\s+(?:{_ANIMATE_MOTION_VERBS})|"
     r"backs?\s+(?:turned\s+)?to\s+(?:the\s+)?camera|"
     r"(?:seen|viewed|shot|filmed|framed)\s+from\s+behind|"
-    r"hands?|fingers?|fingertips?|knuckles?|thumbs?|palms?|wrists?|forearms?|shoulders?|"
-    r"faces?|eyes?|lips?|mouths?|cheeks?|chins?|jaws?|heads?|torsos?|bod(?:y|ies)|"
-    r"legs?|knees?|ankles?|feet|footsteps?|boots?|shoes?|oxfords?|sneakers?|heels?|"
+    r"(?:his|her|their|human|person['\u2019]s|singer['\u2019]s|performer['\u2019]s)\s+"
+    r"(?:faces?|heads?|bod(?:y|ies)|mouths?|shoulders?|legs?|feet|foot|palms?|necks?)|"
+    r"bare\s+feet|"
+    r"hands?|fingers?|fingertips?|knuckles?|thumbs?|wrists?|forearms?|"
+    r"eyes?|lips?|cheeks?|chins?|jaws?|torsos?|knees?|ankles?|"
+    r"footsteps?|boots|shoes?|oxfords?|sneakers?|heels?|"
     r"trousers?|pants?|jeans?"
     r")\b",
     re.IGNORECASE,
@@ -1167,9 +1099,8 @@ def _infer_background_crowd_silhouetted(
         if not raw or not raw.strip():
             continue
         for clause in _split_clauses_plain(raw):
-            cleaned = _NONHUMAN_SILHOUETTE_RE.sub(" ", clause)
-            for match in _CROWD_SILHOUETTE_CUE_RE.finditer(cleaned):
-                if not _is_negated_crowd_silhouette(cleaned, match.start(), match.end()):
+            for match in _CROWD_SILHOUETTE_CUE_RE.finditer(clause):
+                if not _is_negated_crowd_silhouette(clause, match.start(), match.end()):
                     return True
     return False
 
@@ -1186,47 +1117,47 @@ def _infer_is_uninhabited_broll(
     face_visibility: FaceVisibilityMode,
     still_scene: str,
     atmosphere_cue: str,
+    *,
+    still_matches_spec: bool = True,
+    motion_facts: MotionFacts | None = None,
+    declared_prop_names: Sequence[str] = (),
 ) -> bool:
-    """Compute once whether a B-roll shot is uninhabited (shared by pos & neg renderers)."""
+    """Compute once whether a B-roll shot is uninhabited (shared by pos & neg renderers).
+
+    ``declared_prop_names`` (the shot's bound bible props) are masked before the legacy prose
+    scan, so a prop named with a body-part word ("Carved Hand Drum", "Hand Mirror") never
+    reads as a person in frame.
+    """
     if (
         shot.type is not ShotType.BROLL
         or bool(characters)
         or face_visibility is not FaceVisibilityMode.NONE
     ):
         return False
-    if spec.is_uninhabited is not None:
-        return bool(spec.is_uninhabited)
+    if still_matches_spec:
+        if spec.contains_people is not None:
+            return not bool(spec.contains_people)
+        if spec.is_uninhabited is not None:
+            return bool(spec.is_uninhabited)
+    facts = (
+        motion_facts
+        if motion_facts is not None
+        else current_motion_facts(spec, still_scene=still_scene)
+    )
+    if facts is not None and facts.people_visible is not None:
+        return not bool(facts.people_visible)
     combined = " ".join(p for p in (still_scene, atmosphere_cue) if p and p.strip())
     if not combined:
         return True
     # Strip explicit empty-of-people phrases first so "no people" never inverts the result.
     masked = _EMPTY_OF_PEOPLE_RE.sub(" ", combined)
+    prop_names = {name.strip() for name in declared_prop_names if name and name.strip()}
+    for prop_name in sorted(prop_names, key=len, reverse=True):
+        masked = re.sub(rf"(?<!\w){re.escape(prop_name)}(?!\w)", " ", masked, flags=re.IGNORECASE)
     from mvdirector.planning.prompts import strip_inanimate_body_part_compounds
 
     masked = strip_inanimate_body_part_compounds(masked)
-    masked = _NONHUMAN_SILHOUETTE_RE.sub(" ", masked)
-    masked = _INANIMATE_BROLL_HOMONYM_RE.sub(" ", masked)
     return not bool(_INHABITED_BROLL_RE.search(masked))
-
-
-_HANDS_DETAIL_RE = re.compile(
-    r"\b(?:hands[- ]only|hands\s+close[- ]?up|focused\s+on\s+hands|gloved\s+fingers|"
-    r"(?:close[- ]?up|macro|tight\s+detail|tight\s+view|close\s+view|tight\s+framing|"
-    r"close\s+framing|detail\s+(?:shot|insert))\s+"
-    r"(?:(?:macro|shot|insert)\s+)?(?:of|on)\s+(?:[\w'-]+\s+){0,3}"
-    r"(?:hands?|fingers?|fingertips?|knuckles?))\b",
-    re.IGNORECASE,
-)
-_FACE_EXCLUDED_RE = re.compile(
-    r"\b(?:no\s+face(?:\s+visible)?|face\s+(?:out\s+of\s+frame|not\s+visible|unseen|hidden)|"
-    r"eyes?\s+(?:unseen|out\s+of\s+frame|not\s+visible))\b",
-    re.IGNORECASE,
-)
-_FACE_PRIMARY_RE = re.compile(
-    r"\b(?:close[- ]?up|tight\s+view|close\s+view|tight\s+framing|close\s+framing)\s+(?:of|on)\s+"
-    r"(?:the\s+)?(?:[\w'-]+\s+){0,2}(?:face|eyes?|torso|chest|shoulders?)\b",
-    re.IGNORECASE,
-)
 
 
 def _infer_face_visibility_from_text(
@@ -1239,17 +1170,19 @@ def _infer_face_visibility_from_text(
         if still_text is not None
         else (shot.still.prompt_override or shot.still_prompt or "")
     )
-    text = raw.lower()
-    if _REAR_VIEW_TEXT_RE.search(text) and not (
-        _OTS_TEXT_RE.search(text) and _OTS_FRONTAL_TEXT_RE.search(text)
-    ):
-        return FaceVisibilityMode.REAR
-    if "silhouette" in text and "silhouette" in _BG_SILHOUETTE_TEXT_RE.sub("", raw).lower():
-        return FaceVisibilityMode.SILHOUETTE
-    from mvdirector.planning.prompts import is_hands_detail_prompt
+    from mvdirector.planning.prompts import (
+        is_hands_detail_prompt,
+        is_rear_view_prompt,
+        is_silhouette_prompt,
+    )
 
+    if is_rear_view_prompt(raw):
+        return FaceVisibilityMode.REAR
+    if is_silhouette_prompt(raw):
+        return FaceVisibilityMode.SILHOUETTE
     if is_hands_detail_prompt(raw):
         return FaceVisibilityMode.HANDS_DETAIL
+    text = raw.lower()
     if "side profile" in text or "in profile" in text:
         return FaceVisibilityMode.PROFILE
     if "three-quarter" in text or "3/4" in text:
@@ -2344,6 +2277,11 @@ def resolve_shot_intent(
             )
         )
 
+    still_matches_spec = (
+        not (shot.still.prompt_override or "").strip()
+        and ov_still_replace is None
+        and still_base.strip() == (spec.still_scene or "").strip()
+    )
     bounded_still_scene = bound_prose(still_base, STILL_SCENE_MAX_CHARS)
     background_crowd_silhouetted = _infer_background_crowd_silhouetted(
         face_visibility,
@@ -2357,6 +2295,9 @@ def resolve_shot_intent(
         face_visibility,
         bounded_still_scene,
         atmosphere_cue,
+        still_matches_spec=still_matches_spec,
+        motion_facts=motion_facts,
+        declared_prop_names=[prop.name for prop in manifest.visual_bible.resolve_props(shot.props)],
     )
 
     resolved_vocal_dynamics = shot.vocal_dynamics

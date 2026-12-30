@@ -140,12 +140,12 @@ Structured fields you MUST populate accurately:
   tattoos and nail art in hand_invariants instead), and distinct wearable wardrobe states (describe
   ONLY wearable clothing/accessories — never furniture, beds, or scene staging; list removable items
   (headwear, hair ornaments, eyewear, jewelry, outerwear) worn in only some states in
-  wardrobe[].accessories, never in invariants). List the primary lead vocalist FIRST and match cast
-  count to the song's vocalists (use anonymous crowds rather than extra named characters unless
-  co-vocalists/co-stars are needed).
+  wardrobe[].accessories, never in invariants), role_aliases (1-2 unique role nouns), and
+  is_nonhuman_or_stylized=true when non-human/masked/stylized. List the primary lead vocalist FIRST
+  and match cast count to the song's vocalists (use anonymous crowds rather than extra named
+  characters unless co-vocalists/co-stars are needed).
 - section_beats: mark flashback or memory beats with is_flashback=true where appropriate.
-- Keep descriptions tight (1-2 sentences per field, 1-2 wardrobe states per character).
-- Write all visual descriptions in English.
+- Keep descriptions tight (1-2 sentences/field, 1-2 wardrobe states/character) in English.
 - Never stage instruments or musicians absent from track-wide stem constraints.
 
 Return strictly valid JSON matching the requested schema."""
@@ -218,8 +218,10 @@ Hard ShotSpec rules:
    (omit characters, wardrobe, architecture, lighting), leave smile_intended null unless a vocal
    shot intends a visible smile (true) or a suppressed one (false), and write visual descriptions
    in English.
-8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
-   framing, mouth, and hazard checks.
+8. Semantics & motion_facts: set contains_people, subject_locomotion
+   (stationary|in_place|traveling), optional QC hints (lighting_change:
+   none|darken|brighten|strobe|moving_source, expected_open_mouth, expected_oscillation,
+   expected_extra_faces, ensemble_stage) when relevant, and truthful motion_facts.
 9. Instrument Grounding: align visible performance with present_stems/absent_stems — never show
    active drumming when drums are absent, keep silent-band breakdowns vocal/atmospheric, and
    reserve percussion peaks for shots with active drums.
@@ -240,8 +242,10 @@ emotion. Set composited_surface ("screen", "mirror", or "sign") ONLY when reserv
 display, mirror, or sign cleanly blank for planar replacement (leave null otherwise). Honor
 present_stems/absent_stems: forbid active drumming or band performance when those stems are absent,
 and align percussion peaks with active drums. List distinct physical hero objects in focal_objects
-(omit characters, wardrobe, architecture, lighting) and fill motion_facts truthfully for the prose
-you wrote.
+(omit characters, wardrobe, architecture, lighting). Populate contains_people, subject_locomotion
+(stationary|in_place|traveling), lighting_change (none|darken|brighten|strobe|moving_source),
+optional expected_open_mouth/expected_oscillation/expected_extra_faces/ensemble_stage hints when
+relevant, and truthful motion_facts for the prose you wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -420,13 +424,16 @@ _PROP_NEGATED_RE = re.compile(
     r"\b(?:no|without|missing|gone|shattered|destroyed|burned|burnt|empty\s+of)\b",
     re.IGNORECASE,
 )
-_TRAVEL_MOTION_RE = re.compile(
-    r"\b(?:"
+_SUBJECT_LOCOMOTION_VERBS = (
     r"walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|"
     r"stroll(?:s|ing)?|march(?:es|ing)?|pac(?:e|es|ed|ing)|"
+    r"retreat(?:s|ing)?|backs?\s+(?:away|up|out)|backing\s+(?:away|up|out)"
+)
+_TRAVEL_MOTION_RE = re.compile(
+    r"\b(?:"
+    rf"{_SUBJECT_LOCOMOTION_VERBS}|"
     r"dolly|track(?:s|ing)?|orbit(?:s|ing)?|pan(?:s|ning)?|crane|"
     r"push[- ]?in|pull[- ]?back|pullback|truck(?:s|ing)?|pedestal(?:s|ing)?|straf(?:e|es|ing)|"
-    r"retreat(?:s|ing)?|backs?\s+(?:away|up|out)|backing\s+(?:away|up|out)|"
     r"(?:(?:slow|gentle|smooth|subtle|steady|gradual|slight|creeping|continuous|weighted|"
     r"elastic|fluid|delicate|faint|minimal|small|lateral|forward|backward|upward|"
     r"downward|lifting)\s+){1,3}"
@@ -1344,48 +1351,27 @@ def is_three_quarter_view_prompt(text: str) -> bool:
     return bool(_THREE_QUARTER_RE.search(text or ""))
 
 
-_INANIMATE_HAND_COMPOUND_RE = re.compile(
+# Structural mask for non-anatomical compound nouns using body-part words (hyphenated
+# compounds like hand-carved / cat's-eye / palm-sized, timepiece hands, and botanical palms).
+_INANIMATE_BODY_COMPOUND_RE = re.compile(
     r"\b(?:"
-    r"(?:clock|watch|pocket[\s-]+watch|wristwatch|hour|minute|second|sweep|chronograph|"
-    r"clockwork|metronome|sundial|dial|gauge|meter|compass)(?:['\u2019]s)?\s+hands?"
-    r"|hands?\s+of\s+(?:a|an|the)\s+(?:clock|watch|timepiece|chronograph|dial|metronome|sundial)"
-    r"|(?:porcelain|ceramic|wooden|wood|stone|marble|bronze|brass|iron|steel|silver|gold|gilt|"
-    r"glass|crystal|wax|clay|plaster|mannequin|statue|doll|puppet|clockwork|mechanical|robotic)"
-    r"\s+(?:hands?|fingers?|knuckles?)"
-    r"|(?:second|first)[\s-]+hand"
-    r"|hand[\s-]+(?:carved|crafted|painted|woven|stitched|sewn|lettered|written|blown|forged|"
-    r"hammered|tooled|knitted|made|turned|held|bell|mirror|drum|fan|crank|loom|saw|mill|lamp|"
-    r"lantern|cart|bag|rail|wheel)"
-    r"|(?:lady|butter|fish|chocolate|sponge|glove)\s+fingers?"
-    r"|finger[\s-]+(?:board|cymbals?|picks?)"
-    r")\b",
-    re.IGNORECASE,
-)
-_INANIMATE_FACE_EYE_COMPOUND_RE = re.compile(
-    r"\b(?:"
-    r"(?:clock|watch|pocket[\s-]+watch|wristwatch|dial|gauge|meter|compass|instrument|"
-    r"cliff|rock|stone|mountain|building|coin|card|cube|type|porcelain|ceramic|wooden|marble|"
-    r"bronze|brass|glass|wax|plaster|carved|painted|mannequin|statue|doll|puppet|clockwork)"
-    r"(?:['\u2019]s)?\s+faces?"
-    r"|faces?\s+of\s+(?:a|an|the)\s+(?:clock|watch|dial|gauge|compass|cliff|rock|mountain|"
-    r"building|coin|card|cube|statue|doll)"
-    r"|(?:needle(?:['\u2019]s)?|cat(?:['\u2019]s)?|tiger(?:['\u2019]s)?|bull(?:['\u2019]s)?|"
-    r"bird(?:['\u2019]s)?|eagle(?:['\u2019]s)?|hawk(?:['\u2019]s)?|peacock(?:['\u2019]s)?|"
-    r"evil|glass|button|camera|electric|porcelain|ceramic|painted|carved|marble|bronze|brass|"
-    r"doll|statue)[\s-]+eyes?"
-    r"|hook[\s-]+and[\s-]+eye"
-    r"|eyes?\s+of\s+(?:a|an|the)\s+(?:needle|storm|hurricane|cyclone|tornado|whirlwind|camera|lens)"
+    r"(?:clock|watch|hour|minute|second)(?:['\u2019]s)?\s+hands?"
+    r"|hands?\s+of\s+(?:a|an|the)\s+(?:clock|watch)"
+    r"|(?:first|second)[- ]hand"
+    r"|(?:hand|finger)-[a-z]+"
+    r"|[a-z]+(?:['\u2019]s)?-eyes?"
+    r"|hook-and-eye"
+    r"|palm(?:-[a-z]+|\s+(?:trees?|fronds?|leaves|leaf))"
     r")\b",
     re.IGNORECASE,
 )
 
 
 def strip_inanimate_body_part_compounds(text: str) -> str:
-    """Mask non-anatomical compound nouns using body-part words (e.g. 'watch face')."""
+    """Mask structural non-anatomical compound nouns using body-part words."""
     if not text:
         return ""
-    masked = _INANIMATE_HAND_COMPOUND_RE.sub(" ", text)
-    return _INANIMATE_FACE_EYE_COMPOUND_RE.sub(" ", masked)
+    return _INANIMATE_BODY_COMPOUND_RE.sub(" ", text)
 
 
 _HANDS_DETAIL_PROMPT_RE = re.compile(
@@ -1428,13 +1414,11 @@ def is_hands_detail_prompt(text: str) -> bool:
     raw = text or ""
     if _FACE_PRIMARY_RE.search(raw):
         return False
-    masked = _INANIMATE_HAND_COMPOUND_RE.sub(" ", raw)
+    masked = _INANIMATE_BODY_COMPOUND_RE.sub(" ", raw)
     if _HANDS_DETAIL_PROMPT_RE.search(masked):
         return True
-    if _HANDS_SUBJECT_LEAD_RE.search(masked):
-        masked_face = _INANIMATE_FACE_EYE_COMPOUND_RE.sub(" ", masked)
-        if not _HANDS_LEAD_FACE_CUE_RE.search(masked_face):
-            return True
+    if _HANDS_SUBJECT_LEAD_RE.search(masked) and not _HANDS_LEAD_FACE_CUE_RE.search(masked):
+        return True
     return bool(_HANDS_SUBJECT_RE.search(masked) and _FACE_EXCLUDED_RE.search(raw))
 
 
@@ -1677,6 +1661,12 @@ def is_locomotion_shot(shot: Shot) -> bool:
     if shot.video_role is VideoRole.DANCE_SEQUENCE:
         return True
     mt, sp = _effective_motion_text(shot), shot.spec
+    if (
+        sp is not None
+        and sp.subject_locomotion is not None
+        and not (shot.video.prompt_override or "").strip()
+    ):
+        return sp.subject_locomotion == "traveling"
     raw_s = shot.still.prompt_override or (sp.still_scene if sp else "") or shot.still_prompt
     facts = current_motion_facts(sp, still_scene=(raw_s or "").strip(), motion_action=mt)
     if facts is not None and facts.travel is not None:
@@ -1698,6 +1688,17 @@ def is_locked_off_non_locomotion_shot(shot: Shot) -> bool:
     cam = ov.camera_move if (ov and ov.camera_move) else (sp.camera_move if sp else None)
     if cam is not None and cam is not CameraMove.STATIC:
         return False
+    if (
+        cam is CameraMove.STATIC
+        and sp is not None
+        and sp.subject_locomotion in ("stationary", "in_place")
+        and not (shot.video.prompt_override or "").strip()
+    ):
+        from mvdirector.planning.resolver import find_camera_move_matches
+
+        return not find_camera_move_matches(
+            _effective_motion_text(shot), include_static=False, include_negated=False
+        )
     return not has_camera_or_subject_travel(_effective_motion_text(shot))
 
 
@@ -1711,6 +1712,8 @@ def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
         return False
     if shot.framing is Framing.WIDE:
         return True
+    if shot.spec is not None and shot.spec.face_visibility is FaceVisibilityMode.REAR:
+        return True
     still_text = (shot.still.prompt_override or shot.still_prompt or "").strip()
     if is_rear_view_prompt(still_text):
         return True
@@ -1721,6 +1724,12 @@ def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
         CameraMove.TRACK_LATERAL,
     ):
         return True
+    if (
+        shot.spec is not None
+        and shot.spec.subject_locomotion is not None
+        and not (shot.video.prompt_override or "").strip()
+    ):
+        return shot.spec.subject_locomotion == "traveling"
     return bool(_HIGH_DRIFT_LOCOMOTION_RE.search(_effective_motion_text(shot)))
 
 
@@ -2166,11 +2175,9 @@ _CAM_ONLY_SENTENCE_RE = re.compile(
     re.IGNORECASE,
 )
 _LOCOMOTION_PHRASE_RE = re.compile(
-    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|"
-    r"stroll(?:s|ing)?|march(?:es|ing)?|"
-    r"pac(?:e|es|ed|ing)(?:\s+(?:the|a|an)\s+(?:stage|floor|room|hall|aisle|deck|"
-    r"corridor|hallway|balcony|porch|studio))?|"
-    r"retreat(?:s|ing)?|backs?\s+(?:away|up|out)|backing\s+(?:away|up|out))\b"
+    rf"\b(?:{_SUBJECT_LOCOMOTION_VERBS})\b"
+    r"(?:\s+(?:the|a|an)\s+(?:stage|floor|room|hall|aisle|deck|"
+    r"corridor|hallway|balcony|porch|studio))?"
     r"(?:\s+(?:"
     r"back\s+and\s+forth\b|"
     r"(?:slowly|gently|briskly|steadily|quickly|forward|backward|back|ahead|away)\b|"
@@ -2221,7 +2228,15 @@ def motion_facts_bypass_travel_guard(
     if probe_text and has_camera_or_subject_travel(probe_text):
         facts = current_motion_facts(spec, still_scene=still_text, motion_action=motion_text)
         travel_val = (
-            facts.travel.value if facts is not None and facts.travel is not None else "none"
+            spec.subject_locomotion
+            if (
+                spec is not None
+                and spec.subject_locomotion is not None
+                and (
+                    motion_text is None or motion_text.strip() == (spec.motion_action or "").strip()
+                )
+            )
+            else (facts.travel.value if facts is not None and facts.travel is not None else "none")
         )
         global _TRAVEL_FACT_DISAGREEMENTS
         with _TRAVEL_DISAGREEMENT_LOCK:
