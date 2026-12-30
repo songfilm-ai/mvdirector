@@ -32,6 +32,8 @@ _VALID_BAR_STEPS = (16, 8, 4, 2, 1)
 _HIGH_INTENSITY_THRESHOLD = 0.80
 _MEDIUM_INTENSITY_THRESHOLD = 0.55
 _MIN_INTENSITY_SPREAD = 0.15
+_APERIODIC_GATE_MAX_TRACK_SHARE = 0.65
+_APERIODIC_SHOT_MIN_SHARE = 0.60
 
 
 @dataclass(frozen=True)
@@ -652,12 +654,76 @@ def _effective_aligned_lyric_spans(analysis: Analysis) -> list[TimeSpan]:
     return overlapping
 
 
+def _aperiodic_vocal_spans_for_gating(analysis: Analysis) -> list[TimeSpan]:
+    """Return merged whispered/harsh spans to gate out of lip-sync on mixed-delivery tracks.
+
+    Evaluated against ``analysis.vocal_windows`` (the actual lip-sync-eligible vocal pool).
+    When aperiodic delivery covers >=65% of eligible vocal time (e.g., all-screamed metal or
+    fully whispered tracks), returns ``[]`` so per-span gating never starves lip-sync to zero
+    shots; track-level ``max_lipsync_share`` caps those tracks cleanly.
+    """
+    if analysis.stem_autopsy is None or not analysis.vocal_windows:
+        return []
+    harsh_spans, whisper_spans = analysis.stem_autopsy.aperiodic_vocal_spans()
+    aperiodic = _merge_time_spans([*harsh_spans, *whisper_spans])
+    if not aperiodic:
+        return []
+    eligible_vocals = _merge_time_spans(analysis.vocal_windows)
+    total_eligible = sum(sp.duration for sp in eligible_vocals)
+    if total_eligible <= 0.0:
+        return []
+    max_end = max(sp.end for sp in eligible_vocals)
+    aperiodic_eligible = _span_intersection_overlap(eligible_vocals, aperiodic, 0.0, max_end)
+    if (aperiodic_eligible / total_eligible) >= _APERIODIC_GATE_MAX_TRACK_SHARE:
+        return []
+    return aperiodic
+
+
+def _span_intersection_overlap(
+    spans_a: Sequence[TimeSpan],
+    spans_b: Sequence[TimeSpan],
+    start: float,
+    end: float,
+) -> float:
+    """Total seconds inside ``[start, end]`` covered by both ``spans_a`` and ``spans_b``."""
+    if end <= start or not spans_a or not spans_b:
+        return 0.0
+    a_merged = _merge_time_spans(
+        [
+            TimeSpan(start=max(start, sp.start), end=min(end, sp.end))
+            for sp in spans_a
+            if sp.end > start and sp.start < end
+        ]
+    )
+    b_merged = _merge_time_spans(
+        [
+            TimeSpan(start=max(start, sp.start), end=min(end, sp.end))
+            for sp in spans_b
+            if sp.end > start and sp.start < end
+        ]
+    )
+    total = 0.0
+    i = j = 0
+    while i < len(a_merged) and j < len(b_merged):
+        lo = max(a_merged[i].start, b_merged[j].start)
+        hi = min(a_merged[i].end, b_merged[j].end)
+        if hi > lo:
+            total += hi - lo
+        if a_merged[i].end <= b_merged[j].end:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
 def _is_sung_span(
     analysis: Analysis,
     start: float,
     end: float,
     min_vocal_fraction: float,
     lyric_spans: list[TimeSpan],
+    *,
+    aperiodic_spans: list[TimeSpan] | None = None,
 ) -> bool:
     """True when ``[start, end]`` carries genuine singing (guarding against vocal-stem bleed)."""
     duration = end - start
@@ -670,6 +736,17 @@ def _is_sung_span(
         lyric_overlap = _span_overlap_total(lyric_spans, start, end)
         if lyric_overlap < min(0.25, duration * 0.25):
             return False
+    gate_spans = (
+        aperiodic_spans
+        if aperiodic_spans is not None
+        else _aperiodic_vocal_spans_for_gating(analysis)
+    )
+    if gate_spans and sung > 0.0:
+        aperiodic_sung_ov = _span_intersection_overlap(
+            analysis.vocal_windows, gate_spans, start, end
+        )
+        if (aperiodic_sung_ov / sung) >= _APERIODIC_SHOT_MIN_SHARE:
+            return False
     return True
 
 
@@ -679,11 +756,20 @@ def _min_clip_for_span(
     start: float,
     end: float,
     lyric_spans: list[TimeSpan],
+    *,
+    aperiodic_spans: list[TimeSpan] | None = None,
 ) -> float:
     """Minimum clip duration for ``[start, end]``: full floor if sung, else B-roll floor."""
     if video.broll_min_clip_seconds is None:
         return video.min_clip_seconds
-    if _is_sung_span(analysis, start, end, video.lipsync_min_vocal_fraction, lyric_spans):
+    if _is_sung_span(
+        analysis,
+        start,
+        end,
+        video.lipsync_min_vocal_fraction,
+        lyric_spans,
+        aperiodic_spans=aperiodic_spans,
+    ):
         return video.min_clip_seconds
     return video.broll_min_clip_seconds
 
@@ -970,6 +1056,11 @@ def cut_points(
             if video.broll_min_clip_seconds is not None
             else []
         )
+        aperiodic_spans = (
+            _aperiodic_vocal_spans_for_gating(analysis)
+            if video.broll_min_clip_seconds is not None
+            else []
+        )
         bars_per_shot = allowed_steps[0]
 
         def _steps_for_bar(bar_idx: int) -> list[int]:
@@ -980,7 +1071,12 @@ def cut_points(
             return (
                 allowed_steps
                 if _is_sung_span(
-                    analysis, b_start, b_end, video.lipsync_min_vocal_fraction, lyric_spans
+                    analysis,
+                    b_start,
+                    b_end,
+                    video.lipsync_min_vocal_fraction,
+                    lyric_spans,
+                    aperiodic_spans=aperiodic_spans,
                 )
                 else broll_steps
             )
@@ -1358,6 +1454,7 @@ def segment(
         )
     timeline = section_timeline(analysis)
     lyric_spans = _effective_aligned_lyric_spans(analysis)
+    aperiodic_spans = _aperiodic_vocal_spans_for_gating(analysis)
     section_lines = _SectionLines(analysis)
     segments = []
     for k, (start, end) in enumerate(zip(points[:-1], points[1:])):
@@ -1365,7 +1462,12 @@ def segment(
             continue
         lyrics = _lyrics_between(analysis, start, end)
         is_lipsync = _is_sung_span(
-            analysis, start, end, video.lipsync_min_vocal_fraction, lyric_spans
+            analysis,
+            start,
+            end,
+            video.lipsync_min_vocal_fraction,
+            lyric_spans,
+            aperiodic_spans=aperiodic_spans,
         )
         # When reliable aligned lyrics exist and no lyric line centers in this shot, only keep
         # lip-sync if a sustained sung line spans a substantial portion of the window (avoiding

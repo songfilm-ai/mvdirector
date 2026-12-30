@@ -409,6 +409,22 @@ class TimeSpan(StrictModel):
         return max(0.0, min(self.end, end) - max(self.start, start))
 
 
+def merge_time_spans(spans: Sequence[TimeSpan]) -> list[TimeSpan]:
+    """Return sorted, non-overlapping positive-duration ``TimeSpan`` intervals."""
+    valid = sorted((sp for sp in spans if sp.end > sp.start), key=lambda sp: (sp.start, sp.end))
+    if not valid:
+        return []
+    merged: list[TimeSpan] = [valid[0]]
+    for sp in valid[1:]:
+        prev = merged[-1]
+        if sp.start <= prev.end:
+            if sp.end > prev.end:
+                merged[-1] = TimeSpan(start=prev.start, end=sp.end)
+        else:
+            merged.append(sp)
+    return merged
+
+
 BOTH_VOICES = "both"
 
 
@@ -559,7 +575,24 @@ class TrackProfile(StrictModel):
     )
     extreme_vocals: bool = Field(
         default=False,
-        description="True when cues indicate screamed, whispered, or heavily processed vocals.",
+        description=(
+            "True when sustained harsh/screamed, whispered, or heavily processed vocals "
+            "reduce lip-sync reliability across a substantial share of the track."
+        ),
+    )
+    harsh_vocals: bool = Field(
+        default=False,
+        description=(
+            "True when measured vocal audio (or pre-analysis vocal-headed cues) indicates "
+            "sustained screamed, growled, or harsh/distorted vocals."
+        ),
+    )
+    whispered_vocals: bool = Field(
+        default=False,
+        description=(
+            "True when measured vocal audio (or pre-analysis vocal-headed cues) indicates "
+            "sustained whispered or breathy aperiodic vocals."
+        ),
     )
     non_4_4_or_free_time: bool = Field(
         default=False,
@@ -973,6 +1006,10 @@ STEM_AUTOPSY_LAYER_MAP: dict[str, str] = {
     "harmony_fx": "lighting_and_atmosphere",
 }
 
+WHISPER_DELIVERY_CUE = "intimate_macro_shallow_dof"
+HARSH_DELIVERY_CUE = "harsh_vocal_energy"
+BELT_DELIVERY_CUE = "hero_belt_hold_or_slow_pullback"
+
 
 class StemRoutingSummary(StrictModel):
     """Canonical Step 5 stem-to-filmmaking-layer routing summary."""
@@ -1150,6 +1187,25 @@ class StemAutopsyReport(StrictModel):
                     f"stem_routing_summary[{k!r}] must be {expected!r}, got {cleaned[k]!r}."
                 )
         return cleaned
+
+    def aperiodic_vocal_spans(self) -> tuple[list[TimeSpan], list[TimeSpan]]:
+        """Return merged ``(harsh_spans, whispered_spans)`` from vocal delivery regime events."""
+        harsh_raw: list[TimeSpan] = []
+        whisper_raw: list[TimeSpan] = []
+        for evt in self.events:
+            if evt.stem != "vocals" or evt.type != "vocal_delivery_regime":
+                continue
+            if evt.audio_end_sec <= evt.audio_start_sec:
+                continue
+            cue = evt.director_cue.strip().lower()
+            span = TimeSpan(start=evt.audio_start_sec, end=evt.audio_end_sec)
+            if cue == BELT_DELIVERY_CUE or "belt" in cue or "hero" in cue:
+                continue
+            if cue == HARSH_DELIVERY_CUE or "harsh" in cue or "scream" in cue:
+                harsh_raw.append(span)
+            elif cue == WHISPER_DELIVERY_CUE or "intimate" in cue or "whisper" in cue:
+                whisper_raw.append(span)
+        return merge_time_spans(harsh_raw), merge_time_spans(whisper_raw)
 
 
 class GenreInference(StrictModel):

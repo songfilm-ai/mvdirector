@@ -798,11 +798,25 @@ def test_texture_only_cinematic_style_does_not_override_hiphop_rock_edm_or_dance
         style_text="cinematic widescreen production",
         lyrics_text="[Verse]\nLoud guitars\n[Solo]\nDriving drums",
         tempo_bpm=132.0,
-        profile=TrackProfile(extreme_vocals=True, syllables_per_second=3.0),
+        profile=TrackProfile(extreme_vocals=True, harsh_vocals=True, syllables_per_second=3.0),
         features=_features(percussiveness="percussive", dynamic_range="dynamic"),
     )
     assert rock.genre == "rock"
     assert rock.source == "inferred"
+
+    # Whispered or vocoder extreme vocals must NOT inject a spurious rock genre bonus.
+    whispered_pop = genre_mod.infer_genre(
+        style_text="cinematic modern",
+        tempo_bpm=112.0,
+        profile=TrackProfile(
+            extreme_vocals=True,
+            harsh_vocals=False,
+            whispered_vocals=True,
+            syllables_per_second=2.6,
+        ),
+        features=_features(percussiveness="balanced", dynamic_range="moderate"),
+    )
+    assert whispered_pop.genre != "rock"
 
     # EDM track with "cinematic" filler style.
     edm = genre_mod.infer_genre(

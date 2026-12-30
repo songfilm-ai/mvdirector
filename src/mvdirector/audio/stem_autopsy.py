@@ -36,8 +36,11 @@ from scipy import ndimage, signal
 from mvdirector.audio import stem_pack as stem_pack_mod
 from mvdirector.errors import MediaToolError
 from mvdirector.models import (
+    BELT_DELIVERY_CUE,
     CANONICAL_STEMS,
+    HARSH_DELIVERY_CUE,
     STEM_AUTOPSY_LAYER_MAP,
+    WHISPER_DELIVERY_CUE,
     BlindGutProfile,
     FatigueZone,
     StemAutopsyEvent,
@@ -1499,6 +1502,10 @@ def _analyze_vocals(
 
         hnr_whisper_max = 4.5 if in_ov else 4.0
         whisper_rms_ceiling = -14.0
+        harsh_hnr_max = 4.0
+        harsh_voiced_max = 0.45
+        harsh_rms_floor = -14.0
+        harsh_rel_rms_floor = -20.0
         belt_rms_floor = -23.0 if in_ov else -20.0
         belt_f0_floor = 270.0 if in_ov else 310.0
 
@@ -1522,7 +1529,35 @@ def _analyze_vocals(
                         "rms_rel_median_db": round(rel_rms_db, 3),
                         "f0_percentile": round(f0_pct, 2),
                     },
-                    "director_cue": "intimate_macro_shallow_dof",
+                    "director_cue": WHISPER_DELIVERY_CUE,
+                    "editorial_lock": False,
+                }
+            )
+        elif (
+            mean_hnr < harsh_hnr_max
+            and v_frac < harsh_voiced_max
+            and (
+                mean_rms_db >= harsh_rms_floor
+                or (mean_rms_db >= harsh_rel_rms_floor and rel_rms_db >= 2.0)
+            )
+        ):
+            events.append(
+                {
+                    "stem": "vocals",
+                    "type": "vocal_delivery_regime",
+                    "audio_start_sec": t_start,
+                    "audio_end_sec": t_end,
+                    "confidence": 0.85,
+                    "priority": "high",
+                    "metrics": {
+                        "hnr_db": round(mean_hnr, 3),
+                        "spectral_tilt_db": round(mean_tilt, 3),
+                        "rms_db": round(mean_rms_db, 3),
+                        "rms_rel_median_db": round(rel_rms_db, 3),
+                        "voiced_fraction": round(v_frac, 3),
+                        "f0_percentile": round(f0_pct, 2),
+                    },
+                    "director_cue": HARSH_DELIVERY_CUE,
                     "editorial_lock": False,
                 }
             )
@@ -1546,7 +1581,7 @@ def _analyze_vocals(
                         "rms_rel_median_db": round(rel_rms_db, 3),
                         "f0_percentile": round(f0_pct, 2),
                     },
-                    "director_cue": "hero_belt_hold_or_slow_pullback",
+                    "director_cue": BELT_DELIVERY_CUE,
                     "editorial_lock": False,
                 }
             )
@@ -2771,6 +2806,10 @@ def _arbitrate_and_finalize(
             if (
                 existing["stem"] == item["stem"]
                 and existing["type"] == item["type"]
+                and (
+                    existing["type"] != "vocal_delivery_regime"
+                    or existing.get("director_cue") == item.get("director_cue")
+                )
                 and item["audio_start_sec"] <= existing["audio_end_sec"] + 0.25
                 and existing["audio_start_sec"] <= item["audio_end_sec"] + 0.25
             ):
