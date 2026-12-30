@@ -254,14 +254,11 @@ def is_content_refusal_error(error: str | None) -> bool:
 _DEFECT_TAG_TO_MODEL_LIMIT: tuple[tuple[DefectTag, str], ...] = (
     (DefectTag.OPTICAL_REFLECTION, "optical_reflection"),
     (DefectTag.TEXT_ARTIFACT, "unwanted_micro_text"),
-    (DefectTag.PLATE_MISMATCH, "unwanted_micro_text"),
     (DefectTag.CAMERA_ANGLE, "extreme_camera_angle"),
-    (DefectTag.FRAMING, "extreme_camera_angle"),
     (DefectTag.SPATIAL_ORIENTATION, "spatial_orientation"),
     (DefectTag.SILHOUETTE_POLARITY, "spatial_orientation"),
     (DefectTag.PROP_DUPLICATION, "fine_prop_geometry_scale"),
     (DefectTag.PROP_GEOMETRY_SCALE, "fine_prop_geometry_scale"),
-    (DefectTag.ANATOMY_POSE, "fine_prop_geometry_scale"),
     (DefectTag.SUBJECT_COUNT, "multi_constraint_count"),
 )
 
@@ -1067,7 +1064,6 @@ def _is_unactionable_score_only_failure(failed_checks: Sequence[CheckResult]) ->
     """True when every failed check is only a bare threshold-miss string with no defect/hint."""
     return bool(failed_checks) and all(
         not (check.fix_hint or "").strip()
-        and not check.defect_tags
         and bool((check.detail or "").strip())
         and _EMPTY_SCORE_ONLY_DETAIL_RE.fullmatch(check.detail.strip()) is not None
         for check in failed_checks
@@ -2033,9 +2029,7 @@ class RetryPolicy:
         failed_tags: set[DefectTag] = {
             tag for check in actionable_failed for tag in check.defect_tags
         }
-        has_prop_dup_failure = DefectTag.PROP_DUPLICATION in failed_tags or any(
-            check.name == "vision_prop_drift" for check in actionable_failed
-        )
+        has_prop_dup_failure = DefectTag.PROP_DUPLICATION in failed_tags
         unbind: list[str] = []
         if shot.props and has_prop_dup_failure:
             prop_lookup: list[tuple[str, str]] = (
@@ -2063,7 +2057,7 @@ class RetryPolicy:
                 ):
                     framing_ov = Framing.WIDE
                 elif (
-                    "silhouette" in blob_lower
+                    DefectTag.SILHOUETTE_POLARITY in failed_tags
                     and staging.face_visibility is not FaceVisibilityMode.SILHOUETTE
                 ):
                     face_ov = FaceVisibilityMode.SILHOUETTE
@@ -2075,7 +2069,7 @@ class RetryPolicy:
                 and face_ov is None
                 and not still_prose
             ):
-                if "silhouette" in blob_lower:
+                if DefectTag.SILHOUETTE_POLARITY in failed_tags:
                     still_prose = "Dark backlit silhouette with rim light only and unlit face."
                 elif issues or last_report is not None:
                     still_prose = (
@@ -2096,6 +2090,11 @@ class RetryPolicy:
         motion_prose: str | None = None
         restart_still = False
         restart_note: str | None = None
+        has_frame1_defect = any(
+            check.present_in_frame1 is True
+            or (check.present_in_frame1 is None and check.metrics.get("frame1_defect", 0.0) >= 0.5)
+            for check in actionable_failed
+        )
         if is_background_drift_failure(last_report):
             travel_ctx = f"{base_prose} {current_prose}"
             is_moving = prompts.has_camera_or_subject_travel(travel_ctx)
@@ -2104,9 +2103,10 @@ class RetryPolicy:
             motion_prose = prompts.strict_background_lock_for(travel_ctx)
         elif (
             can_restart_still
-            and "frame 1" in blob_lower
-            and any(
-                tok in blob_lower for tok in ("geometry", "plate", "perspective", "composition")
+            and has_frame1_defect
+            and (
+                bool(failed_tags & STRUCTURAL_DEFECT_TAGS)
+                or DefectTag.PLATE_MISMATCH in failed_tags
             )
         ):
             restart_still = True

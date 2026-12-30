@@ -1385,6 +1385,8 @@ def hand_crop_check(
         detail="; ".join(failures),
         fix_hint=fix_hint,
         metrics=metrics,
+        repair_scope="localized_inpaint",
+        defect_tags=[DefectTag.ANATOMY_HAND],
     )
 
 

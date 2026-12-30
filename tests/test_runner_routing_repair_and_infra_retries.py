@@ -636,15 +636,15 @@ def test_repair_still_dedups_hints_strips_prefixes_and_avoids_negative_issue_pol
             "vision_spec",
             "Subject looks like a pasted cutout in a stiff front-facing pose.",
             "Integrate figure naturally in mid-action.",
-            [],
-            "structural_regenerate",
+            [DefectTag.POSE_MISMATCH],
+            None,
         ),
         (
             "vision_spec",
             "Character copied the reference sheet pose rather than walking.",
             None,
-            [],
-            "structural_regenerate",
+            [DefectTag.POSE_MISMATCH],
+            None,
         ),
         # 2. Wrong framing distance / camera elevation
         (

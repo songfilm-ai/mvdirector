@@ -2944,9 +2944,7 @@ class ShotRunner:
                     for c in attempt.qc.failed_checks
                     if not is_vision_unverified_check(c)
                     and not is_advisory_check(c)
-                    and (
-                        DefectTag.PROP_DUPLICATION in c.defect_tags or c.name == "vision_prop_drift"
-                    )
+                    and DefectTag.PROP_DUPLICATION in c.defect_tags
                 ]
                 if not prop_dup_checks:
                     continue

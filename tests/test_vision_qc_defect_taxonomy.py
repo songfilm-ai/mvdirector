@@ -248,7 +248,7 @@ def test_vision_checks_end_to_end_populates_taxonomy_and_drives_retry_routing() 
         issues=["Slight smudged texture on collar."],
         fix="Clean collar texture while keeping pose and framing.",
         defect_scope="localized",
-        defect_tags=[DefectTag.ANATOMY_POSE],
+        defect_tags=[DefectTag.ANATOMY_HAND],
     )
     checks_local = vision_checks(
         VisionJudge(_StubVisionLLM(verdict_local)),  # type: ignore[arg-type]
@@ -261,7 +261,7 @@ def test_vision_checks_end_to_end_populates_taxonomy_and_drives_retry_routing() 
     )
     art_chk = next(c for c in checks_local if c.name == "vision_artifacts")
     assert art_chk.repair_scope == "localized_inpaint"
-    assert art_chk.defect_tags == [DefectTag.ANATOMY_POSE]
+    assert art_chk.defect_tags == [DefectTag.ANATOMY_HAND]
     local_state = AssetState(
         attempts=[
             Attempt(
@@ -585,3 +585,281 @@ def test_advisory_checks_never_trigger_unbind_drop_plate_or_grade_salvage_bypass
     )
     assert time.perf_counter() - t0 < 0.5
     assert hostile_verdict.defect_tags == [DefectTag.CAMERA_ANGLE]
+
+
+def test_blind_peer_review_regressions_model_limit_prop_drift_pose_hand_and_calibrate() -> None:
+    """Regressions for SF-114 blind peer review findings (Blockers 1-2, Majors 3-5, Minors 7-9)."""
+    from unittest.mock import MagicMock
+
+    from mvdirector import calibrate
+    from mvdirector.config import ProjectConfig
+    from mvdirector.generation.runner import RunBudget, ShotRunner
+    from mvdirector.project import Project
+    from mvdirector.qc import common as qc_common
+    from mvdirector.qc import vision as qc_vision
+    from mvdirector.qc.hands import HandBox
+    from mvdirector.qc.vision import HandCropVerdict
+
+    # 1. detect_model_limit does NOT early-abort on 2 consecutive FRAMING, PLATE_MISMATCH, or
+    #    ANATOMY_HAND failures (only true persistent model limits abort early).
+    for non_abort_tag in (DefectTag.FRAMING, DefectTag.PLATE_MISMATCH, DefectTag.ANATOMY_HAND):
+        qc = QCReport(
+            passed=False,
+            score=0.40,
+            checks=[
+                CheckResult(
+                    name="vision_spec",
+                    status=CheckStatus.FAILED,
+                    hard=True,
+                    score=0.40,
+                    defect_tags=[non_abort_tag],
+                )
+            ],
+        )
+        st = AssetState(
+            attempts=[
+                Attempt(number=1, strategy=RetryStrategy.INITIAL, seed=1, prompt="p", qc=qc),
+                Attempt(number=2, strategy=RetryStrategy.NEW_SEED, seed=2, prompt="p", qc=qc),
+            ]
+        )
+        assert classify_model_limit_failure(qc) is None
+        assert detect_model_limit(st) is None
+
+    # 2. Hard vision_prop_drift MUST NOT auto-unbind the hero prop reference (neither in runner
+    #    nor in RetryPolicy deterministic fallback); only PROP_DUPLICATION unbinds it.
+    manifest, shot = _make_manifest(
+        props=[
+            PropDesign(
+                id="brass_lantern",
+                name="Brass Lantern",
+                description="Aged brass lantern",
+                plate="assets/props/lantern.png",
+            ),
+            PropDesign(
+                id="violin",
+                name="Violin",
+                description="Spruce violin",
+                plate="assets/props/violin.png",
+            ),
+        ]
+    )
+    hard_drift = prop_drift_check(manifest, shot, ["Brass Lantern"], hard=True)
+    assert hard_drift is not None
+    drift_rep = QCReport(passed=False, score=0.4, checks=[hard_drift])
+    shot.still.attempts = [
+        Attempt(number=1, strategy=RetryStrategy.INITIAL, seed=1, prompt="p", qc=drift_rep),
+        Attempt(number=2, strategy=RetryStrategy.NEW_SEED, seed=2, prompt="p", qc=drift_rep),
+    ]
+    runner = ShotRunner(
+        project=Project(root=MagicMock(), config=ProjectConfig()),
+        manifest=manifest,
+        comfy=MagicMock(),
+        gates=MagicMock(),
+        policy=MagicMock(),
+        templates={},
+        budget=RunBudget(limit=10),
+    )
+    assert runner._suppressed_prop_ids_from_prior_failures(shot) == set()
+    policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=5, llm=None)
+    det = policy._propose_retry_action(shot, AssetKind.STILL, shot.still, manifest=manifest)
+    assert det.unbind_props == []
+
+    # Contrast: 2 PROP_DUPLICATION failures naming Brass Lantern suppress ONLY Brass Lantern.
+    dup_rep = QCReport(
+        passed=False,
+        score=0.35,
+        checks=[
+            CheckResult(
+                name="vision_spec",
+                status=CheckStatus.FAILED,
+                hard=True,
+                score=0.35,
+                detail="Duplicate Brass Lantern appears on the shelf.",
+                defect_tags=[DefectTag.PROP_DUPLICATION],
+            )
+        ],
+    )
+    shot.still.attempts = [
+        Attempt(number=1, strategy=RetryStrategy.INITIAL, seed=1, prompt="p", qc=dup_rep),
+        Attempt(number=2, strategy=RetryStrategy.NEW_SEED, seed=2, prompt="p", qc=dup_rep),
+    ]
+    assert runner._suppressed_prop_ids_from_prior_failures(shot) == {"brass_lantern"}
+
+    # 3. POSE_MISMATCH blocks can_repair_still even with localized_inpaint; ANATOMY_HAND allows it.
+    pose_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="a1.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.45,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.45,
+                            detail="Stiff front-facing cutout pose.",
+                            repair_scope="localized_inpaint",
+                            defect_tags=[DefectTag.POSE_MISMATCH],
+                        )
+                    ],
+                ),
+            )
+        ]
+    )
+    assert policy.can_repair_still(pose_state) is False
+
+    hand_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="a1.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.45,
+                    checks=[
+                        CheckResult(
+                            name="vision_artifacts",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.45,
+                            detail="Extra finger on left hand.",
+                            repair_scope="localized_inpaint",
+                            defect_tags=[DefectTag.ANATOMY_HAND],
+                        )
+                    ],
+                ),
+            )
+        ]
+    )
+    assert policy.can_repair_still(hand_state) is True
+
+    # 4. Bare score-only failure with no fix_hint still blocks can_repair_still even if tagged.
+    score_only_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="a1.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.55,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.55,
+                            detail="vision_spec score 0.55 below threshold 0.70",
+                            fix_hint=None,
+                            defect_tags=[DefectTag.ANATOMY_HAND],
+                        )
+                    ],
+                ),
+            )
+        ]
+    )
+    assert policy.can_repair_still(score_only_state) is False
+
+    # 5. hand_crop_check emits DefectTag.ANATOMY_HAND and repair_scope='localized_inpaint'.
+    class _HandJudge:
+        disabled_reason = None
+
+        def judge_hand_crops(self, crops: list[Any], *, stylized: bool = False) -> list[Any]:
+            del crops, stylized
+            return [
+                HandCropVerdict(
+                    hand_visible=True,
+                    passed=False,
+                    score=0.25,
+                    thumb_and_fingers_valid=False,
+                    nails_and_knuckles_valid=True,
+                    natural_grip=True,
+                    issue="fused index and middle finger",
+                    fix="Render five clean separated fingers.",
+                )
+            ]
+
+    hand_chk = qc_common.hand_crop_check(
+        _HandJudge(),  # type: ignore[arg-type]
+        np.zeros((128, 128, 3), dtype=np.uint8),
+        [HandBox(x1=10, y1=10, x2=80, y2=80, source="test")],
+        hard=True,
+    )
+    assert hand_chk.status is CheckStatus.FAILED
+    assert hand_chk.defect_tags == [DefectTag.ANATOMY_HAND]
+    assert hand_chk.repair_scope == "localized_inpaint"
+
+    # 6. Both _SYSTEM and _BLIND_AUDITOR_SYSTEM define every DefectTag concisely.
+    for prompt_tpl in (qc_vision._SYSTEM, qc_vision._BLIND_AUDITOR_SYSTEM):
+        for tag in DefectTag:
+            assert f"{tag.value} (" in prompt_tpl
+
+    # 7. VisionVerdict bridges canonical repair_scope / present_in_frame1 aliases cleanly.
+    canonical_v = VisionVerdict.model_validate(
+        {
+            "spec_match": 0.3,
+            "artifact_free": 0.8,
+            "repair_scope": "structural_regenerate",
+            "present_in_frame1": True,
+        }
+    )
+    assert canonical_v.defect_scope == "structural"
+    assert canonical_v.frame1_defect is True
+
+    # 8. Deterministic fallback uses structured SILHOUETTE_POLARITY & present_in_frame1 (no prose).
+    sil_rep = QCReport(
+        passed=False,
+        score=0.3,
+        checks=[
+            CheckResult(
+                name="vision_spec",
+                status=CheckStatus.FAILED,
+                hard=True,
+                detail="Subject face is lit directly.",
+                defect_tags=[DefectTag.SILHOUETTE_POLARITY],
+            )
+        ],
+    )
+    shot.still.attempts = [
+        Attempt(number=1, strategy=RetryStrategy.INITIAL, seed=1, prompt="p", qc=sil_rep)
+    ]
+    sil_action = policy._propose_retry_action(shot, AssetKind.STILL, shot.still, manifest=manifest)
+    assert sil_action.face_visibility is not None
+    assert sil_action.face_visibility.value == "silhouette"
+
+    f1_plate_rep = QCReport(
+        passed=False,
+        score=0.3,
+        checks=[
+            CheckResult(
+                name="vision_spec",
+                status=CheckStatus.FAILED,
+                hard=True,
+                detail="Opening layout clashes with action.",
+                present_in_frame1=True,
+                defect_tags=[DefectTag.PLATE_MISMATCH],
+            )
+        ],
+    )
+    shot.video.attempts = [
+        Attempt(number=1, strategy=RetryStrategy.INITIAL, seed=1, prompt="m", qc=f1_plate_rep)
+    ]
+    vid_action = policy._propose_retry_action(
+        shot, AssetKind.VIDEO, shot.video, manifest=manifest, can_restart_still=True
+    )
+    assert vid_action.restart_still is True
+
+    # 9. calibrate._IGNORED_METRICS includes conditioning_defect and background_drift.
+    assert "conditioning_defect" in calibrate._IGNORED_METRICS
+    assert "background_drift" in calibrate._IGNORED_METRICS

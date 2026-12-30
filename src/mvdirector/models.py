@@ -1629,7 +1629,8 @@ class DefectTag(str, Enum):
     PROP_GEOMETRY_SCALE = "prop_geometry_scale"
     PLATE_MISMATCH = "plate_mismatch"
     CAMERA_DRIFT = "camera_drift"
-    ANATOMY_POSE = "anatomy_pose"
+    ANATOMY_HAND = "anatomy_hand"
+    POSE_MISMATCH = "pose_mismatch"
     LIPSYNC_TRACKING = "lipsync_tracking"
     TEXT_ARTIFACT = "text_artifact"
     OPTICAL_REFLECTION = "optical_reflection"
@@ -1649,6 +1650,7 @@ STRUCTURAL_DEFECT_TAGS: frozenset[DefectTag] = frozenset(
         DefectTag.SUBJECT_COUNT,
         DefectTag.PLATE_MISMATCH,
         DefectTag.OPTICAL_REFLECTION,
+        DefectTag.POSE_MISMATCH,
     }
 )
 
