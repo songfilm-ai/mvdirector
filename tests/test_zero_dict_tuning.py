@@ -261,19 +261,22 @@ def test_same_gender_duets_and_call_and_response_respect_two_singer_and_acoustic
 
 
 def test_zero_dictionary_parsers_stay_linear_time_under_adversarial_whitespace() -> None:
+    # Budgets are generous on purpose: the linear parsers finish in ~0.1 s locally, while a
+    # quadratic regression on these 100 KB+ inputs takes minutes. Tight wall-clock limits
+    # failed on loaded shared CI runners without any regression.
     huge_style = ("baritone " + " " * 50_000 + "guitar, " + "french " + " " * 50_000 + "horn ") * 2
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     tuning.profile_track(lyrics_text="[Verse 1]\nHello world\n", style_text=huge_style)
-    assert (time.monotonic() - t0) < 0.25
+    assert (time.perf_counter() - t0) < 3.0
 
     # Section-tag ReDoS regression check (previously quadratic on "[Chorus   ...   x]")
     huge_tag = "Chorus" + (" " * 50_000) + "x"
-    t1 = time.monotonic()
+    t1 = time.perf_counter()
     assert tuning._is_vocal_group_section_tag(huge_tag) is False
-    assert (time.monotonic() - t1) < 0.05
+    assert (time.perf_counter() - t1) < 1.0
 
     # Repeated parenthesized language payload must stay strictly O(n) (no slice DoS).
     huge_paren_lang = ("a " * 6_000) + ("(french) " * 6_000)
-    t2 = time.monotonic()
+    t2 = time.perf_counter()
     assert tuning._has_contextual_language_cue(huge_paren_lang, "french") is False
-    assert (time.monotonic() - t2) < 0.05
+    assert (time.perf_counter() - t2) < 1.0
