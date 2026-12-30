@@ -214,8 +214,10 @@ Hard ShotSpec rules:
    ONLY to reserve a blank display/mirror/sign for planar replacement (never with diegetic_text or
    mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for multi-cast,
    forward-only prop_states {prop: state}, prop_placements {prop: carried|mounted|resting} held
-   steady across same-set shots unless moved, leave smile_intended null unless a vocal shot intends
-   a visible smile (true) or a suppressed one (false), and write visual descriptions in English.
+   steady across same-set shots unless moved, list distinct physical hero objects in focal_objects
+   (omit characters, wardrobe, architecture, lighting), leave smile_intended null unless a vocal
+   shot intends a visible smile (true) or a suppressed one (false), and write visual descriptions
+   in English.
 8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
    framing, mouth, and hazard checks.
 9. Instrument Grounding: align visible performance with present_stems/absent_stems — never show
@@ -237,7 +239,9 @@ the camera through narrow doorways/archways, and keep shot mood aligned with the
 emotion. Set composited_surface ("screen", "mirror", or "sign") ONLY when reserving a prominent
 display, mirror, or sign cleanly blank for planar replacement (leave null otherwise). Honor
 present_stems/absent_stems: forbid active drumming or band performance when those stems are absent,
-and align percussion peaks with active drums. Fill motion_facts truthfully for the prose you wrote.
+and align percussion peaks with active drums. List distinct physical hero objects in focal_objects
+(omit characters, wardrobe, architecture, lighting) and fill motion_facts truthfully for the prose
+you wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (

@@ -837,6 +837,13 @@ class ShotCreative(_Reply):
     mirror_staging: bool = False
     composited_surface: Literal["screen", "mirror", "sign"] | None = None
     props: list[str] = Field(default_factory=list)
+    focal_objects: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Distinct physical hero objects or props visible in this shot (omit characters, "
+            "wardrobe, lighting, camera terms, and set architecture)."
+        ),
+    )
     camera_angle: CameraAnglePreset | None = None
     camera_side: Literal["", "left", "center", "right"] = ""
     look_direction: Literal["", "screen_left", "screen_right", "camera"] = ""
@@ -924,6 +931,27 @@ class ShotCreative(_Reply):
     @classmethod
     def _tolerate_prompt_labels(cls, value: object) -> object:
         return value if isinstance(value, dict) else None
+
+    @field_validator("focal_objects", mode="before")
+    @classmethod
+    def _coerce_focal_objects(cls, value: object) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            norm = sanitize_prompt_text(item, max_chars=60)
+            if not norm:
+                continue
+            key = norm.casefold()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(norm)
+                if len(cleaned) >= 8:
+                    break
+        return cleaned
 
     @field_validator("anchor_line", "visual_setup", mode="before")
     @classmethod
@@ -4762,6 +4790,7 @@ def _build_static_insert_companion(
             companion.spec.motion_action if companion.spec else companion.motion_prompt
         )
         b_props = list(companion.spec.prop_focus) if companion.spec else []
+        b_focal_objects = list(companion.spec.focal_objects) if companion.spec else []
         companion.camera_side, companion.spec = comp_side, ShotSpec()
         update_shot_spec(
             companion,
@@ -4773,6 +4802,7 @@ def _build_static_insert_companion(
             still_scene=b_still,
             motion_action=b_motion,
             prop_focus=b_props,
+            focal_objects=b_focal_objects,
             is_tight_insert=False,
         )
         return companion
@@ -11202,6 +11232,22 @@ def _apply_creative(
         allow_multicut and creative.allow_cuts and shot.composited_surface is None
     )
     shot.props = _resolve_props(bible, creative.props, shot.id)
+    unresolved_props = [
+        cleaned
+        for raw in creative.props
+        if isinstance(raw, str)
+        and (cleaned := sanitize_prompt_text(raw.replace("_", " "), max_chars=60))
+        and bible.find_prop(raw) is None
+    ]
+    effective_focal_objects: list[str] = []
+    seen_focal: set[str] = set()
+    for obj in (*creative.focal_objects, *unresolved_props):
+        key = obj.casefold()
+        if key not in seen_focal:
+            seen_focal.add(key)
+            effective_focal_objects.append(obj)
+            if len(effective_focal_objects) >= 8:
+                break
     shot.prop_states = _resolve_prop_states(bible, creative.prop_states, shot.props, shot.id)
     shot.prop_placements = _resolve_prop_placements(
         bible, creative.prop_placements, shot.props, is_broll=(shot.type is ShotType.BROLL)
@@ -11318,6 +11364,7 @@ def _apply_creative(
         is_tight_insert=is_tight_insert,
         background_crowd_receding=background_crowd_receding,
         mirror_staging=effective_mirror_staging,
+        focal_objects=effective_focal_objects,
     )
     if reported_facts is not None and shot.spec is not None:
         # Stamp against the stored (validated) prose so the fingerprint matches exactly.
@@ -11808,6 +11855,7 @@ def apply_rule_based_cutaway(
             still_scene=scene_body[0].upper() + scene_body[1:],
             motion_action=_clean_spec_motion_action(motion_raw),
             prop_focus=[prop.id],
+            focal_objects=[prop.name],
             is_tight_insert=(cutaway_framing is Framing.CLOSE_UP),
         )
         return
@@ -11878,6 +11926,7 @@ def apply_rule_based_cutaway(
         still_scene=scene_body[0].upper() + scene_body[1:],
         motion_action=_clean_spec_motion_action(motion_raw),
         prop_focus=[],
+        focal_objects=[],
         is_tight_insert=(cutaway_framing is Framing.CLOSE_UP),
     )
 

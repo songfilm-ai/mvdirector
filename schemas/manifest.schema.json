@@ -3060,6 +3060,14 @@
           "title": "Prop Focus",
           "type": "array"
         },
+        "focal_objects": {
+          "description": "Optional list of distinct physical hero objects or props prominently visible in this shot (used for preflight reference-coverage linting without prose stopword dictionaries).",
+          "items": {
+            "type": "string"
+          },
+          "title": "Focal Objects",
+          "type": "array"
+        },
         "atmosphere_cue": {
           "default": "",
           "description": "Optional single-clause environmental atmosphere accent.",

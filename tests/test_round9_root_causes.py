@@ -20,6 +20,7 @@ from mvdirector.models import (
     Manifest,
     SetDesign,
     Shot,
+    ShotSpec,
     ShotType,
     VisualBible,
     WardrobeState,
@@ -77,7 +78,13 @@ def _shot(
     motion_prompt: str = "",
     shot_type: ShotType = ShotType.PERFORMANCE,
     framing: Framing = Framing.MEDIUM,
+    focal_objects: list[str] | None = None,
 ) -> Shot:
+    spec = (
+        ShotSpec(still_scene=still_prompt, focal_objects=list(focal_objects))
+        if focal_objects is not None
+        else None
+    )
     return Shot(
         id=f"s{idx:03d}",
         index=idx,
@@ -96,6 +103,7 @@ def _shot(
         num_frames=72,
         still_prompt=still_prompt,
         motion_prompt=motion_prompt,
+        spec=spec,
     )
 
 
@@ -223,26 +231,25 @@ def test_preflight_still_detects_real_recurring_undeclared_props() -> None:
             1,
             section="Verse 1",
             still_prompt="The Singer holds a vintage cassette player by the sunlit window.",
+            focal_objects=["vintage cassette player"],
         ),
         _shot(
             2,
             section="Chorus",
             still_prompt="Close-up of the vintage cassette player spinning on a bench.",
+            focal_objects=["vintage cassette player"],
         ),
         _shot(
             3,
             section="Bridge",
             still_prompt="She presses play on the vintage cassette player as dusk settles.",
+            focal_objects=["vintage cassette player"],
         ),
     ]
 
     for target in (manifest, manifest.model_dump(mode="json")):
         undeclared = {f.noun for f in lint_reference_coverage(target) if not f.declared}
-        assert (
-            "cassette player" in undeclared
-            or "vintage cassette" in undeclared
-            or "player" in undeclared
-        )
+        assert "vintage cassette player" in undeclared
 
 
 def test_preflight_dict_adapter_handles_malformed_non_string_set_dressing_and_wardrobe() -> None:

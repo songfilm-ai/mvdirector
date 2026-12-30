@@ -15,7 +15,7 @@ from mvdirector.audio.lyrics import (
     apply_section_marker_overrides_with_report,
 )
 from mvdirector.config import MusicConfig, ProjectConfig, SectionMarkerOverride
-from mvdirector.generation.preflight import _extract_noun_candidates, lint_reference_coverage
+from mvdirector.generation.preflight import lint_reference_coverage
 from mvdirector.generation.runner import ShotRunner
 from mvdirector.models import (
     AssetKind,
@@ -25,6 +25,7 @@ from mvdirector.models import (
     LyricLine,
     Manifest,
     Shot,
+    ShotSpec,
     ShotType,
     VisualBible,
     dedupe_exclusions,
@@ -611,43 +612,64 @@ class TestCompoundExclusionDeduplication:
 
 
 class TestPropCoverageFiltering:
-    """B15: common numbers, gestures, participles, roles, and abstract words are not hero props."""
+    """B15/SF-117: structured focal_objects lint ignores prose noise and keeps polysemous props."""
 
-    def test_non_prop_tokens_excluded_while_real_props_kept(self):
-        text = (
-            "The three singers with a wide grin raise a fist at the ready, "
-            "a word thrown by the mentor while holding a brass lantern and a vintage megaphone."
-        )
-        cands, _, loose = _extract_noun_candidates(text)
-        all_tokens = cands | loose
-        for noise in ("three", "grin", "fist", "ready", "word", "thrown", "mentor"):
-            assert noise not in all_tokens
-        assert "lantern" in all_tokens or "brass lantern" in all_tokens
-        assert "megaphone" in all_tokens or "vintage megaphone" in all_tokens
-
-    def test_polysemous_physical_prop_nouns_not_filtered_as_stopwords(self):
-        text = (
-            "She holds a handwritten note beside a gold band, a brass hook, "
-            "a plaster cast, a lamp shade, a camera flash, a chess piece, "
-            "a record player, a golden coach, and a silver quarter."
-        )
-        cands, _, loose = _extract_noun_candidates(text)
-        all_tokens = cands | loose
-        for prop_head in (
-            "note",
-            "band",
-            "hook",
-            "cast",
-            "shade",
-            "flash",
-            "piece",
-            "player",
-            "coach",
-            "quarter",
-        ):
-            assert any(tok == prop_head or tok.endswith(f" {prop_head}") for tok in all_tokens), (
-                f"expected physical prop {prop_head!r} in {sorted(all_tokens)}"
+    def test_polysemous_physical_props_flagged_via_focal_objects_without_prose_noise(self):
+        polysemous_props = [
+            "handwritten note",
+            "gold band",
+            "brass hook",
+            "plaster cast",
+            "lamp shade",
+            "camera flash",
+            "chess piece",
+            "record player",
+        ]
+        shots = [
+            Shot(
+                id=f"s{i:03d}",
+                index=i,
+                type=ShotType.PERFORMANCE,
+                framing=Framing.MEDIUM,
+                start=i * 3.0,
+                end=(i + 1) * 3.0,
+                num_frames=73,
+                audio_slice=AudioSlice(
+                    path=f"assets/audio/s{i:03d}.wav",
+                    start=i * 3.0,
+                    end=(i + 1) * 3.0,
+                    head_handle=0.0,
+                ),
+                setting="alley",
+                section=["Intro", "Verse 1", "Chorus 1", "Outro"][i],
+                still_prompt=(
+                    "The three vocalists with a grin raise a fist at the ready, "
+                    "a word thrown to the mentor beside a brass lantern."
+                ),
+                spec=ShotSpec(
+                    still_scene=(
+                        "The three vocalists with a grin raise a fist at the ready, "
+                        "a word thrown to the mentor beside a brass lantern."
+                    ),
+                    focal_objects=polysemous_props,
+                ),
             )
+            for i in range(4)
+        ]
+        manifest = Manifest(
+            title="test",
+            fps=24,
+            duration=12.0,
+            visual_bible=VisualBible(style="gritty night"),
+            characters={"lead": Character(name="Lead", appearance="singer")},
+            shots=shots,
+        )
+        findings = lint_reference_coverage(manifest, min_shots=3)
+        nouns = {f.noun for f in findings}
+        for noise in ("three", "grin", "fist", "ready", "word", "thrown", "mentor"):
+            assert noise not in nouns
+        for expected in polysemous_props:
+            assert expected in nouns
 
     def test_lint_reference_coverage_ignores_non_prop_noise(self):
         shots = [
@@ -670,6 +692,13 @@ class TestPropCoverageFiltering:
                 still_prompt=(
                     "The three vocalists with a grin raise a fist at the ready, "
                     "a word thrown to the mentor beside a brass lantern."
+                ),
+                spec=ShotSpec(
+                    still_scene=(
+                        "The three vocalists with a grin raise a fist at the ready, "
+                        "a word thrown to the mentor beside a brass lantern."
+                    ),
+                    focal_objects=["brass lantern"],
                 ),
             )
             for i in range(4)

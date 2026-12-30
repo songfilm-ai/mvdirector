@@ -23,6 +23,7 @@ from mvdirector.models import (
     ReferenceSet,
     SetDesign,
     Shot,
+    ShotSpec,
     ShotType,
     VisualBible,
 )
@@ -36,7 +37,13 @@ def _shot(
     motion_prompt: str = "",
     setting: str = "",
     props: list[str] | None = None,
+    focal_objects: list[str] | None = None,
 ) -> Shot:
+    spec = (
+        ShotSpec(still_scene=still_prompt, focal_objects=list(focal_objects))
+        if focal_objects is not None
+        else None
+    )
     return Shot(
         id=f"s{index:03d}",
         index=index - 1,
@@ -48,6 +55,7 @@ def _shot(
         props=props or [],
         still_prompt=still_prompt,
         motion_prompt=motion_prompt,
+        spec=spec,
         audio_slice=AudioSlice(
             path="a.wav",
             start=float((index - 1) * 4),
@@ -64,16 +72,30 @@ def test_lint_flags_recurring_undeclared_prop_across_three_shots_and_singularize
         duration=16.0,
         fps=24,
         shots=[
-            _shot(1, section="Verse 1", still_prompt="Close-up of a brass lantern on wet stone."),
             _shot(
-                2, section="Verse 1", still_prompt="The brass lantern swings gently in the wind."
+                1,
+                section="Verse 1",
+                still_prompt="Close-up of a brass lantern on wet stone.",
+                focal_objects=["a brass lantern", "lantern"],
+            ),
+            _shot(
+                2,
+                section="Verse 1",
+                still_prompt="The brass lantern swings gently in the wind.",
+                focal_objects=["the brass lantern", "lantern"],
             ),
             _shot(
                 3,
                 section="Verse 1",
                 still_prompt="Several brass lanterns glow beside the iron gate.",
+                focal_objects=["brass lanterns", "lanterns"],
             ),
-            _shot(4, section="Verse 1", still_prompt="A single violin rests in shadow."),
+            _shot(
+                4,
+                section="Verse 1",
+                still_prompt="A single violin rests in shadow.",
+                focal_objects=["violin"],
+            ),
         ],
     )
     findings = lint_reference_coverage(manifest, undeclared_min_sections=1)
@@ -100,8 +122,18 @@ def test_lint_flags_recurring_noun_across_two_sections_and_classifies_sets() -> 
         duration=8.0,
         fps=24,
         shots=[
-            _shot(1, section="Intro", still_prompt="Wide view inside the gothic cathedral."),
-            _shot(2, section="Chorus", still_prompt="Light pours across the cathedral arches."),
+            _shot(
+                1,
+                section="Intro",
+                setting="cathedral",
+                still_prompt="Wide view inside the gothic cathedral.",
+            ),
+            _shot(
+                2,
+                section="Chorus",
+                setting="cathedral",
+                still_prompt="Light pours across the cathedral arches.",
+            ),
         ],
     )
     findings = lint_reference_coverage(manifest, undeclared_min_shots=2, undeclared_min_sections=2)
@@ -211,11 +243,17 @@ def test_lint_accepts_raw_mapping_inputs_and_validates_thresholds() -> None:
     raw_manifest = {
         "visual_bible": {"settings": [], "props": []},
         "shots": [
-            {"id": "s1", "section": "Verse", "description": "A cracked hourglass sits on oak."},
+            {
+                "id": "s1",
+                "section": "Verse",
+                "description": "A cracked hourglass sits on oak.",
+                "spec": {"focal_objects": ["hourglass"]},
+            },
             {
                 "id": "s2",
                 "section": "Chorus",
                 "continuity_note": "Sand falls inside the hourglass.",
+                "focal_objects": ["the hourglass"],
             },
         ],
     }
@@ -241,9 +279,24 @@ def test_api_lint_assets_and_cli_assets_lint(project) -> None:
         duration=12.0,
         fps=24,
         shots=[
-            _shot(1, section="Verse 1", still_prompt="A glowing compass spins on the desk."),
-            _shot(2, section="Chorus", still_prompt="Close-up of the compass needle."),
-            _shot(3, section="Outro", still_prompt="The compass rests in snow."),
+            _shot(
+                1,
+                section="Verse 1",
+                still_prompt="A glowing compass spins on the desk.",
+                focal_objects=["compass"],
+            ),
+            _shot(
+                2,
+                section="Chorus",
+                still_prompt="Close-up of the compass needle.",
+                focal_objects=["compass"],
+            ),
+            _shot(
+                3,
+                section="Outro",
+                still_prompt="The compass rests in snow.",
+                focal_objects=["compass"],
+            ),
         ],
     )
     project.save_manifest(manifest)
@@ -363,7 +416,7 @@ def test_lint_alias_matching_uses_whole_tokens_not_substrings() -> None:
     assert by_noun["Pocket Watch"].shot_ids == ["s001", "s002"]
 
 
-def test_lint_chunk_re_skips_articles_after_prepositions_and_detects_three_letter_props() -> None:
+def test_lint_normalizes_articles_and_detects_short_focal_objects() -> None:
     manifest = Manifest(
         title="t",
         duration=24.0,
@@ -373,31 +426,37 @@ def test_lint_chunk_re_skips_articles_after_prepositions_and_detects_three_lette
                 1,
                 section="Verse 1",
                 still_prompt="Aria holds a brass compass in dim red light.",
+                focal_objects=["a brass compass", "compass"],
             ),
             _shot(
                 2,
                 section="Verse 1",
                 still_prompt="Close-up of the brass compass in low fog.",
+                focal_objects=["the brass compass", "compass"],
             ),
             _shot(
                 3,
                 section="Verse 1",
                 still_prompt="The brass compass spins under open sky.",
+                focal_objects=["brass compass", "compass"],
             ),
             _shot(
                 4,
                 section="Verse 1",
                 still_prompt="Slow pan to a tarnished key beside a hat and map.",
+                focal_objects=["key", "hat", "map", "lp"],
             ),
             _shot(
                 5,
                 section="Verse 1",
                 still_prompt="Her eye tracks the key near the folded map and hat.",
+                focal_objects=["the key", "a map", "hat", "lp"],
             ),
             _shot(
                 6,
                 section="Verse 1",
                 still_prompt="Cut to the brass key resting on a crumpled map and hat.",
+                focal_objects=["key", "map", "hat", "lp"],
             ),
         ],
     )
@@ -405,17 +464,13 @@ def test_lint_chunk_re_skips_articles_after_prepositions_and_detects_three_lette
     assert "brass compass" in by_noun
     assert by_noun["brass compass"].count == 3
     assert "compass" not in by_noun
-    assert {"key", "hat", "map"}.issubset(by_noun)
+    assert {"key", "hat", "map", "lp"}.issubset(by_noun)
     for noise in ("pan", "eye", "sky", "red", "dim", "low", "cut"):
         assert noise not in by_noun
 
 
 def test_lint_does_not_flag_verbs_and_camera_directions_as_props() -> None:
-    """Regression: every recurring content word used to become a prop finding.
-
-    On real 50-150 shot manifests the bare-token pass reported ~140 findings per project,
-    led by words like "forward", "remain" and "maintain".
-    """
+    """Structured focal_objects lint never flags recurring verbs or camera directions from prose."""
     prompts = [
         "The camera remains fixed as she leans forward into the light.",
         "The camera maintains a steady push forward while the lantern swings gently.",
@@ -423,19 +478,24 @@ def test_lint_does_not_flag_verbs_and_camera_directions_as_props() -> None:
         "Slow push forward at eye-level, the camera holds as the lantern sways.",
     ]
     sections = ["Verse 1", "Chorus", "Verse 2", "Bridge"]
+    focal_by_shot = [[], ["lantern"], ["lantern"], ["lantern"]]
     manifest = Manifest(
         title="t",
         duration=16.0,
         fps=24,
         shots=[
-            _shot(i + 1, section=sections[i], still_prompt=text) for i, text in enumerate(prompts)
+            _shot(
+                i + 1,
+                section=sections[i],
+                still_prompt=text,
+                focal_objects=focal_by_shot[i],
+            )
+            for i, text in enumerate(prompts)
         ],
     )
     nouns = {f.noun for f in lint_reference_coverage(manifest)}
     for noise in ("forward", "remain", "maintain", "swing", "walk", "push", "eye-level"):
         assert noise not in nouns
-    # The lantern is established as a noun once ("beside a brass lantern."), so its other,
-    # verb-adjacent mentions still count toward the recurrence threshold.
     assert "lantern" in nouns
 
 
@@ -448,12 +508,26 @@ def test_cli_lint_tells_you_to_declare_undeclared_entities_before_generating(pro
         visual_bible=VisualBible(settings=[SetDesign(name="Neon Alley", description="wet alley")]),
         shots=[
             _shot(
-                1, section="Verse 1", still_prompt="A compass on the desk.", setting="Neon Alley"
+                1,
+                section="Verse 1",
+                still_prompt="A compass on the desk.",
+                setting="Neon Alley",
+                focal_objects=["compass"],
             ),
             _shot(
-                2, section="Chorus", still_prompt="Close-up of the compass.", setting="Neon Alley"
+                2,
+                section="Chorus",
+                still_prompt="Close-up of the compass.",
+                setting="Neon Alley",
+                focal_objects=["compass"],
             ),
-            _shot(3, section="Outro", still_prompt="She holds the compass.", setting="Neon Alley"),
+            _shot(
+                3,
+                section="Outro",
+                still_prompt="She holds the compass.",
+                setting="Neon Alley",
+                focal_objects=["compass"],
+            ),
         ],
     )
     project.save_manifest(manifest)
@@ -468,7 +542,7 @@ def test_cli_lint_tells_you_to_declare_undeclared_entities_before_generating(pro
 
 
 def test_undeclared_nouns_need_three_shots_across_three_sections_by_default() -> None:
-    """Undeclared words are guesses, so they must recur more than declared entities."""
+    """Undeclared objects must recur across 3+ shots and 3+ sections by default."""
 
     def manifest_for(sections: list[str]) -> Manifest:
         return Manifest(
@@ -477,7 +551,12 @@ def test_undeclared_nouns_need_three_shots_across_three_sections_by_default() ->
             fps=24,
             visual_bible=VisualBible(props=[PropDesign(id="mask", name="Mask", description="")]),
             shots=[
-                _shot(i + 1, section=sec, still_prompt="She lifts the mask beside a lantern.")
+                _shot(
+                    i + 1,
+                    section=sec,
+                    still_prompt="She lifts the mask beside a lantern.",
+                    focal_objects=["lantern"],
+                )
                 for i, sec in enumerate(sections)
             ],
         )
