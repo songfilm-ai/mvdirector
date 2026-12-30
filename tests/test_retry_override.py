@@ -28,6 +28,7 @@ from mvdirector.models import (
     Character,
     CheckResult,
     CheckStatus,
+    DefectTag,
     FaceVisibilityMode,
     Framing,
     Manifest,
@@ -146,6 +147,7 @@ def _failed_qc(
     *,
     fix_hint: str | None = None,
     metrics: dict[str, float] | None = None,
+    defect_tags: list[DefectTag] | None = None,
 ) -> QCReport:
     return QCReport(
         passed=False,
@@ -159,6 +161,7 @@ def _failed_qc(
                 detail=detail,
                 fix_hint=fix_hint,
                 metrics=metrics or {},
+                defect_tags=defect_tags or [],
             )
         ],
     )
@@ -411,21 +414,30 @@ def test_asset_reset_and_reviewer_rejection_override_rules() -> None:
 
 
 @pytest.mark.parametrize(
-    ("kind", "detail"),
+    ("kind", "detail", "defect_tags"),
     [
-        (AssetKind.STILL, "Unwanted duplicate hero prop appears twice on the table."),
-        (AssetKind.STILL, "Location plate geometry contradicts the action direction."),
+        (
+            AssetKind.STILL,
+            "Unwanted duplicate hero prop appears twice on the table.",
+            [DefectTag.PROP_DUPLICATION],
+        ),
+        (
+            AssetKind.STILL,
+            "Location plate geometry contradicts the action direction.",
+            [DefectTag.PLATE_MISMATCH],
+        ),
         (
             AssetKind.VIDEO,
             "Camera pull-back morphed the architecture and revealed an extra figure.",
+            [DefectTag.CAMERA_DRIFT],
         ),
     ],
 )
 def test_conditioning_failures_preempt_repair_still_and_new_seed(
-    kind: AssetKind, detail: str
+    kind: AssetKind, detail: str, defect_tags: list[DefectTag]
 ) -> None:
     _, shot = _make_manifest(props=["prop_lantern"])
-    qc = _failed_qc("vision_spec", detail)
+    qc = _failed_qc("vision_spec", detail, defect_tags=defect_tags)
     assert is_conditioning_or_structural_failure(qc, kind) is True
 
     state = shot.asset(kind)

@@ -29,11 +29,15 @@ from mvdirector.errors import (
     LLMUnavailableError,
 )
 from mvdirector.models import (
+    CONDITIONING_DEFECT_TAGS,
+    STRUCTURAL_DEFECT_TAGS,
     AssetKind,
     CheckResult,
     CheckStatus,
+    DefectTag,
     Manifest,
     MirrorDefect,
+    RepairScope,
     Shot,
 )
 from mvdirector.qc.scoring import floor_passing_score, linear_score, skipped
@@ -920,6 +924,7 @@ def prop_drift_check(
             "scale relative to the performer and resting surface; change only its state."
         ),
         metrics={"prop_drift": float(len(drifted))},
+        defect_tags=[DefectTag.PROP_GEOMETRY_SCALE],
     )
 
 
@@ -978,6 +983,8 @@ def mirror_check(
         detail="Mirror physics: " + ", ".join(d.value.replace("_", " ") for d in active),
         fix_hint=MIRROR_RESTAGE_FIX,
         metrics=metrics,
+        repair_scope="structural_regenerate" if hard else None,
+        defect_tags=[DefectTag.OPTICAL_REFLECTION],
     )
 
 
@@ -1096,8 +1103,18 @@ def vision_checks(
         and kind is AssetKind.VIDEO
         and bool(getattr(verdict, "grade_only_mismatch", False))
     )
-    structural_defect = getattr(verdict, "defect_scope", None) == "structural"
+    raw_scope = getattr(verdict, "defect_scope", None)
+    raw_tags = list(getattr(verdict, "defect_tags", None) or [])
+    has_structural_tag = any(tag in STRUCTURAL_DEFECT_TAGS for tag in raw_tags)
+    has_conditioning_tag = any(tag in CONDITIONING_DEFECT_TAGS for tag in raw_tags)
+    structural_defect = raw_scope == "structural" or has_structural_tag
+    repair_scope: RepairScope | None = (
+        "structural_regenerate"
+        if structural_defect
+        else ("localized_inpaint" if raw_scope == "localized" else None)
+    )
     frame1_defect = kind is AssetKind.VIDEO and bool(getattr(verdict, "frame1_defect", False))
+    present_in_frame1: bool | None = frame1_defect if kind is AssetKind.VIDEO else None
     for name, value, is_hard, minimum in scored:
         if value is None:
             results.append(skipped(name, "no singer expected in this shot"))
@@ -1109,6 +1126,10 @@ def vision_checks(
             check_metrics.update(beat_metrics)
         if failed and structural_defect:
             check_metrics["structural_defect"] = 1.0
+        if failed and has_conditioning_tag:
+            check_metrics["conditioning_defect"] = 1.0
+        if failed and DefectTag.BACKGROUND_DRIFT in raw_tags:
+            check_metrics["background_drift"] = 1.0
         if failed and frame1_defect:
             check_metrics["frame1_defect"] = 1.0
         if failed and grade_only and name == "vision_spec":
@@ -1126,6 +1147,9 @@ def vision_checks(
                 detail=(issues or fallback_detail) if failed else (issues if soft_warning else ""),
                 fix_hint=(verdict.fix or None) if (failed or soft_warning) else None,
                 metrics=check_metrics,
+                repair_scope=repair_scope if failed else None,
+                defect_tags=list(raw_tags) if failed else [],
+                present_in_frame1=present_in_frame1 if failed else None,
             )
         )
     drift_result = prop_drift_check(
@@ -1206,6 +1230,7 @@ def trademark_check(
         detail="unrequested marks: " + "; ".join(remaining),
         fix_hint=("Keep every surface plain and unbranded, with clean unmarked frame corners."),
         metrics=metrics,
+        defect_tags=[DefectTag.TEXT_ARTIFACT],
     )
 
 

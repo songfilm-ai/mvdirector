@@ -29,6 +29,8 @@ from mvdirector.errors import ConfigError, LLMError, LLMUnavailableError, MVDErr
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.models import (
     BOTH_VOICES,
+    CONDITIONING_DEFECT_TAGS,
+    STRUCTURAL_DEFECT_TAGS,
     AssetKind,
     AssetState,
     AssetStatus,
@@ -36,6 +38,7 @@ from mvdirector.models import (
     CameraMove,
     CheckResult,
     CheckStatus,
+    DefectTag,
     FaceVisibilityMode,
     Framing,
     Manifest,
@@ -248,111 +251,47 @@ def is_content_refusal_error(error: str | None) -> bool:
     return bool(error and _CONTENT_REFUSAL_ERROR_RE.search(error))
 
 
-_MODEL_LIMIT_SPECS: tuple[tuple[str, re.Pattern[str], str, tuple[str, ...]], ...] = (
-    (
-        "optical_reflection",
-        re.compile(
-            r"\b(?:mirror|reflection|reflective\s+surface|glass\s+reflection|"
-            r"window\s+reflection|water\s+reflection)\b[^.;\n]{0,80}"
-            r"\b(?:mismatch|wrong|ghost|duplicat|inconsistent|pose|identity|does\s+not\s+match|"
-            r"contradict|incorrect|impossible)\b"
-            r"|\b(?:mismatch(?:ed|ing)?|incorrect|wrong)\s+(?:mirror|reflection)\b",
-            re.IGNORECASE,
-        ),
-        "The generator struggled to keep mirror or reflective surface physics consistent.",
-        ("try_alternate_angle", "simplify_constraint", "try_different_model"),
-    ),
-    (
-        "unwanted_micro_text",
-        re.compile(
-            r"\b(?:unwanted|forbidden|garbled|faux|gibberish|simulated|illegible)\s+"
-            r"(?:text|lettering|letters|words?|writing|cursive|typography|script|"
-            r"watermark|logo|emblem|caption|subtitle)s?\b"
-            r"|\b(?:text|lettering|letters|typography|watermark|logo|emblem|cursive|caption|"
-            r"subtitle)s?\s+(?:appeared|appears|visible|present|rendered|overlaid|on\s+(?:the|a))\b",
-            re.IGNORECASE,
-        ),
-        "The generator repeatedly rendered unwanted text, lettering, or marks in the scene.",
-        ("clean_text_region", "targeted_edit_pass", "try_different_model"),
-    ),
-    (
-        "extreme_camera_angle",
-        re.compile(
-            r"\b(?:overhead|top[\s-]+down|bird'?s[\s-]+eye|worm'?s[\s-]+eye|"
-            r"extreme\s+(?:high|low)[\s-]+angle|camera\s+(?:elevation|angle))\b"
-            r"[^.;\n]{0,80}\b(?:instead\s+of|rather\s+than|missing|wrong|flat|eye[\s-]?level|"
-            r"frontal|failed|contradict|not\s+achieved)\b"
-            r"|\beye[\s-]?level\b[^.;\n]{0,60}\binstead\s+of\b[^.;\n]{0,40}\b"
-            r"(?:overhead|top[\s-]+down|bird'?s[\s-]+eye|high|low)\b",
-            re.IGNORECASE,
-        ),
-        "The generator struggled to hold this camera angle or elevation across multiple attempts.",
-        ("try_alternate_angle", "drop_portrait_ref", "try_different_model"),
-    ),
-    (
-        "spatial_orientation",
-        re.compile(
-            r"\b(?:reversed?\s+(?:facing|orientation|direction|entrance|exit)|"
-            r"wrong\s+(?:facing|orientation|direction|side)|"
-            r"facing\s+the\s+wrong\s+(?:way|direction)|"
-            r"back\s+turned[^.;\n]{0,60}\b(?:instead\s+of|facing\s+away)|"
-            r"facing\s+(?:forward|the\s+camera|camera|away)[^.;\n]{0,60}\binstead\s+of\b|"
-            r"(?:front|forward)[\s-]?facing\s+(?:instead\s+of|rather\s+than)\s+"
-            r"(?:back|rear|turned|away)|"
-            r"(?:chirality|left[\s/-]+right)\s+(?:flip|mirror|mismatch|reversed)|"
-            r"front[\s-]*lit\s+instead\s+of\s+(?:a\s+)?(?:dark\s+)?silhouette|"
-            r"silhouette\s+(?:is\s+)?(?:front[\s-]*lit|brightly\s+lit|inverted))\b",
-            re.IGNORECASE,
-        ),
-        (
-            "The generator repeatedly misoriented subject facing, directional layout, or "
-            "silhouette lighting polarity."
-        ),
-        ("drop_portrait_ref", "try_alternate_angle", "try_different_model"),
-    ),
-    (
-        "fine_prop_geometry_scale",
-        re.compile(
-            r"\b(?:(?:absurd|grossly\s+implausible|implausible|wrong|distorted|warped|melted|"
-            r"malformed|fused|detached|floating|oversized|giant|gigantic)\s+(?:focal\s+|hero\s+)?"
-            r"prop|"
-            r"(?:grossly\s+implausible|implausible|absurd|gigantic|oversized|wrong)\s+"
-            r"(?:prop[\s-]+to[\s-]+subject\s+|prop\s+)scale|"
-            r"prop[\s-]+to[\s-]+(?:subject|prop)\s+(?:scale|fusion)|"
-            r"(?:unrequested\s+)?duplicat(?:ed|ion)\s+(?:of\s+)?(?:the\s+)?(?:singular\s+)?"
-            r"(?:hero\s+|focal\s+)?prop|"
-            r"missing\s+(?:doors?|wheels?|halves|mechanical\s+parts?)|"
-            r"(?:gutted|incomplete)\s+vehicle)\b",
-            re.IGNORECASE,
-        ),
-        "The generator repeatedly missed fine prop geometry, attachment, or relative object scale.",
-        ("targeted_edit_pass", "simplify_constraint", "try_different_model"),
-    ),
-    (
-        "multi_constraint_count",
-        re.compile(
-            r"\b(?:wrong\s+(?:number|count)\s+of\s+(?:characters|people|figures|performers)|"
-            r"(?:shows?|renders?|contains?|depicts?)\s+\d+\s+"
-            r"(?:people|figures|persons|characters|performers)\s+instead\s+of\b|"
-            r"(?:extra|duplicate|cloned|unrequested|missing|absent)\s+"
-            r"(?:background\s+|foreground\s+)?(?:character|figure|person|people|performer|clone)s?|"
-            r"(?:background|foreground)\s+clone|"
-            r"(?:stiff|static)\s+(?:front[\s-]?facing\s+)?(?:cutout|standing)\s+pose|"
-            r"arms[\s-]+at[\s-]+sides\s+instead\s+of|"
-            r"(?:frozen|static)\s+(?:mid[\s-]?air\s+)?(?:hovering|levitation)|"
-            r"mismatched\s+(?:gloves?|accessories?)\s+across)\b",
-            re.IGNORECASE,
-        ),
-        (
-            "The generator struggled to satisfy all simultaneous cast count, pose, or "
-            "multi-constraint details in one pass."
-        ),
-        ("simplify_constraint", "drop_portrait_ref", "try_different_model"),
-    ),
+_DEFECT_TAG_TO_MODEL_LIMIT: tuple[tuple[DefectTag, str], ...] = (
+    (DefectTag.OPTICAL_REFLECTION, "optical_reflection"),
+    (DefectTag.TEXT_ARTIFACT, "unwanted_micro_text"),
+    (DefectTag.PLATE_MISMATCH, "unwanted_micro_text"),
+    (DefectTag.CAMERA_ANGLE, "extreme_camera_angle"),
+    (DefectTag.FRAMING, "extreme_camera_angle"),
+    (DefectTag.SPATIAL_ORIENTATION, "spatial_orientation"),
+    (DefectTag.SILHOUETTE_POLARITY, "spatial_orientation"),
+    (DefectTag.PROP_DUPLICATION, "fine_prop_geometry_scale"),
+    (DefectTag.PROP_GEOMETRY_SCALE, "fine_prop_geometry_scale"),
+    (DefectTag.ANATOMY_POSE, "fine_prop_geometry_scale"),
+    (DefectTag.SUBJECT_COUNT, "multi_constraint_count"),
 )
 
 _MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
-    **{cat: (explanation, fixes) for cat, _pat, explanation, fixes in _MODEL_LIMIT_SPECS},
+    "optical_reflection": (
+        "The generator struggled to keep mirror or reflective surface physics consistent.",
+        ("try_alternate_angle", "simplify_constraint", "try_different_model"),
+    ),
+    "unwanted_micro_text": (
+        "The generator repeatedly rendered unwanted text, lettering, or marks in the scene.",
+        ("clean_text_region", "targeted_edit_pass", "try_different_model"),
+    ),
+    "extreme_camera_angle": (
+        "The generator struggled to hold this camera angle or elevation across multiple attempts.",
+        ("try_alternate_angle", "drop_portrait_ref", "try_different_model"),
+    ),
+    "spatial_orientation": (
+        "The generator repeatedly misoriented subject facing, directional layout, or "
+        "silhouette lighting polarity.",
+        ("drop_portrait_ref", "try_alternate_angle", "try_different_model"),
+    ),
+    "fine_prop_geometry_scale": (
+        "The generator repeatedly missed fine prop geometry, attachment, or relative object scale.",
+        ("targeted_edit_pass", "simplify_constraint", "try_different_model"),
+    ),
+    "multi_constraint_count": (
+        "The generator struggled to satisfy all simultaneous cast count, pose, or "
+        "multi-constraint details in one pass.",
+        ("simplify_constraint", "drop_portrait_ref", "try_different_model"),
+    ),
     "background_drift": (
         "The video generator repeatedly introduced unrequested background movement or entering "
         "objects instead of keeping the opening environment locked.",
@@ -369,89 +308,6 @@ _MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
 }
 
-_DRIFT_INTRUDER = (
-    r"(?:vehicle|car|truck|van|bus|bicycle|bike|motorcycle|pedestrian|passerby|passers[\s-]?by|"
-    r"stranger|bystander|crowd|traffic)s?"
-)
-_DRIFT_SPOT = (
-    r"(?:in(?:to)?\s+(?:the\s+)?(?:background|backdrop|distance|scene|shot)|"
-    r"into\s+(?:the\s+)?frame|in\s+the\s+frame(?!\s*\d)|behind\s+the\s+"
-    r"(?:singer|subject|performer|character)|from\s+(?:nowhere|off[\s-]?screen|the\s+edge)|"
-    r"out\s+of\s+nowhere|mid[\s-]?(?:clip|shot))"
-)
-# Background drift: unrequested people/vehicles/objects entering or appearing behind the subject,
-# or the set itself drifting. Every alternative is anchored on the background, a spatial cue or a
-# named intruder, so face/mouth wording ("mouth appears closed while the person sings",
-# "unexpected mouth motion") is never read as drift.
-_BACKGROUND_DRIFT_RE = re.compile(
-    r"(?:"
-    # Motion verbs aimed at the background or an intruder ("a car drove into the background").
-    r"\b(?:entering|enter(?:s|ed)?|approaching|passing|crossing|intrud(?:es?|ed|ing)|"
-    r"walk(?:s|ed|ing)?\s+(?:into|through|across|past)|"
-    r"driv(?:es?|ing)\s+(?:into|through|across|past)|drove\s+(?:into|through|across|past))\b"
-    rf"[^.;\n]{{0,60}}\b(?:background|backdrop|{_DRIFT_INTRUDER})\b"
-    # Appear/materialize/spawn only with a spatial anchor ("figure appeared in the background").
-    r"|\b(?:appear(?:s|ed|ing)?|materializ(?:e|es|ed|ing)|spawn(?:s|ed|ing)?|"
-    r"pop(?:s|ped)?\s+up)\b[^.;\n]{0,30}"
-    rf"\b{_DRIFT_SPOT}"
-    # A named intruder or "new ..." subject that appears/enters ("new pedestrian appears").
-    rf"|\b{_DRIFT_INTRUDER}\s+(?:suddenly\s+)?(?:appear|enter|materializ|spawn|walk|drive|pass)"
-    r"|\bnew(?:ly)?\s+(?:background\s+)?(?:person|people|figure|object|prop|"
-    r"vehicle|car|pedestrian|passerby|crowd)s?\s+(?:suddenly\s+)?"
-    r"(?:appear|enter|materializ|spawn|walk|drive|pass)"
-    # The background/ambient layer itself drifting or filling with activity.
-    r"|\b(?:background|ambient|peripheral)\s+(?:drift|shift|change|morph(?:ing)?|movement|"
-    r"motion|activity|intrusion|crowds?|traffic|vehicles?|cars?|pedestrians?|passers?by|"
-    r"figures?|people|objects?)\b[^.;\n]{0,60}\b(?:not\s+present|"
-    r"absent\s+in\s+frame\s*1|unrequested|extraneous|hallucinated|spurious|distracting|"
-    r"unexpected|off[\s-]+spec|entered|appeared|drifted|changed|shifted)\b"
-    # Unrequested intruders; generic motion/objects count only when tied to the background.
-    r"|\b(?:unrequested|extraneous|hallucinated|spurious|stray|unexpected)\b[^.;\n]{0,60}"
-    rf"\b(?:{_DRIFT_INTRUDER}|(?:background|backdrop)\s+(?:person|people|figure|object|prop|"
-    r"motion|movement|activity)s?)\b"
-    r"|\b(?:unrequested|extraneous|hallucinated|spurious|stray|unexpected)\s+"
-    r"(?:person|people|figure)s?\b[^.;\n]{0,40}\b(?:background|behind|enter|appear|walk)"
-    r"|\bbackground\s+(?:setting|environment|scenery|props?)\s+"
-    r"(?:drifted|changed|shifted|morphed)\b"
-    r")",
-    re.IGNORECASE,
-)
-
-# Conditioning and structural QC cues that preempt in-place still repair and seed-only rerolls
-# so retry routes straight to typed RetryOverride levers (unbind_props, drop_plate, camera_move,
-# restart_still) before burning attempts on the same broken conditioning inputs.
-_CONDITIONING_FAILURE_RE = re.compile(
-    r"(?:"
-    r"\b(?:unrequested|unwanted|duplicat(?:ed|es|ion)|extra|spurious|hallucinated|stray|"
-    r"persistent|reappearing)\b[^.;\n]{0,40}\b(?:hero\s+|focal\s+|bound\s+|attached\s+)?"
-    r"props?\b"
-    r"|\bprops?\b[^.;\n]{0,40}\b(?:duplicat(?:ed|ion)|conflict(?:s|ing)?|persists?|"
-    r"reappears?|contradicts?|unwanted|unrequested)\b"
-    r"|\b(?:location|set|background)\s+plate\b[^.;\n]{0,50}\b(?:geometry|perspective|layout|"
-    r"direction|mismatch|contradict|clash|wrong)\b"
-    r"|\b(?:plate\s+geometry|plate\s+perspective|geometry\s+clash|perspective\s+clash|"
-    r"architecture\s+contradicts?|wrong\s+(?:direction|slope|elevation)\s+of\s+travel)\b"
-    r"|\b(?:camera\s+(?:motion|movement|pan|tilt|zoom|pull[\s-]?back|orbit|drift)|"
-    r"pull(?:s|ing)?\s+back|zoom(?:s|ing)?\s+out|tilt(?:s|ing)?\s+up)\b[^.;\n]{0,60}"
-    r"\b(?:morph(?:s|ed|ing)?|warp(?:s|ed|ing)?|melt(?:s|ed|ing)?|distort(?:s|ed|ing)?|"
-    r"drift(?:s|ed|ing)?|reveal(?:s|ed|ing)?|clip(?:s|ped|ping)?|hallucinat(?:es?|ed|ing)|"
-    r"unrequested|contradicts?)\b"
-    r"|\b(?:warped|melted|morphed|distorted)\s+(?:during|from|by)\s+(?:the\s+)?camera\s+"
-    r"(?:motion|movement|pan|tilt|orbit|pull|zoom)\b"
-    r")",
-    re.IGNORECASE,
-)
-_LIPSYNC_TRACKING_RE = re.compile(
-    r"\b(?:lip[\s-]?sync|mouth\s+(?:did\s+not\s+open|remained\s+closed|closed|movement|"
-    r"tracking|sync)|jaw\s+(?:did\s+not|remained)|sync\s+correlation|audio[\s-]+mouth|"
-    r"face\s+not\s+tracked|no\s+face\s+detected)\b",
-    re.IGNORECASE,
-)
-_CANONICAL_DRIFT_TERMS = (
-    "camera drift", "framing drift", "scale drift", "unintended zoom",
-    "unintended pan", "camera drifted", "camera wandered",
-)  # fmt: skip
-
 
 def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
     """True when video QC failed due to unintended camera or framing drift."""
@@ -460,14 +316,10 @@ def is_camera_or_framing_drift_failure(qc: QCReport | None) -> bool:
     for c in qc.failed_checks:
         if not c.hard or is_vision_unverified_check(c):
             continue
-        if c.name in ("camera_stability", "framing_drift"):
-            return True
-        if c.name not in ("vision_spec", "vision_artifacts", "temporal"):
-            continue
-        low = f"{c.detail or ''} {c.fix_hint or ''}".lower()
-        if "remained static" not in low and "stayed static" not in low and any(
-            t in low for t in _CANONICAL_DRIFT_TERMS
-        ):  # fmt: skip
+        if (
+            c.name in ("camera_stability", "framing_drift")
+            or DefectTag.CAMERA_DRIFT in c.defect_tags
+        ):
             return True
     return False
 
@@ -482,8 +334,10 @@ def is_visual_motion_failure(qc: QCReport | None) -> bool:
     if classify_video_lipsync_failure(qc) != "lipsync_tracking":
         return True
     return any(
-        c.name not in ("lipsync", "face_present")
-        and not _LIPSYNC_TRACKING_RE.search(f"{c.detail or ''} {c.fix_hint or ''}")
+        c.name not in ("lipsync", "face_present", "face_presence")
+        and (
+            not c.defect_tags or any(tag is not DefectTag.LIPSYNC_TRACKING for tag in c.defect_tags)
+        )
         for c in hard
     )
 
@@ -599,8 +453,10 @@ def is_background_drift_failure(qc: QCReport | None) -> bool:
             continue
         if is_vision_unverified_check(check):
             continue
-        text = f"{check.detail or ''} {check.fix_hint or ''}".strip()
-        if text and _BACKGROUND_DRIFT_RE.search(text):
+        if (
+            DefectTag.BACKGROUND_DRIFT in check.defect_tags
+            or check.metrics.get("background_drift", 0.0) >= 0.5
+        ):
             return True
     return False
 
@@ -613,9 +469,12 @@ def classify_video_lipsync_failure(
         return None
     bg_drift = is_background_drift_failure(qc)
     ls_fail = any(
-        c.hard and c.name in ("lipsync", "face_present") for c in qc.failed_checks
-    ) or any(
-        c.hard and _LIPSYNC_TRACKING_RE.search(f"{c.detail or ''} {c.fix_hint or ''}")
+        c.hard
+        and not is_vision_unverified_check(c)
+        and (
+            c.name in ("lipsync", "face_present", "face_presence")
+            or DefectTag.LIPSYNC_TRACKING in c.defect_tags
+        )
         for c in qc.failed_checks
     )
     if bg_drift and ls_fail:
@@ -664,28 +523,35 @@ def is_vision_unretryable_failure(qc: QCReport | None) -> bool:
 
 
 def classify_model_limit_failure(qc: QCReport | None) -> str | None:
-    """Classify hard vision_spec/vision_artifacts failures into a persistent limit category."""
+    """Classify hard vision failures into a persistent limit category via structured tags."""
     if qc is None or qc.passed:
         return None
     vision_hard = [
         c
         for c in qc.failed_checks
         if c.hard
-        and c.name in ("vision_spec", "vision_artifacts")
+        and c.name
+        in (
+            "vision_spec",
+            "vision_artifacts",
+            "vision_mirror",
+            "vision_trademark",
+            "vision_prop_drift",
+        )
         and not is_vision_unverified_check(c)
     ]
     if not vision_hard:
         return None
-    text = " ".join(
-        part.strip()
-        for check in vision_hard
-        for part in (check.detail, check.fix_hint or "")
-        if part and part.strip()
-    )
-    if not text:
-        return None
-    for category, pattern, _explanation, _fixes in _MODEL_LIMIT_SPECS:
-        if pattern.search(text):
+    tags: set[DefectTag] = {tag for check in vision_hard for tag in check.defect_tags}
+    for check in vision_hard:
+        if check.name == "vision_mirror":
+            tags.add(DefectTag.OPTICAL_REFLECTION)
+        elif check.name == "vision_trademark":
+            tags.add(DefectTag.TEXT_ARTIFACT)
+        elif check.name == "vision_prop_drift":
+            tags.add(DefectTag.PROP_GEOMETRY_SCALE)
+    for tag, category in _DEFECT_TAG_TO_MODEL_LIMIT:
+        if tag in tags:
             return category
     return None
 
@@ -1142,8 +1008,7 @@ def is_conditioning_or_structural_failure(qc: QCReport | None, kind: AssetKind) 
             continue
         if check.metrics.get("conditioning_defect", 0.0) >= 0.5:
             return True
-        text = f"{check.detail or ''} {check.fix_hint or ''}".strip()
-        if text and _CONDITIONING_FAILURE_RE.search(text):
+        if any(tag in CONDITIONING_DEFECT_TAGS for tag in check.defect_tags):
             return True
     return False
 
@@ -1191,72 +1056,6 @@ _REPAIRABLE_STILL_CHECKS = frozenset(
 )
 _REPAIRABLE_CHARACTER_MIN_SCORE = 0.25
 _PLATEAU_MIN_SCORE_GAIN = 0.03
-_STRUCTURAL_REPAIR_BLOCK_RE = re.compile(
-    r"\b(?:"
-    r"(?:eye[\s-]level|low|high|rear|front[\s-]facing|frontal|straight[\s-]on)\b[^.;\n]{0,40}"
-    r"\b(?:instead\s+of|rather\s+than)\b[^.;\n]{0,50}"
-    r"\b(?:angle|view|perspective|overhead|top[\s-]down|oblique|three[\s-]quarter|3/4|side|"
-    r"elevation|height|behind|turned|turning|profile|walking\s+away)|"
-    r"wrong\s+(?:camera\s+)?(?:angle|elevation|height|distance|framing|perspective|composition)|"
-    r"rather\s+than\s+(?:the\s+)?(?:specified|requested)\s+(?:side|three[\s-]quarter|3/4|high|low)\s+(?:angle|view)|"
-    r"(?:cutout|pasted[\s-]*(?:on|onto|in)|sticker[\s-]*like|composited\s+(?:cutout|onto))|"
-    r"(?:stiff|rigid|flat|awkward|frozen|copied|studio)\s+(?:front[\s-]*facing|frontal|reference(?:[\s-]+sheet)?)\s+pose|"
-    r"copied\s+(?:the\s+)?reference\s+(?:sheet\s+)?pose|"
-    r"(?:front[\s-]*lit|brightly\s+lit|fully\s+(?:lit|illuminated)(?:\s+from\s+the\s+front)?|"
-    r"directly\s+illuminated|visible\s+facial\s+features)\b[^.;\n]{0,60}"
-    r"\b(?:instead\s+of|rather\s+than|in\s+(?:a|the))\b[^.;\n]{0,40}\bsilhouette|"
-    r"silhouette\s+(?:is\s+)?(?:front[\s-]*lit|brightly\s+lit|illuminated|inverted|missing|absent|not\s+dark)|"
-    r"not\s+(?:a\s+)?(?:dark\s+|backlit\s+)?silhouette|"
-    r"(?:inverted|wrong)\s+(?:silhouette\s+)?lighting\s+polarity|"
-    r"framing\s+is\s+(?:a\s+)?(?:wider|tighter|closer|medium|wide|extreme\s+wide|full[\s-]body)"
-    r"\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)|"
-    r"(?:close[\s-]?up|medium(?:\s+close)?|wide|full[\s-]body|establishing)\s+"
-    r"(?:shot|view|framing)?\s*(?:instead\s+of|rather\s+than)\s+"
-    r"(?:a\s+)?(?:close[\s-]?up|medium|wide|extreme\s+wide|full[\s-]body|establishing|overhead|macro)|"
-    r"(?:framed|closer)\s+and\s+larger\b[^.;\n]{0,40}\brather\s+than|"
-    r"shows?\s+full\s+body\s+rather\s+than|"
-    r"tight\s+framing\s+reduces|"
-    r"too\s+(?:tight|close|large|far|distant)\s+for\s+(?:a\s+)?(?:wide|medium|full[\s-]body|establishing|close[\s-]?up)|"
-    r"(?:head|face|feet|legs|body)\s+(?:is|are)\s+(?:cropped\s+out|cut\s+off)|"
-    r"framed\s+directly\s+from\s+behind|"
-    r"(?:facing\s+forward|facing\s+the\s+camera|looking\s+(?:straight\s+)?(?:at|into)\s+the\s+camera)"
-    r"\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)|"
-    r"(?:duplicate[sd]?|cloned?|extra|unrequested|spurious)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
-    r"(?:character|person|performer|singer|vocalist|figure|man|woman|subject|people|figures)s?|"
-    r"(?:second|two|multiple|only\s+one)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
-    r"(?:character|person|performer|singer|vocalist|figure|people|figures)s?"
-    r"\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than|appear|present|visible)|"
-    r"(?:character|performer|singer|vocalist|subject|person)\s+(?:is\s+)?"
-    r"(?:missing|absent|not\s+(?:visible|present|in\s+frame))|"
-    r"(?:missing|absent)\s+(?:lead\s+|secondary\s+|co[\s-]?)?(?:character|performer|singer|vocalist|subject)|"
-    r"wrong\s+(?:number|count)\s+of\s+(?:characters|people|performers|singers|figures)|"
-    r"wardrobe(?:\s+state)?\s+(?:mismatch|discrepancy)|"
-    r"(?:hero|focal)\s+prop\b[^.;\n]{0,40}\b(?:is\s+)?missing|"
-    r"missing\s+from\s+the\s+(?:[a-z]+(?:\s+[a-z]+)?)|"
-    r"(?:plain|blank|solid|flat|empty)\s+(?:(?:off[\s-]?white|white|dark\s+gray|dark\s+grey|"
-    r"light\s+gray|light\s+grey|gray|grey|black|neutral|seamless)\s+){0,2}studio\s+"
-    r"(?:background|backdrop)|"
-    r"studio\s+(?:background|backdrop)\s+(?:instead\s+of|rather\s+than)|"
-    r"(?:plain|blank|solid)\s+(?:off[\s-]?white|white|dark\s+gray|dark\s+grey|gray|grey)\s+"
-    r"(?:background|backdrop)\s+(?:instead\s+of|rather\s+than)"
-    r")\b",
-    re.IGNORECASE,
-)
-_STRUCTURAL_FIX_HINT_RE = re.compile(
-    r"\b(?:"
-    r"pull\s+(?:the\s+)?camera\s+back"
-    r"|step\s+back\s+to\s+a\s+wide"
-    r"|zoom\s+(?:out|in)"
-    r"|reframe\s+(?:as|to|into)\s+(?:a|an)\s+(?:wide|close[\s-]?up|medium|overhead|full[\s-]body)"
-    r"|shoot\s+from\s+(?:a\s+)?(?:high|low|overhead|top[\s-]down|rear|side|behind)"
-    r"|change\s+(?:the\s+)?(?:camera\s+(?:angle|elevation|distance|height)|framing\s+to|pose\s+from)"
-    r"|render\s+(?:as|in)\s+(?:a\s+)?(?:dark|backlit)\s+silhouette"
-    r"|remove\s+(?:the\s+)?(?:duplicate|second|extra)\s+(?:character|person|performer|singer|figure)"
-    r"|add\s+(?:the\s+)?missing\s+(?:character|performer|singer)"
-    r")\b",
-    re.IGNORECASE,
-)
-
 
 _EMPTY_SCORE_ONLY_DETAIL_RE = re.compile(
     r"^vision_(?:spec|artifacts|character)\s+score\s+[0-9.]+\s+below\s+threshold\s+[0-9.]+$",
@@ -1268,6 +1067,7 @@ def _is_unactionable_score_only_failure(failed_checks: Sequence[CheckResult]) ->
     """True when every failed check is only a bare threshold-miss string with no defect/hint."""
     return bool(failed_checks) and all(
         not (check.fix_hint or "").strip()
+        and not check.defect_tags
         and bool((check.detail or "").strip())
         and _EMPTY_SCORE_ONLY_DETAIL_RE.fullmatch(check.detail.strip()) is not None
         for check in failed_checks
@@ -1277,11 +1077,11 @@ def _is_unactionable_score_only_failure(failed_checks: Sequence[CheckResult]) ->
 def _has_structural_still_failure(failed_checks: Sequence[CheckResult]) -> bool:
     """True when a failed still needs fresh framing/angle/lighting/pose rather than an edit."""
     for check in failed_checks:
+        if check.repair_scope == "structural_regenerate":
+            return True
         if check.metrics.get("structural_defect", 0.0) >= 0.5:
             return True
-        if check.detail and _STRUCTURAL_REPAIR_BLOCK_RE.search(check.detail):
-            return True
-        if check.fix_hint and _STRUCTURAL_FIX_HINT_RE.search(check.fix_hint):
+        if any(tag in STRUCTURAL_DEFECT_TAGS for tag in check.defect_tags):
             return True
     return False
 
@@ -2225,8 +2025,19 @@ class RetryPolicy:
                 hint_only = " ".join(words[:max_words]).rstrip(",;:") + "."
             return hint_only or None
 
+        actionable_failed = [
+            check
+            for check in (last_report.failed_checks if last_report is not None else ())
+            if not is_vision_unverified_check(check) and not is_advisory_check(check)
+        ]
+        failed_tags: set[DefectTag] = {
+            tag for check in actionable_failed for tag in check.defect_tags
+        }
+        has_prop_dup_failure = DefectTag.PROP_DUPLICATION in failed_tags or any(
+            check.name == "vision_prop_drift" for check in actionable_failed
+        )
         unbind: list[str] = []
-        if shot.props and _CONDITIONING_FAILURE_RE.search(blob):
+        if shot.props and has_prop_dup_failure:
             prop_lookup: list[tuple[str, str]] = (
                 [(p.id, p.name.lower()) for p in manifest.visual_bible.resolve_props(shot.props)]
                 if manifest is not None
@@ -2235,19 +2046,11 @@ class RetryPolicy:
             for pid, pname in prop_lookup:
                 if pid.lower() in blob_lower or (pname and pname in blob_lower):
                     unbind.append(pid)
+            if not unbind and len(prop_lookup) == 1:
+                unbind.append(prop_lookup[0][0])
 
         if kind is AssetKind.STILL:
-            drop_plate = (
-                True
-                if (
-                    "plate" in blob_lower
-                    and any(
-                        tok in blob_lower
-                        for tok in ("geometry", "perspective", "contradict", "clash", "mismatch")
-                    )
-                )
-                else None
-            )
+            drop_plate = True if DefectTag.PLATE_MISMATCH in failed_tags else None
             framing_ov: Framing | None = None
             face_ov: FaceVisibilityMode | None = None
             if shot.type is not ShotType.LIPSYNC:

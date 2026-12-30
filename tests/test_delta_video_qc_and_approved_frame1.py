@@ -27,6 +27,7 @@ from mvdirector.models import (
     Character,
     CheckResult,
     CheckStatus,
+    DefectTag,
     Framing,
     Manifest,
     QCReport,
@@ -274,6 +275,8 @@ def test_is_approved_frame1_only_failure_short_circuits_only_true_approved_frame
                 score=0.40,
                 detail="Background plaque in frame 1; Hand morphs after frame 1.",
                 metrics={"vision_spec": 0.40, "frame1_defect": 1.0},
+                present_in_frame1=True,
+                defect_tags=[DefectTag.TEXT_ARTIFACT, DefectTag.DURATION_MOTION],
             ),
         ]
     )

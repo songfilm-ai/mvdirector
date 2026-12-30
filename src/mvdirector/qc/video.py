@@ -648,6 +648,9 @@ def _maybe_salvage_grade_only_video_spec(
         or spec.score is None
         or not math.isfinite(spec.score)
         or m.get("grade_only_mismatch", 0.0) < 0.5
+        or spec.present_in_frame1 is True
+        or spec.repair_scope == "structural_regenerate"
+        or bool(spec.defect_tags)
         or any(
             m.get(key, 0.0) >= 0.5
             for key in (
@@ -723,6 +726,7 @@ def _maybe_soften_marginal_video_spec(
         or spec.score is None
         or not math.isfinite(spec.score)
         or spec.metrics.get("vision_unverified", 0.0) >= 0.5
+        or spec.present_in_frame1 is True
         or spec.metrics.get("frame1_defect", 0.0) >= 0.5
         or spec.metrics.get("beats_missed", 0.0) >= 0.5
         or spec.metrics.get("beats_reversed", 0.0) >= 0.5

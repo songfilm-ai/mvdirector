@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from mvdirector.models import CheckResult, CheckStatus, QCReport
+from mvdirector.models import CheckResult, CheckStatus, DefectTag, QCReport
 from mvdirector.planning.age import AgeBand, age_band_from_text
 from mvdirector.retry import classify_video_lipsync_failure, is_background_drift_failure
 
@@ -71,12 +71,24 @@ def test_age_band_is_linear_on_adversarial_text(payload: str) -> None:
 # --- background drift: face/mouth wording is not drift -----------------------------------------
 
 
-def _failed(detail: str, name: str = "vision_spec") -> QCReport:
+def _failed(
+    detail: str,
+    name: str = "vision_spec",
+    *,
+    defect_tags: list[DefectTag] | None = None,
+) -> QCReport:
     return QCReport(
         passed=False,
         score=0.4,
         checks=[
-            CheckResult(name=name, status=CheckStatus.FAILED, hard=True, score=0.4, detail=detail)
+            CheckResult(
+                name=name,
+                status=CheckStatus.FAILED,
+                hard=True,
+                score=0.4,
+                detail=detail,
+                defect_tags=defect_tags or [],
+            )
         ],
     )
 
@@ -135,7 +147,10 @@ def test_mouth_failure_with_person_wording_classifies_as_lipsync_tracking() -> N
     ],
 )
 def test_real_background_intrusions_still_detected(detail: str) -> None:
-    assert is_background_drift_failure(_failed(detail)) is True
+    assert (
+        is_background_drift_failure(_failed(detail, defect_tags=[DefectTag.BACKGROUND_DRIFT]))
+        is True
+    )
 
 
 # --- review: rejecting a still clears the automatic restart count ------------------------------

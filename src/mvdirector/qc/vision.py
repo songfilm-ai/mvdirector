@@ -31,6 +31,7 @@ from mvdirector.models import (
     CameraAnglePreset,
     Character,
     ContinuityMode,
+    DefectTag,
     FaceVisibilityMode,
     Framing,
     Manifest,
@@ -348,6 +349,13 @@ network mark (such as a music-TV or streaming-service bug) or AI-generator corne
 in the frame that the specification does NOT request, naming each mark briefly (empty if none).
 Overlay text and faux lettering are judged elsewhere; list only identifiable marks."""
 
+_DEFECT_TAGS_NOTE = (
+    " Whenever 'issues' is non-empty, populate 'defect_tags' with every applicable tag from this "
+    "closed enum (empty list when 'issues' is empty): "
+    + ", ".join(tag.value for tag in DefectTag)
+    + "."
+)
+
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
 shown {subject}. First fill 'observed_summary' with a 1-2 sentence factual inventory of what is
@@ -503,6 +511,7 @@ lighting/silhouette mode, plain studio backdrop replacing the scene environment,
 adding/relocating a missing or grossly misplaced focal object/furniture (null when 'issues' is
 empty). """
     + _TRADEMARK_BLEED_NOTE
+    + _DEFECT_TAGS_NOTE
     + """{frame1_note}"""
 )
 
@@ -663,6 +672,7 @@ camera angle, framing/headroom, subject scale, overall lighting/silhouette mode,
 backdrop replacing the scene environment, or pose/prop
 placement must change, or null when 'issues' is empty. """
     + _TRADEMARK_BLEED_NOTE
+    + _DEFECT_TAGS_NOTE
     + """{frame1_note}"""
 )
 
@@ -941,6 +951,7 @@ class VisionVerdict(BaseModel):
     issues: list[str] = Field(default_factory=list)
     fix: str = ""
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
+    defect_tags: list[DefectTag] = Field(default_factory=list)
     frame1_defect: bool = Field(default=False)
     grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
@@ -1032,10 +1043,37 @@ class VisionVerdict(BaseModel):
         if value is None:
             return None
         if isinstance(value, str):
-            norm = value.strip().lower()
-            if norm in ("localized", "structural"):
-                return norm
+            norm = value.strip().lower().replace("-", "_").replace(" ", "_")
+            if norm in ("localized", "localized_inpaint"):
+                return "localized"
+            if norm in ("structural", "structural_regenerate"):
+                return "structural"
         return None
+
+    @field_validator("defect_tags", mode="before")
+    @classmethod
+    def _coerce_defect_tags(cls, value: Any) -> list[DefectTag]:
+        if isinstance(value, (str, DefectTag)):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        valid: list[DefectTag] = []
+        for item in value:
+            if len(valid) >= 8:
+                break
+            if isinstance(item, DefectTag):
+                tag = item
+            elif isinstance(item, str):
+                raw = item.strip().lower().replace(" ", "_").replace("-", "_")
+                try:
+                    tag = DefectTag(raw)
+                except ValueError:
+                    continue
+            else:
+                continue
+            if tag not in valid:
+                valid.append(tag)
+        return valid
 
     @field_validator("frame1_defect", "grade_only_mismatch", mode="before")
     @classmethod

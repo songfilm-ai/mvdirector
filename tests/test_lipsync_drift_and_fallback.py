@@ -25,6 +25,7 @@ from mvdirector.models import (
     Character,
     CheckResult,
     CheckStatus,
+    DefectTag,
     Framing,
     Manifest,
     QCReport,
@@ -128,6 +129,7 @@ def test_classify_video_lipsync_failure_distinguishes_background_drift_from_mout
                 hard=True,
                 detail="An unrequested car drove into the background behind the singer.",
                 fix_hint="Keep the background street empty and locked to frame 1.",
+                defect_tags=[DefectTag.BACKGROUND_DRIFT],
             ),
             CheckResult(name="lipsync", status=CheckStatus.PASSED, score=0.78, hard=True),
         ],
@@ -162,6 +164,7 @@ def test_classify_video_lipsync_failure_distinguishes_background_drift_from_mout
                 score=0.35,
                 hard=True,
                 detail="Extraneous figure appeared in the background mid-clip.",
+                defect_tags=[DefectTag.BACKGROUND_DRIFT],
             ),
             CheckResult(name="lipsync", status=CheckStatus.FAILED, score=0.10, hard=True),
         ],
@@ -196,6 +199,7 @@ def test_retry_policy_rewrites_with_strict_background_lock_before_model_limit() 
                 hard=True,
                 detail="New pedestrian entered the background hallway not present in frame 1.",
                 fix_hint="Lock the background hallway.",
+                defect_tags=[DefectTag.BACKGROUND_DRIFT],
             )
         ],
     )
@@ -291,6 +295,7 @@ def test_runner_retries_background_drift_and_never_demotes_lead_vocal_to_closed_
                 hard=True,
                 detail="Unrequested vehicle drove into the background mid-shot.",
                 fix_hint="Lock the background setting completely.",
+                defect_tags=[DefectTag.BACKGROUND_DRIFT],
             ),
             CheckResult(name="lipsync", status=CheckStatus.PASSED, score=0.80, hard=True),
         ],
@@ -442,6 +447,7 @@ def test_background_drift_retry_on_moving_shot_never_freezes_requested_travel() 
                 hard=True,
                 detail="New pedestrian entered the background hallway not present in frame 1.",
                 fix_hint="Lock the background hallway.",
+                defect_tags=[DefectTag.BACKGROUND_DRIFT],
             )
         ],
     )
