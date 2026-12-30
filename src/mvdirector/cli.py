@@ -2174,11 +2174,73 @@ def assemble(
     sidecar = mix_assemble.chapters_sidecar_path(result)
     if sidecar.is_file():
         typer.echo(f"Wrote {sidecar}")
+    from mvdirector.captions import srt_sidecar_path, vtt_sidecar_path
     from mvdirector.timeline import timeline_sidecar_path
 
-    tl_sidecar = timeline_sidecar_path(result)
-    if tl_sidecar.is_file():
-        typer.echo(f"Wrote {tl_sidecar}")
+    for extra_sidecar in (
+        srt_sidecar_path(result),
+        vtt_sidecar_path(result),
+        timeline_sidecar_path(result),
+    ):
+        if extra_sidecar.is_file():
+            typer.echo(f"Wrote {extra_sidecar}")
+
+
+@app.command()
+def captions(
+    project_dir: Path = ProjectDir,
+    output: Path | None = typer.Option(
+        None,
+        help="Base output path (e.g. output/song.mp4). Sidecars use its stem.",
+    ),
+    fmt: list[str] = typer.Option(
+        ["srt", "vtt", "chapters"],
+        "--format",
+        "-f",
+        help="Sidecar format(s) to write: srt, vtt, chapters (repeatable).",
+    ),
+    intro_offset: float = typer.Option(
+        0.0,
+        "--intro-offset",
+        min=0.0,
+        help="Intro slate duration in seconds to add to all caption and chapter timestamps.",
+    ),
+    max_chars: int = typer.Option(
+        42,
+        "--max-chars",
+        min=10,
+        max=120,
+        help="Maximum characters per caption line (default 42).",
+    ),
+    draft: bool = typer.Option(False, "--draft", help="Use the _draft sidecar filename stem."),
+    review_mode: ReviewMode = ModeOption,
+) -> None:
+    """Export optional non-burned .srt/.vtt lyric captions and YouTube .chapters.txt."""
+    from mvdirector.captions import CaptionFormat
+
+    requested: list[CaptionFormat] = []
+    for raw in fmt:
+        cleaned = raw.strip().lower()
+        if cleaned not in ("srt", "vtt", "chapters"):
+            raise _fail(ConfigError(f"Unsupported format {raw!r}; use srt, vtt, or chapters."))
+        requested.append(cleaned)  # type: ignore[arg-type]
+    try:
+        res = api.export_captions(
+            project_dir,
+            output,
+            formats=requested,
+            intro_offset_seconds=intro_offset,
+            max_chars_per_line=max_chars,
+            draft=draft,
+            review_mode=review_mode,
+        )
+    except MVDError as exc:
+        raise _fail(exc) from exc
+    for written_path in (res.srt_path, res.vtt_path, res.chapters_path):
+        if written_path is not None:
+            typer.echo(f"Wrote {written_path}")
+    for warning in res.chapter_warnings:
+        typer.echo(f"Warning: {warning}", err=True)
 
 
 @app.command()
