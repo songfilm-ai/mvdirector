@@ -666,6 +666,7 @@ def migrate_legacy_shot(shot: Shot) -> ShotSpec:
         smile_intended=None,
         is_tight_insert=is_tight_insert,
         is_distant_subject=is_distant_subject,
+        is_flashback=shot.is_flashback,
     )
 
 

@@ -66,6 +66,7 @@ from mvdirector.models import (
     FaceVisibilityMode,
     Framing,
     ImageRole,
+    LightingChange,
     LightingPolarity,
     Manifest,
     MouthStateMode,
@@ -82,6 +83,7 @@ from mvdirector.models import (
     ShotType,
     SongInterpretation,
     StemAutopsyStem,
+    SubjectLocomotion,
     TimeSpan,
     VideoRole,
     VideoStyle,
@@ -297,6 +299,19 @@ class CharacterReply(_Reply):
             "Comparative stature/build anchor relative to doorways, furniture, or co-stars."
         ),
     )
+    role_aliases: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Short unique role nouns or nicknames used in shot prose (e.g. ['violinist'], "
+            "['stranger'])."
+        ),
+    )
+    is_nonhuman_or_stylized: bool = Field(
+        default=False,
+        description=(
+            "True for non-human, masked, puppet, robotic, or heavily stylized characters."
+        ),
+    )
     wardrobe: list[WardrobeReply] = Field(default_factory=list)
 
     @field_validator("id", mode="before")
@@ -313,6 +328,23 @@ class CharacterReply(_Reply):
     @classmethod
     def _coerce_char_age(cls, value: object) -> object:
         return _coerce_age(value)
+
+    @field_validator("role_aliases", mode="before")
+    @classmethod
+    def _coerce_role_aliases(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = value.replace(";", ",").replace("\n", ",")
+            return [p.strip() for p in normalized.split(",") if p.strip()]
+        return _none_to_list(value)
+
+    @field_validator("is_nonhuman_or_stylized", mode="before")
+    @classmethod
+    def _coerce_is_nonhuman(cls, value: object) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes")
+        return False
 
 
 class SetReply(_Reply):
@@ -825,6 +857,13 @@ class ShotCreative(_Reply):
     face_visibility: FaceVisibilityMode | None = None
     diegetic_text: str | None = None
     smile_intended: bool | None = None
+    contains_people: bool | None = None
+    subject_locomotion: SubjectLocomotion | None = None
+    lighting_change: LightingChange | None = None
+    expected_open_mouth: bool | None = None
+    expected_oscillation: bool | None = None
+    expected_extra_faces: bool | None = None
+    ensemble_stage: bool | None = None
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
     prop_states: dict[str, str] = Field(default_factory=dict)
@@ -903,7 +942,15 @@ class ShotCreative(_Reply):
             return value.strip().lower() in ("true", "1", "yes")
         return False
 
-    @field_validator("smile_intended", mode="before")
+    @field_validator(
+        "smile_intended",
+        "contains_people",
+        "expected_open_mouth",
+        "expected_oscillation",
+        "expected_extra_faces",
+        "ensemble_stage",
+        mode="before",
+    )
     @classmethod
     def _coerce_optional_bool(cls, value: object) -> bool | None:
         if value is None:
@@ -918,6 +965,26 @@ class ShotCreative(_Reply):
                 return True
             if norm in ("false", "no", "0"):
                 return False
+        return None
+
+    @field_validator("subject_locomotion", mode="before")
+    @classmethod
+    def _tolerate_subject_locomotion(cls, value: object) -> SubjectLocomotion | None:
+        if not isinstance(value, str):
+            return None
+        norm = "_".join(value.strip().lower().replace("-", " ").split())
+        if norm in ("stationary", "in_place", "traveling"):
+            return norm  # type: ignore[return-value]
+        return None
+
+    @field_validator("lighting_change", mode="before")
+    @classmethod
+    def _tolerate_lighting_change(cls, value: object) -> LightingChange | None:
+        if not isinstance(value, str):
+            return None
+        norm = "_".join(value.strip().lower().replace("-", " ").split())
+        if norm in ("none", "darken", "brighten", "strobe", "moving_source"):
+            return norm  # type: ignore[return-value]
         return None
 
     @field_validator("prompt_labels", "motion_facts", mode="before")
@@ -2186,6 +2253,8 @@ def _write_bible(
                 invariants=item.invariants,
                 hand_invariants=item.hand_invariants.strip(),
                 scale_anchor=item.scale_anchor.strip(),
+                role_aliases=item.role_aliases,
+                is_nonhuman_or_stylized=item.is_nonhuman_or_stylized,
                 wardrobe=_dedup_wardrobe(item.wardrobe),
             )
         if len(characters) > 1:
@@ -3851,7 +3920,11 @@ def _is_flashback_shot(
     bible: VisualBible,
 ) -> bool:
     """True when a shot belongs to a flashback/memory timeline (explicit or inferred)."""
-    if shot.is_flashback or (item is not None and item.is_flashback):
+    if (
+        shot.is_flashback
+        or (shot.spec is not None and shot.spec.is_flashback)
+        or (item is not None and item.is_flashback)
+    ):
         return True
     if shot.palette_mode is PaletteMode.MEMORY:
         return True
@@ -5768,294 +5841,21 @@ _ROLE_MODIFIER_PREFIXES = frozenset(
         "third",
     }
 )
+_STAGE_ROLE_PREFIXES = frozenset(
+    {
+        "lead",
+        "backing",
+        "backup",
+        "rhythm",
+        "solo",
+        "featured",
+        "guest",
+        "main",
+    }
+)
 _AGENT_ROLE_SUFFIX_RE = re.compile(
     r"^[a-z]{3,}(?:er|or|ist|ant|ent|eer|ian|man|woman)$",
     re.IGNORECASE,
-)
-_INANIMATE_ROLE_SUFFIX_WORDS = frozenset(
-    {
-        "accent",
-        "altar",
-        "amber",
-        "amethyst",
-        "anchor",
-        "armor",
-        "armour",
-        "ascent",
-        "banner",
-        "basement",
-        "beer",
-        "bent",
-        "bitter",
-        "blister",
-        "border",
-        "butter",
-        "caiman",
-        "career",
-        "casement",
-        "catalyst",
-        "cent",
-        "center",
-        "centre",
-        "chamber",
-        "chandelier",
-        "chant",
-        "chatter",
-        "cheer",
-        "cinder",
-        "clatter",
-        "clover",
-        "clutter",
-        "color",
-        "colour",
-        "corner",
-        "corridor",
-        "crater",
-        "crescent",
-        "current",
-        "dagger",
-        "deer",
-        "dent",
-        "descent",
-        "door",
-        "element",
-        "ember",
-        "error",
-        "exist",
-        "factor",
-        "favor",
-        "favour",
-        "feather",
-        "filament",
-        "fist",
-        "flavor",
-        "flavour",
-        "flicker",
-        "flint",
-        "floor",
-        "flower",
-        "flutter",
-        "fragment",
-        "frontier",
-        "garment",
-        "glacier",
-        "glimmer",
-        "glint",
-        "glitter",
-        "grant",
-        "gutter",
-        "hammer",
-        "harbor",
-        "harbour",
-        "horror",
-        "humor",
-        "humour",
-        "instrument",
-        "ladder",
-        "lantern",
-        "leather",
-        "letter",
-        "list",
-        "litter",
-        "manor",
-        "matter",
-        "meridian",
-        "meteor",
-        "mirror",
-        "mist",
-        "moment",
-        "monument",
-        "motor",
-        "mutter",
-        "obsidian",
-        "odor",
-        "odour",
-        "ornament",
-        "ottoman",
-        "paper",
-        "parlor",
-        "parlour",
-        "patter",
-        "pavement",
-        "pier",
-        "pillar",
-        "plant",
-        "plaster",
-        "platter",
-        "powder",
-        "present",
-        "print",
-        "rafter",
-        "razor",
-        "rent",
-        "river",
-        "rotor",
-        "rumor",
-        "scatter",
-        "scent",
-        "sector",
-        "sediment",
-        "serpent",
-        "shatter",
-        "sheer",
-        "shelter",
-        "shimmer",
-        "shower",
-        "shutter",
-        "silver",
-        "slant",
-        "sneer",
-        "spatter",
-        "splatter",
-        "splendor",
-        "splint",
-        "sprint",
-        "stagger",
-        "steer",
-        "stutter",
-        "summer",
-        "talisman",
-        "tent",
-        "terror",
-        "thunder",
-        "tier",
-        "timber",
-        "tint",
-        "torrent",
-        "tower",
-        "tremor",
-        "tryst",
-        "twist",
-        "vapor",
-        "vapour",
-        "vector",
-        "veneer",
-        "vent",
-        "visor",
-        "water",
-        "weather",
-        "whisper",
-        "winter",
-        "wrist",
-    }
-)
-_ANIMATE_ROLE_NOUNS = frozenset(
-    {
-        "adult",
-        "angel",
-        "apprentice",
-        "bard",
-        "baron",
-        "baroness",
-        "boss",
-        "boy",
-        "bride",
-        "brother",
-        "buddy",
-        "captain",
-        "champion",
-        "chef",
-        "chief",
-        "child",
-        "client",
-        "clown",
-        "coach",
-        "count",
-        "countess",
-        "daughter",
-        "demon",
-        "detective",
-        "diva",
-        "duchess",
-        "duke",
-        "empress",
-        "envoy",
-        "figure",
-        "friend",
-        "ghost",
-        "girl",
-        "groom",
-        "guard",
-        "guest",
-        "guide",
-        "herald",
-        "hero",
-        "heroine",
-        "host",
-        "human",
-        "husband",
-        "icon",
-        "judge",
-        "kid",
-        "king",
-        "knight",
-        "lady",
-        "legend",
-        "lord",
-        "maestro",
-        "mage",
-        "maid",
-        "maiden",
-        "man",
-        "marshal",
-        "mate",
-        "mentor",
-        "mime",
-        "monarch",
-        "monk",
-        "muse",
-        "nomad",
-        "nurse",
-        "oracle",
-        "orphan",
-        "outlaw",
-        "pal",
-        "partner",
-        "patron",
-        "person",
-        "phantom",
-        "pilot",
-        "pirate",
-        "poet",
-        "priest",
-        "prince",
-        "princess",
-        "prodigy",
-        "protege",
-        "queen",
-        "rebel",
-        "rival",
-        "rogue",
-        "rookie",
-        "sage",
-        "saint",
-        "scout",
-        "shaman",
-        "sheriff",
-        "silhouette",
-        "sister",
-        "son",
-        "spirit",
-        "spy",
-        "squire",
-        "suspect",
-        "teen",
-        "thief",
-        "twin",
-        "valet",
-        "veteran",
-        "victim",
-        "villain",
-        "virtuoso",
-        "warden",
-        "widow",
-        "wife",
-        "witch",
-        "witness",
-        "wizard",
-        "woman",
-        "youth",
-    }
 )
 # Determiner phrases consume only same-case words (``the old violinist`` or ``the Masked
 # Stranger``) so a following proper name (``without the umbrella Rose stands``) is kept.
@@ -6077,33 +5877,53 @@ _MALE_PRONOUN_RE = re.compile(r"\b(?:he|him|his|himself)\b", re.IGNORECASE)
 _FEMALE_PRONOUN_RE = re.compile(r"\b(?:she|her|hers|herself)\b", re.IGNORECASE)
 
 
-def _is_animate_role_noun(word: str) -> bool:
-    """True when ``word`` is a person/character role noun rather than a scenic/inanimate noun."""
-    folded = ascii_fold(word).strip().casefold()
-    if len(folded) < 3 or not folded.isalpha():
-        return False
-    if folded in _INANIMATE_ROLE_SUFFIX_WORDS:
-        return False
-    return folded in _ANIMATE_ROLE_NOUNS or bool(_AGENT_ROLE_SUFFIX_RE.match(folded))
+def _unique_descriptive_role_aliases(
+    characters: Mapping[str, Character],
+) -> dict[str, list[str]]:
+    """Map character ids to unique short role aliases for definite/possessive prose matching.
 
-
-def _unique_descriptive_role_heads(characters: Mapping[str, Character]) -> dict[str, str]:
-    """Map character ids with descriptive role titles (e.g. ``The Old Violinist``) to a unique
-    head role noun (``violinist``) that no other cast member shares.
-
-    Only definite-article titles (``The ... <role>``) and role-modifier phrases
-    (``Lead <role>``, ``Backing <role>``, ``Young <role>``) qualify; ordinary proper names
-    and honorific surnames (``Rose Martin``, ``Mr. Turner``) are excluded, and any head noun
-    appearing in more than one character's name or id is skipped to stay unambiguous.
+    Prefers explicit ``Character.role_aliases`` declared upstream by the planner. For legacy
+    characters without ``role_aliases``, derives a head noun from a descriptive title
+    (``The ... <role>`` or ``Lead/Backing <role>``) using structural rules (matching a token
+    in the character's own ``id``, an unambiguous ``-ist``/``-ian`` role suffix, or an explicit
+    stage-role prefix) rather than a hardcoded English noun dictionary. Any alias shared by
+    multiple characters is skipped to stay unambiguous.
     """
     word_owners: dict[str, set[str]] = {}
+    phrase_owners: dict[str, set[str]] = {}
     for cid, char in characters.items():
         raw_parts = f"{cid.replace('_', ' ')} {char.name or ''}"
         for tok in re.findall(r"[A-Za-z]+", ascii_fold(raw_parts)):
             word_owners.setdefault(tok.casefold(), set()).add(cid)
+        for alias in char.role_aliases:
+            folded_alias = " ".join(ascii_fold(alias).casefold().split())
+            if not folded_alias:
+                continue
+            phrase_owners.setdefault(folded_alias, set()).add(cid)
+            if " " not in folded_alias:
+                word_owners.setdefault(folded_alias, set()).add(cid)
 
-    heads: dict[str, str] = {}
+    aliases_by_cid: dict[str, list[str]] = {}
     for cid, char in characters.items():
+        if char.role_aliases:
+            unique_explicit: list[str] = []
+            for alias in char.role_aliases:
+                folded_alias = " ".join(ascii_fold(alias).casefold().split())
+                if len(folded_alias) < 3 or not all(
+                    ch.isalpha() or ch in (" ", "-", "'", "\u2019") for ch in folded_alias
+                ):
+                    continue
+                if " " in folded_alias:
+                    owners = phrase_owners.get(folded_alias, set())
+                else:
+                    owners = word_owners.get(folded_alias, set())
+                if len(owners) == 1 and cid in owners and folded_alias not in unique_explicit:
+                    unique_explicit.append(folded_alias)
+            if unique_explicit:
+                unique_explicit.sort(key=len, reverse=True)
+                aliases_by_cid[cid] = unique_explicit
+            continue
+
         clean_name = unicodedata.normalize("NFC", (char.name or "").strip())
         if not clean_name:
             continue
@@ -6116,13 +5936,21 @@ def _unique_descriptive_role_heads(characters: Mapping[str, Character]) -> dict[
             continue
         head_raw = words[-1].strip(".,:;'\"-")
         head_fold = ascii_fold(head_raw).casefold()
-        if not _is_animate_role_noun(head_fold):
+        if len(head_fold) < 3 or not head_fold.isalpha():
+            continue
+        cid_tokens = {tok.casefold() for tok in re.findall(r"[A-Za-z]+", ascii_fold(cid))}
+        is_structural_role = (
+            head_fold in cid_tokens
+            or first_fold in _STAGE_ROLE_PREFIXES
+            or (len(head_fold) >= 5 and head_fold.endswith(("ist", "ian")))
+        )
+        if not is_structural_role:
             continue
         owners = word_owners.get(head_fold, set())
         if len(owners) != 1 or cid not in owners:
             continue
-        heads[cid] = head_fold
-    return heads
+        aliases_by_cid[cid] = [head_fold]
+    return aliases_by_cid
 
 
 def _strip_negated_cast_phrases(text: str) -> str:
@@ -6134,38 +5962,43 @@ def _descriptive_role_mentions(
     text: str | None,
     characters: Mapping[str, Character] | None,
 ) -> list[str]:
-    """Cast ids referenced via a unique definite-article or possessive role noun
-    (e.g. ``the violinist``, ``the stranger's shoulder``) derived from a descriptive title.
+    """Cast ids referenced via a unique definite-article or possessive role alias
+    (e.g. ``the violinist``, ``the stranger's shoulder``) declared on the character or
+    derived structurally from a descriptive title.
     """
     if not text or not characters:
         return []
-    heads = _unique_descriptive_role_heads(characters)
-    if not heads:
+    aliases_by_cid = _unique_descriptive_role_aliases(characters)
+    if not aliases_by_cid:
         return []
     positive = _strip_negated_cast_phrases(text.strip())
     if not positive:
         return []
     folded_positive = ascii_fold(positive)
     matches: list[tuple[int, str]] = []
-    for cid, head in heads.items():
-        pat = re.compile(
-            rf"(?:\b(?:the|this|that)\s+{re.escape(head)}(?:['\u2019]s)?\b"
-            rf"|\b{re.escape(head)}['\u2019]s\b)",
-            flags=re.IGNORECASE,
-        )
-        for text_variant in (positive, folded_positive):
-            found_pos: int | None = None
-            for m in pat.finditer(text_variant):
-                matched = m.group(0)
-                if not matched.casefold().startswith(("the ", "this ", "that ")):
-                    before_words = re.findall(r"[A-Za-z]+", text_variant[: m.start()])
-                    if before_words and before_words[-1].casefold() in ("a", "an"):
-                        continue
-                found_pos = m.start()
-                break
-            if found_pos is not None:
-                matches.append((found_pos, cid))
-                break
+    for cid, aliases in aliases_by_cid.items():
+        best_pos: int | None = None
+        for alias in aliases:
+            pat = re.compile(
+                rf"(?:\b(?:the|this|that)\s+{re.escape(alias)}(?:['\u2019]s)?\b"
+                rf"|\b{re.escape(alias)}['\u2019]s\b)",
+                flags=re.IGNORECASE,
+            )
+            for text_variant in (positive, folded_positive):
+                found_pos: int | None = None
+                for m in pat.finditer(text_variant):
+                    matched = m.group(0)
+                    if not matched.casefold().startswith(("the ", "this ", "that ")):
+                        before_words = re.findall(r"[A-Za-z]+", text_variant[: m.start()])
+                        if before_words and before_words[-1].casefold() in ("a", "an"):
+                            continue
+                    found_pos = m.start()
+                    break
+                if found_pos is not None:
+                    best_pos = found_pos if best_pos is None else min(best_pos, found_pos)
+                    break
+        if best_pos is not None:
+            matches.append((best_pos, cid))
     matches.sort(key=lambda item: item[0])
     return [cid for _, cid in matches]
 
@@ -8097,6 +7930,8 @@ def _direct_shots(
                 broll_fallback_counter += 1
             shot_flashback = _is_flashback_shot(shot, item, manifest.visual_bible)
             shot.is_flashback = shot_flashback
+            if shot_flashback and shot.spec is not None and not shot.spec.is_flashback:
+                update_shot_spec(shot, is_flashback=True)
             if shot_flashback:
                 nonlinear_timeline = True
             if shot.type is ShotType.LIPSYNC:
@@ -11267,6 +11102,8 @@ def _apply_creative(
             kept_props.append(pid)
         shot.props = kept_props
 
+    effective_contains_people = creative.contains_people
+    effective_subject_locomotion = creative.subject_locomotion
     if (
         shot.type is ShotType.BROLL
         and creative.type is ShotType.PERFORMANCE
@@ -11280,6 +11117,8 @@ def _apply_creative(
         parsed_move = CameraMove.STATIC if broll_pace == "calm" else CameraMove.SLOW_PUSH_IN
         clean_motion_action = _clean_spec_motion_action(_BROLL_PACE_MOTION[broll_pace])
         reported_facts = None
+        effective_contains_people = False
+        effective_subject_locomotion = None
 
     is_tight_insert = (
         True
@@ -11316,6 +11155,14 @@ def _apply_creative(
         diegetic_text=effective_diegetic_text,
         smile_intended=smile_intended,
         is_tight_insert=is_tight_insert,
+        contains_people=effective_contains_people,
+        subject_locomotion=effective_subject_locomotion,
+        is_flashback=creative.is_flashback,
+        lighting_change=creative.lighting_change,
+        expected_open_mouth=creative.expected_open_mouth,
+        expected_oscillation=creative.expected_oscillation,
+        expected_extra_faces=creative.expected_extra_faces,
+        ensemble_stage=creative.ensemble_stage,
         background_crowd_receding=background_crowd_receding,
         mirror_staging=effective_mirror_staging,
     )
@@ -11443,13 +11290,16 @@ _CUTAWAY_UNSAFE_FRAGMENT_RE = re.compile(
     r"\b(?:"
     r"he|she|him|her|his|hers|they|them|their|theirs|himself|herself|themselves|"
     r"someone|somebody|anyone|anybody|nobody|everyone|everybody|"
-    r"people|person|human|humans|face|faces|eyes?|hands?|fingers?|voice|voices|"
+    r"people|person|human|humans|voice|voices|"
     r"singer|singers|performer|performers|character|characters|protagonist|"
-    r"dancer|dancers|crowd|audience|vocalist|musician|musicians|figure|figures|"
+    r"dancer|dancers|crowd|audience|vocalist|musician|musicians|"
     r"silhouette|silhouettes|couple|lovers?|stranger|strangers|"
     r"no|never|without|not|avoid|zero"
     r")\b",
     re.IGNORECASE,
+)
+_CUTAWAY_BODY_OR_FIGURE_WORDS = frozenset(
+    {"face", "faces", "eye", "eyes", "hand", "hands", "finger", "fingers", "figure", "figures"}
 )
 
 
@@ -11465,6 +11315,7 @@ def _sanitize_cutaway_fragment(
     characters: dict[str, Character] | None = None,
     *,
     max_chars: int = 88,
+    is_declared_prop: bool = False,
 ) -> str:
     """Return a short, people-free, affirmative fragment safe for a b-roll cutaway prompt."""
     if not text:
@@ -11482,15 +11333,24 @@ def _sanitize_cutaway_fragment(
         candidate = cut.rstrip(" .!?,;:-")
     if not candidate:
         return ""
-    # Mask inanimate figures and non-anatomical body-part compounds (e.g. "clock hands",
-    # "watch face", "porcelain figurine") before scanning for live-person cues, while still
-    # screening pronouns, cast names, and negations on the full candidate.
-    unsafe_check_text = prompts.strip_inanimate_body_part_compounds(
-        _INANIMATE_FIGURE_RE.sub(" ", candidate)
-    )
-    if _CUTAWAY_UNSAFE_FRAGMENT_RE.search(unsafe_check_text):
+    if _CUTAWAY_UNSAFE_FRAGMENT_RE.search(candidate):
         return ""
-    if _broll_mentions_people(candidate, characters, framing=Framing.CLOSE_UP):
+    if not is_declared_prop:
+        unsafe_check_text = prompts.strip_inanimate_body_part_compounds(
+            _INANIMATE_FIGURE_RE.sub(" ", candidate)
+        )
+        tokens = {
+            tok.strip(".,;:!?\"'()[]").casefold()
+            for tok in unsafe_check_text.split()
+            if tok.strip(".,;:!?\"'()[]")
+        }
+        if tokens & _CUTAWAY_BODY_OR_FIGURE_WORDS:
+            return ""
+    if _broll_mentions_people(
+        candidate,
+        characters,
+        framing=None if is_declared_prop else Framing.CLOSE_UP,
+    ):
         return ""
     if _broll_mentions_cast(candidate, characters):
         return ""
@@ -11522,7 +11382,9 @@ def _select_cutaway_prop(
         if prop_id in avoid:
             continue
         prop = bible.find_prop(prop_id)
-        if prop is not None and _sanitize_cutaway_fragment(prop.name, characters):
+        if prop is not None and _sanitize_cutaway_fragment(
+            prop.name, characters, is_declared_prop=True
+        ):
             return prop
     if not allow_bible_prop_lookup:
         return None
@@ -11532,7 +11394,7 @@ def _select_cutaway_prop(
     for prop in (*section_matches, *general_props):
         if prop.id in avoid:
             continue
-        if _sanitize_cutaway_fragment(prop.name, characters):
+        if _sanitize_cutaway_fragment(prop.name, characters, is_declared_prop=True):
             return prop
     return None
 
@@ -11809,6 +11671,9 @@ def apply_rule_based_cutaway(
             motion_action=_clean_spec_motion_action(motion_raw),
             prop_focus=[prop.id],
             is_tight_insert=(cutaway_framing is Framing.CLOSE_UP),
+            contains_people=collective_atmosphere,
+            is_uninhabited=(not collective_atmosphere),
+            subject_locomotion="stationary",
         )
         return
 
@@ -11879,6 +11744,9 @@ def apply_rule_based_cutaway(
         motion_action=_clean_spec_motion_action(motion_raw),
         prop_focus=[],
         is_tight_insert=(cutaway_framing is Framing.CLOSE_UP),
+        contains_people=collective_atmosphere,
+        is_uninhabited=(not collective_atmosphere),
+        subject_locomotion="stationary",
     )
 
 
