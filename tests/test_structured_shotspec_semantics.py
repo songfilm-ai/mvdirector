@@ -198,6 +198,27 @@ def test_contains_people_precedence_and_zero_dictionary_broll_homonyms() -> None
         assert resolved.is_uninhabited_broll is True, unseen_scene
 
 
+def test_declared_prop_names_with_body_part_words_keep_broll_uninhabited() -> None:
+    # Legacy B-roll (no typed flags): a bound prop named with a body-part word must not read as a
+    # person in frame, while an undeclared bare "hand" still does.
+    for prop_name, scene in (
+        ("Carved Hand Drum", "Detail study of the Carved Hand Drum resting on a textured surface."),
+        ("Hand Mirror", "A silver hand mirror lies face down on the vanity."),
+    ):
+        shot = _make_shot(still_scene=scene)
+        shot.props = [prop_name]
+        manifest = _make_manifest(shot)
+        manifest.visual_bible.props = [
+            PropDesign(id=prop_name.lower().replace(" ", "_"), name=prop_name, description="prop")
+        ]
+        resolved = resolve_shot_intent(manifest, shot, kind=AssetKind.STILL)
+        assert resolved.is_uninhabited_broll is True, scene
+
+    undeclared = _make_shot(still_scene="A hand reaches for the carved drum on the stool.")
+    resolved = resolve_shot_intent(_make_manifest(undeclared), undeclared, kind=AssetKind.STILL)
+    assert resolved.is_uninhabited_broll is False
+
+
 def test_subject_locomotion_precedence_and_stale_override_guard() -> None:
     # Typed stationary/in_place overrides prose homonyms like "running board" or "walking bass".
     stationary_shot = _make_shot(

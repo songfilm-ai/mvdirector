@@ -1120,8 +1120,14 @@ def _infer_is_uninhabited_broll(
     *,
     still_matches_spec: bool = True,
     motion_facts: MotionFacts | None = None,
+    declared_prop_names: Sequence[str] = (),
 ) -> bool:
-    """Compute once whether a B-roll shot is uninhabited (shared by pos & neg renderers)."""
+    """Compute once whether a B-roll shot is uninhabited (shared by pos & neg renderers).
+
+    ``declared_prop_names`` (the shot's bound bible props) are masked before the legacy prose
+    scan, so a prop named with a body-part word ("Carved Hand Drum", "Hand Mirror") never
+    reads as a person in frame.
+    """
     if (
         shot.type is not ShotType.BROLL
         or bool(characters)
@@ -1145,6 +1151,9 @@ def _infer_is_uninhabited_broll(
         return True
     # Strip explicit empty-of-people phrases first so "no people" never inverts the result.
     masked = _EMPTY_OF_PEOPLE_RE.sub(" ", combined)
+    prop_names = {name.strip() for name in declared_prop_names if name and name.strip()}
+    for prop_name in sorted(prop_names, key=len, reverse=True):
+        masked = re.sub(rf"(?<!\w){re.escape(prop_name)}(?!\w)", " ", masked, flags=re.IGNORECASE)
     from mvdirector.planning.prompts import strip_inanimate_body_part_compounds
 
     masked = strip_inanimate_body_part_compounds(masked)
@@ -2288,6 +2297,7 @@ def resolve_shot_intent(
         atmosphere_cue,
         still_matches_spec=still_matches_spec,
         motion_facts=motion_facts,
+        declared_prop_names=[prop.name for prop in manifest.visual_bible.resolve_props(shot.props)],
     )
 
     resolved_vocal_dynamics = shot.vocal_dynamics
