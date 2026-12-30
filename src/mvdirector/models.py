@@ -634,6 +634,12 @@ class TrackProfile(StrictModel):
                 cleaned.append(code)
         return cleaned
 
+    @model_validator(mode="after")
+    def _sync_extreme_vocals(self) -> TrackProfile:
+        if self.harsh_vocals or self.whispered_vocals:
+            self.extreme_vocals = True
+        return self
+
 
 class MusicalFeatures(StrictModel):
     """Acoustic and musical characteristics measured directly from the audio mix."""

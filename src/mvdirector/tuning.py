@@ -435,7 +435,7 @@ _DROP_SECTION_RE = re.compile(r"\b(?:drop|bass drop|beat drop|vocal chops?)\b", 
 # Zero-dictionary clause-scoped vocal delivery fallback (used only when vocal stem DSP is
 # unavailable, plus unambiguous vocal-FX cues like vocoder that periodic HNR cannot see).
 _STYLE_CLAUSE_SPLIT_RE = re.compile(
-    r"[,;\n|&+]+|(?<!\d)\.(?:\s+|$)|"
+    r"[,;\n|&+]+|(?<!\d)\.(?:\s+|$)|\u2014|\s+[\u2013-]\s+|"
     r"\s+(?:(?:with|over|under|underneath|behind|beneath|against|plus|while)\b|"
     r"(?:feat|ft)(?:\.|\b))\s+",
     re.IGNORECASE,
@@ -448,7 +448,7 @@ _TRAILING_DELIVERY_MODIFIER_RE = re.compile(
 )
 _SECTION_SUBTAG_SPLIT_RE = re.compile(r"[:,|\u2013\u2014]+|\s+-\s+")
 _VOCAL_HEAD_RE = re.compile(
-    r"\b(?:vocal(?:s|ist|ists)?|sing(?:er|ers|ing|s)?|lead\s+voice|human\s+voice)\b",
+    r"\b(?:vocal(?:s|ist|ists)?|sing(?:er|ers|ing|s)?|sung)\b|(?<!-)\bvoices?\b",
     re.IGNORECASE,
 )
 _UNAMBIGUOUS_HARSH_VOCAL_RE = re.compile(
@@ -467,7 +467,7 @@ _FX_MODIFIER_RE = re.compile(r"\brobotic\b", re.IGNORECASE)
 _SECTION_HEAD_WORDS = r"(?:intro|verse|pre[- ]?chorus|chorus|bridge|outro|hook|breakdown)"
 _SECTION_BOUNDARY_SUFFIX = r"(?:\s*$|\s+(?:with|into|over|under|before|after|then)\b)"
 _HARSH_SECTION_PHRASE_RE = re.compile(
-    rf"\b(?:scream(?:ed|ing)|growl(?:ed|ing)|harsh|shriek(?:ed|ing))\s+"
+    rf"\b(?:scream(?:ed|ing)|growl(?:ed|ing)|harsh|distorted|shriek(?:ed|ing))\s+"
     rf"{_SECTION_HEAD_WORDS}{_SECTION_BOUNDARY_SUFFIX}",
     re.IGNORECASE,
 )
@@ -477,7 +477,7 @@ _WHISPER_SECTION_PHRASE_RE = re.compile(
 )
 _STANDALONE_HARSH_SUBTAG_RE = re.compile(
     r"^(?:(?:almost|half|softly|barely|partly|raw|heavily|lightly)\s+)*"
-    r"(?:scream(?:ed|ing)|growl(?:ed|ing)|harsh|shriek(?:ed|ing))$",
+    r"(?:scream(?:ed|ing)|growl(?:ed|ing)|harsh|distorted|shriek(?:ed|ing))$",
     re.IGNORECASE,
 )
 _STANDALONE_WHISPER_SUBTAG_RE = re.compile(
@@ -918,23 +918,20 @@ def _measure_acoustic_vocal_delivery(
     if analysis is None or analysis.stem_autopsy is None:
         return False, False, False, False, None
     report = analysis.stem_autopsy
-    has_measured_vocal_slot = "vocals" in report.stem_active_spans
     stem_vocals = report.stem_active_spans.get("vocals") or []
     has_vocal_events = any(e.stem == "vocals" for e in report.events)
-    if not has_measured_vocal_slot and not has_vocal_events:
+    if not stem_vocals and not has_vocal_events:
+        # Without measured vocal stem activity (e.g. full-mix analysis with zero-filled vocals),
+        # defer to the text fallback; truly instrumental tracks already short-circuit upstream.
         return False, False, False, False, None
 
     harsh_spans, whisper_spans = report.aperiodic_vocal_spans()
-    if not stem_vocals and not has_vocal_events:
-        # Vocal stem was explicitly measured and confirmed silent.
-        return True, False, False, False, None
-
     vocal_basis = merge_time_spans(
         [*(stem_vocals or analysis.vocal_windows), *harsh_spans, *whisper_spans]
     )
     total_vocal_sec = sum(sp.duration for sp in vocal_basis)
     if total_vocal_sec <= 0.0:
-        return True, False, False, False, None
+        return False, False, False, False, None
 
     harsh_sec = sum(sp.duration for sp in harsh_spans)
     whisper_sec = sum(sp.duration for sp in whisper_spans)
@@ -1034,14 +1031,18 @@ def _detect_text_vocal_delivery(
             if not sub:
                 continue
             has_vocal_head = bool(_VOCAL_HEAD_RE.search(sub))
+            coord_parts = [p.strip() for p in _COORDINATOR_SPLIT_RE.split(sub) if p.strip()]
+            standalone_harsh = bool(_STANDALONE_HARSH_SUBTAG_RE.match(sub)) or any(
+                _STANDALONE_HARSH_SUBTAG_RE.match(p) for p in coord_parts
+            )
+            standalone_whisper = bool(_STANDALONE_WHISPER_SUBTAG_RE.match(sub)) or any(
+                _STANDALONE_WHISPER_SUBTAG_RE.match(p) for p in coord_parts
+            )
             if _UNAMBIGUOUS_HARSH_VOCAL_RE.search(sub) or (
-                _HARSH_MODIFIER_RE.search(sub)
-                and (has_vocal_head or _STANDALONE_HARSH_SUBTAG_RE.match(sub))
+                _HARSH_MODIFIER_RE.search(sub) and (has_vocal_head or standalone_harsh)
             ):
                 harsh = True
-            if _WHISPER_MODIFIER_RE.search(sub) and (
-                has_vocal_head or _STANDALONE_WHISPER_SUBTAG_RE.match(sub)
-            ):
+            if _WHISPER_MODIFIER_RE.search(sub) and (has_vocal_head or standalone_whisper):
                 whispered = True
             if _UNAMBIGUOUS_FX_VOCAL_RE.search(sub) or (
                 has_vocal_head and _FX_MODIFIER_RE.search(sub)
@@ -1291,7 +1292,10 @@ def profile_track(
     whispered_vocals = False
     extreme_vocals = False
     if vocal_mode != "instrumental":
-        text_harsh, text_whisper, text_fx = _detect_text_vocal_delivery(pos_style, section_tags)
+        inline_cue_tags = lyrics_mod.extract_inline_cue_tags(lyrics_text)
+        text_harsh, text_whisper, text_fx = _detect_text_vocal_delivery(
+            pos_style, [*section_tags, *inline_cue_tags]
+        )
         has_vocal_audio, audio_harsh, audio_whisper, audio_combined, audio_reason = (
             _measure_acoustic_vocal_delivery(analysis)
         )
