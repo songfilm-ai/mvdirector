@@ -305,6 +305,8 @@ class ResolvedShotIntent(StrictModel):
     plate_angle: PlateAngle | None = None
     unbind_props: list[str] = Field(default_factory=list)
     user_owned: bool = False
+    still_matches_spec: bool = True
+    motion_matches_spec: bool = True
     motion_facts: MotionFacts | None = None
     clamps: list[ClampRecord] = Field(default_factory=list)
     trace: list[TraceEntry] = Field(default_factory=list)
@@ -2278,9 +2280,17 @@ def resolve_shot_intent(
         )
 
     still_matches_spec = (
-        not (shot.still.prompt_override or "").strip()
+        not user_owned
+        and not (shot.still.prompt_override or "").strip()
         and ov_still_replace is None
         and still_base.strip() == (spec.still_scene or "").strip()
+    )
+    motion_matches_spec = (
+        not user_owned
+        and not (shot.video.prompt_override or "").strip()
+        and ov_motion_replace is None
+        and not using_driving_video_prompt
+        and motion_base.strip() == (spec.motion_action or "").strip()
     )
     bounded_still_scene = bound_prose(still_base, STILL_SCENE_MAX_CHARS)
     background_crowd_silhouetted = _infer_background_crowd_silhouetted(
@@ -2397,6 +2407,8 @@ def resolve_shot_intent(
         plate_angle=plate_angle,
         unbind_props=unbind_props,
         user_owned=user_owned,
+        still_matches_spec=still_matches_spec,
+        motion_matches_spec=motion_matches_spec,
         clamps=clamps,
         trace=trace,
     )
