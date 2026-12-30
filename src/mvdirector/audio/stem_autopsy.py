@@ -36,12 +36,15 @@ from scipy import ndimage, signal
 from mvdirector.audio import stem_pack as stem_pack_mod
 from mvdirector.errors import MediaToolError
 from mvdirector.models import (
+    CANONICAL_STEMS,
     STEM_AUTOPSY_LAYER_MAP,
     BlindGutProfile,
     FatigueZone,
     StemAutopsyEvent,
     StemAutopsyPriority,
     StemAutopsyReport,
+    StemAutopsyStem,
+    TimeSpan,
 )
 from mvdirector.store import atomic_write, path_is_file
 
@@ -84,7 +87,7 @@ _PRE_BEAT_ANTICIPATION_TYPES: frozenset[str] = frozenset(
     }
 )
 
-_CANONICAL_STEMS: tuple[str, ...] = ("vocals", "drums", "bass", "harmony_fx")
+_CANONICAL_STEMS: tuple[StemAutopsyStem, ...] = CANONICAL_STEMS
 
 _DIRECT_STEM_ALIASES: dict[str, str] = {
     "vocals": "vocals",
@@ -232,13 +235,16 @@ def analyze_stem_autopsy(
             stem_routing_summary=dict(STEM_AUTOPSY_LAYER_MAP),
             events=[],
             fatigue_override_zones=override_zones,
+            stem_active_spans={key: [] for key in _CANONICAL_STEMS},
         )
 
     # Cross-stem bleed suppression (+6 dB dominance mask) + -42 dBFS noise gate.
+    stem_active_spans: dict[StemAutopsyStem, list[TimeSpan]] = {}
     clean_stems, active_flags = _gate_bleed_and_noise(
         loaded_stems,
         sr=STEM_DSP_SR,
         override_zones=override_zones,
+        out_spans=stem_active_spans,
     )
 
     raw_events: list[dict[str, Any]] = []
@@ -301,6 +307,17 @@ def analyze_stem_autopsy(
     )
     clean_stems.clear()
 
+    drum_spans = stem_active_spans.get("drums", ())
+    raw_events = [
+        evt
+        for evt in raw_events
+        if evt.get("type") not in ("drum_fill_transition", "percussive_swell")
+        or any(
+            min(float(evt["audio_end_sec"]), sp.end) > max(float(evt["audio_start_sec"]), sp.start)
+            for sp in drum_spans
+        )
+    ]
+
     events = _arbitrate_and_finalize(
         raw_events,
         beats=beat_arr,
@@ -319,6 +336,7 @@ def analyze_stem_autopsy(
         stem_routing_summary=dict(STEM_AUTOPSY_LAYER_MAP),
         events=events,
         fatigue_override_zones=override_zones,
+        stem_active_spans=stem_active_spans,
     )
 
 
@@ -858,11 +876,46 @@ def _resolve_beat_grid(
     return beat_arr, downbeat_arr
 
 
+def _extract_active_spans(
+    rms_env: np.ndarray,
+    env_times: np.ndarray,
+    *,
+    duration_sec: float,
+    frame_sec: float,
+    amp_thresh: float,
+    merge_gap: float = 0.8,
+) -> list[TimeSpan]:
+    """Derive merged active ``TimeSpan`` intervals from a gated RMS envelope."""
+    if rms_env.size == 0 or env_times.size == 0 or duration_sec <= 0.0:
+        return []
+    mask = rms_env >= amp_thresh
+    raw_spans: list[tuple[float, float]] = []
+    for i0, i1 in _contiguous_runs(mask, max_gap=0):
+        t0 = round(max(0.0, float(env_times[i0])), 3)
+        t1 = round(min(duration_sec, float(env_times[i1 - 1]) + frame_sec), 3)
+        if t1 > t0:
+            raw_spans.append((t0, t1))
+    if not raw_spans:
+        return []
+
+    merged: list[list[float]] = [[raw_spans[0][0], raw_spans[0][1]]]
+    for t0, t1 in raw_spans[1:]:
+        if t0 - merged[-1][1] <= merge_gap:
+            if t1 > merged[-1][1]:
+                merged[-1][1] = t1
+        else:
+            merged.append([t0, t1])
+
+    min_dur = 0.35 if duration_sec >= 0.70 else 0.10
+    return [TimeSpan(start=s, end=e) for s, e in merged if round(e - s, 6) >= min_dur]
+
+
 def _gate_bleed_and_noise(
     stems: Mapping[str, np.ndarray],
     *,
     sr: int,
     override_zones: Sequence[FatigueZone],
+    out_spans: dict[StemAutopsyStem, list[TimeSpan]] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, bool]]:
     """Apply per-TF-bin +6 dB cross-stem dominance mask and -42 dBFS noise floor gate.
 
@@ -872,6 +925,9 @@ def _gate_bleed_and_noise(
     """
     n_samples = next(iter(stems.values())).shape[0]
     if n_samples < _STFT_N_FFT:
+        if out_spans is not None:
+            for key in _CANONICAL_STEMS:
+                out_spans[key] = []
         return (
             {key: np.zeros((n_samples, 2), dtype=np.float32) for key in _CANONICAL_STEMS},
             {key: False for key in _CANONICAL_STEMS},
@@ -923,6 +979,8 @@ def _gate_bleed_and_noise(
         if stem_power.size == 0 or float(np.max(stem_power)) <= 0.0:
             active[key] = False
             clean[key] = np.zeros((n_samples, 2), dtype=np.float32)
+            if out_spans is not None:
+                out_spans[key] = []
             continue
 
         other_powers = [powers[k] for k in _CANONICAL_STEMS if k != key]
@@ -949,10 +1007,22 @@ def _gate_bleed_and_noise(
         arr_clean = np.column_stack([c_l, c_r]).astype(np.float32, copy=False)
         del c_l, c_r
 
-        rms_env, _ = _fast_stereo_rms_envelope(arr_clean, sr, frame_sec=0.10, hop_sec=0.05)
+        rms_env, env_times = _fast_stereo_rms_envelope(arr_clean, sr, frame_sec=0.10, hop_sec=0.05)
         is_active = bool(rms_env.size > 0 and float(np.max(rms_env)) >= noise_amp_thresh)
         active[key] = is_active
         clean[key] = arr_clean if is_active else np.zeros((n_samples, 2), dtype=np.float32)
+        if out_spans is not None:
+            if is_active:
+                out_spans[key] = _extract_active_spans(
+                    rms_env,
+                    env_times,
+                    duration_sec=n_samples / float(sr),
+                    frame_sec=0.10,
+                    amp_thresh=noise_amp_thresh,
+                    merge_gap=1.35 if key == "drums" else 0.8,
+                )
+            else:
+                out_spans[key] = []
 
     powers.clear()
     return clean, active
