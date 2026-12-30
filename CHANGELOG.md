@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-30
+
+Minor release: multi-angle set photo uploads with per-angle provenance, verbatim preservation of uploaded angles during turnaround synthesis, and angle-aware Vision QC user-photo precedence (SF-83).
+
+### Added
+
+- **Per-angle set plate provenance** (#304, SF-83): optional `SetDesign.panel_sources` (`wide`/`reverse`/`side`/`detail` → `original` | `ai_generated`), omitted when empty so older manifests and workers are unaffected; `schemas/manifest.schema.json` updated. `SetDesign.has_user_photo_plate(angle=None)` resolves creator-photo precedence per angle.
+- **Angle photo locking** (#304): `generation.plates.lock_plate_panel`, `normalize_plate_angle`, `compose_plate_turnaround_sheet` (quadrant order matches `split_sheet(..., "grid", panel_names=PLATE_ANGLE_NAMES)`) and `compose_direct_turnaround_if_complete`.
+- **`preserve_uploaded_angles`** (#304), default `True`, on `generate_turnaround` / `lock_turnaround` and `api.generate_plate_turnaround` / `api.lock_plate_turnaround`: uploaded originals are kept verbatim, only missing angles are synthesized, and no GPU lease is taken when all four angles are uploaded.
+
+### Changed
+
+- **Angle-aware Vision QC** (#304): set-plate ground-truth and user-photo exemptions follow the angle panel actually attached to the shot (single-pass and blind-observer).
+- **Turnaround seeding** (#304): turnaround generation falls back to an uploaded angle panel when `SetDesign.plate` is unset. `lock_plate` and `edit_plate` keep `plate_is_user_photo` and `panel_sources` accurate (an AI edit marks that angle `ai_generated`).
+
+### Security
+
+- Panel paths are rejected when absolute, containing `..`, or passing through a symlink anywhere under the project root.
+
 ## [2.13.0] - 2026-12-29
 
 Minor release: video Vision QC inherits an approved Frame 1's mouth posture on non-singing clips, a pre-flight open-mouth check for starting stills, and target-face attribution plus a closed-mouth guard for lip-sync scores (SF-82).
