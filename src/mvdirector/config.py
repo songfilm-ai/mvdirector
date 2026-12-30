@@ -1602,6 +1602,16 @@ class PlanningConfig(_Section):
             "frontal lip-sync across entire sustained notes."
         ),
     )
+    suppress_polyphonic_lipsync: bool = Field(
+        default=True,
+        strict=True,
+        description=(
+            "Demote solo LIPSYNC shots overlapping polyphonic or multi-voice vocal windows to "
+            "mouth-locked PERFORMANCE shots during planning (and enforce the post-direction "
+            "polyphonic backstop). Enabled by default; set false to retain solo lip-sync shots "
+            "across harmony or stacked-vocal passages."
+        ),
+    )
     sustained_lipsync_max_seconds: float = Field(
         default=2.5,
         ge=1.0,

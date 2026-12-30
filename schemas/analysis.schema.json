@@ -1169,6 +1169,25 @@
           },
           "title": "Fatigue Override Zones",
           "type": "array"
+        },
+        "stem_active_spans": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/TimeSpan"
+            },
+            "type": "array"
+          },
+          "description": "Per-canonical-stem active time spans in seconds computed from bleed-suppressed clean_stems envelopes. Empty dict indicates a legacy/unmeasured report; present canonical keys with empty lists indicate measured silent stems.",
+          "propertyNames": {
+            "enum": [
+              "vocals",
+              "drums",
+              "bass",
+              "harmony_fx"
+            ]
+          },
+          "title": "Stem Active Spans",
+          "type": "object"
         }
       },
       "title": "StemAutopsyReport",

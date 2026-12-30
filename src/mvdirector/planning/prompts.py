@@ -13,10 +13,11 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from mvdirector.models import (
+    CANONICAL_STEMS,
     AssetKind,
     CameraMove,
     Character,
@@ -27,6 +28,8 @@ from mvdirector.models import (
     Shot,
     ShotSpec,
     ShotType,
+    StemAutopsyStem,
+    StemPresence,
     SubjectTravel,
     VideoRole,
     VisualBible,
@@ -143,6 +146,7 @@ Structured fields you MUST populate accurately:
 - section_beats: mark flashback or memory beats with is_flashback=true where appropriate.
 - Keep descriptions tight (1-2 sentences per field, 1-2 wardrobe states per character).
 - Write all visual descriptions in English.
+- Never stage instruments or musicians absent from track-wide stem constraints.
 
 Return strictly valid JSON matching the requested schema."""
 
@@ -155,7 +159,7 @@ Populate is_realistic_style, per-set is_exterior, scale_bounds, lighting, lighti
 (exterior) weather, the exact sections each set stages, and up to 3 concrete hero
 props (with scale_anchor and is_plural where appropriate). Keep every description tight and concrete
 (1-2 sentences per field) so the JSON stays compact. Never force dark or gothic motifs onto upbeat,
-non-gothic songs.
+non-gothic songs. Never introduce instruments or musicians absent from track-wide stem constraints.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_BIBLE_ADDENDUM = (
@@ -171,23 +175,22 @@ concise creative scene/action detail.
 
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
-   consecutive shots (avoid back-to-back identical framings on the same character). Lip-sync shots
-   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed. Keep
-   bulky waist-, hip-, or floor-level props to medium or wide shots, never place a second
-   prop-carrying figure directly beside the lead's shoulder in close_up or medium_close portraits,
-   keep each shot's wardrobe tag aligned with the garments described in still_scene, and specify
-   grounded floor/deck/walkway footing beside railings or parapets (never "paces the rail" or "walks
-   the ledge"). If a shot lists required_framing (coverage take), keep that exact framing.
-   Match each shot's setting to its lyric's location and time of day, using every planned chapter
-   location rather than parking consecutive verses on one set. In close-ups, show rain as damp skin
-   or mist, never streams dripping off a beard or chin. Keep architectural B-roll outer left/right
-   frame edges unobstructed by flush foreground pillars or columns, and stage stair ascents with
-   camera_angle=high_angle from the upper landing.
+   cuts (no back-to-back identical framings on the same character). Lip-sync shots MUST be close_up
+   or medium_close with face_visibility=frontal (mouth unobstructed). Keep bulky waist/hip/floor
+   props to medium or wide, never place a second prop-carrying figure beside the lead's shoulder in
+   tight portraits, align wardrobe tags with still_scene, and specify grounded floor/deck footing
+   beside railings or parapets (never "paces the rail"). Keep required_framing on coverage takes.
+   Match each shot's setting to its lyric's location and time across all planned chapters. In
+   close-ups, show rain as damp skin/mist, never streams dripping off a beard/chin. Keep
+   architectural B-roll edges clear of flush pillars, stage stair ascents with
+   camera_angle=high_angle from upper landing, and favor off-center rule-of-thirds blocking on wide
+   performance shots.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
    worms_eye.
 3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
    pan_right, tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop).
-   On stationary lip-sync profiles, use static.
+   Use static on stationary lip-sync profiles. Never push or track through narrow doorways or
+   archways (parallax warp); stage cleanly inside or outside thresholds.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
    none (for b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots that
    stage a background crowd or procession moving away in the same direction (false for audiences,
@@ -197,25 +200,27 @@ Hard ShotSpec rules:
 5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
    interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
    lighting polarity inside still_scene.
-6. motion_action: <= 25 words describing ONE continuous physical action matching the song's actual
-   energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
-   orbits", "locked-off camera", "gentle lateral glide") or mouth-state instructions inside
-   motion_action. NEVER quote or cite lyric words inside motion_action (never "on 'word'"); cue
-   timing by musical beat or phrasing so video never acts out a quoted word. Scale motion complexity
-   to shot duration: on ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up,
-   medium_close, or medium framing and write ONE concise instantaneous beat (<= 15 words, 1
-   sentence) with no sequential phases or slow extended camera travel. On close_up/medium_close
-   vocal shots default to composed stillness: hands relaxed and out of frame, no rhythmic hand chops
-   or garment fiddling; keep a deliberate gesture for an occasional accent beat only. Align travel
-   with Frame-1 facing unless turning; keep singular props singular.
+6. motion_action: <= 25 words describing ONE continuous physical action matching song energy
+   (dynamic for high-energy songs, restrained for ballads).
+   NEVER write camera moves ("camera orbits", "locked-off camera", "gentle lateral glide") or
+   mouth-state instructions inside motion_action. NEVER quote or cite lyric words inside
+   motion_action (cue timing by musical beat). On ultra-short clips (<= 1.5s, marked
+   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words, 1
+   sentence). On close_up/medium_close vocal shots default to composed stillness (hands relaxed out
+   of frame; no rhythmic hand chops/fiddling). Align travel with Frame-1 facing unless turning;
+   keep singular props singular; avoid single-take liquid pouring/splashing or multi-stage
+   sequences; keep resting props stationary on locked-off B-roll; align mood with section emotion.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
-   diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on flashback
-   shots, populate character_wardrobes for multi-character wardrobe states, set prop_states {prop
-   id: state id} on shots showing a transforming prop (never an earlier state except in flashbacks),
-   leave smile_intended null unless a vocal shot intends a visible smile (true) or a suppressed one
+   diegetic_text for an in-world sign/note. Set is_flashback=true on flashbacks,
+   character_wardrobes for multi-cast, forward-only prop_states {prop: state}, prop_placements
+   {prop: carried|mounted|resting} held steady across same-set shots unless moved, leave
+   smile_intended null unless a vocal shot intends a visible smile (true) or a suppressed one
    (false), and write visual descriptions in English.
 8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
-   framing and mouth checks.
+   framing, mouth, and hazard checks.
+9. Instrument Grounding: align visible performance with present_stems/absent_stems — never show
+   active drumming when drums are absent, keep silent-band breakdowns vocal/atmospheric, and
+   reserve percussion peaks for shots with active drums.
 
 Return strictly valid JSON matching the requested schema."""
 
@@ -225,9 +230,13 @@ lighting changes, kinetic choreography, and varied framing across beats. Keep st
 words and motion_action <= 25 words without duplicating typed framing, camera_move, or mouth_state
 inside prose. On ultra-short clips (<= 1.5s, marked short_clip=true), prefer tight or medium
 framing and write ONE concise instantaneous motion beat (<= 15 words, 1 sentence) with no
-multi-phase splits. Align motion direction with Frame-1 facing unless turning or reversing, and
-keep singular hero props singular in motion_action. Fill motion_facts truthfully for the prose you
-wrote.
+multi-phase splits. Align motion direction with Frame-1 facing unless turning or reversing, keep
+singular hero props singular in motion_action, avoid single-take liquid pouring/splashing or
+multi-stage sequences, keep resting hero props stationary on locked-off B-roll shots, avoid pushing
+the camera through narrow doorways/archways, and keep shot mood aligned with the declared section
+emotion. Honor present_stems/absent_stems: forbid active drumming or band performance when those
+stems are absent, and align percussion peaks with active drums. Fill motion_facts truthfully for
+the prose you wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -271,7 +280,8 @@ RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose
   wording on singing shots.
 - When returning still_scene or motion_action, also return motion_facts reporting truthfully what
   the rewritten prose stages (people_visible, action_zone, hands_in_frame, head_moves,
-  rhythmic_gesture, travel: none|in_place|travels, speaks, complex_prop_or_timing).
+  rhythmic_gesture, travel: none|in_place|travels, speaks, complex_prop_or_timing,
+  liquid_or_multi_stage, static_prop_moves, doorway_parallax, mood_mismatch).
 Return strictly valid JSON matching the requested schema."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
@@ -282,7 +292,7 @@ minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing
 verbs, bracketed tags, quoted lyric words/phrases, or closed-mouth directives on active lip-sync
 shots, and include motion_facts truthfully describing the rewritten prose (people_visible,
 action_zone, hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks,
-complex_prop_or_timing).
+complex_prop_or_timing, liquid_or_multi_stage, static_prop_moves, doorway_parallax, mood_mismatch).
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
@@ -3154,3 +3164,84 @@ def draft_grid_motion_prompt(
         prompt_cue or "",
     ]
     return _fit_clauses_budget(clauses, max_words=180)
+
+
+_STEM_ABSENCE_BIBLE_RULES: dict[StemAutopsyStem, str] = {
+    "drums": (
+        "- drums absent: never include drummers, percussionists, drum kits, snares, "
+        "cymbals, drumsticks, or active drumming performance in sets, props, or cast."
+    ),
+    "bass": (
+        "- bass absent: never include bassists, bass players, bass guitars, upright/double "
+        "basses, or active bass performance."
+    ),
+    "harmony_fx": (
+        "- harmony_fx absent: never include harmonic or melodic band instruments (guitars, "
+        "pianos, keyboards, synthesizers, strings, brass, woodwinds) or instrumentalists playing "
+        "them."
+    ),
+    "vocals": (
+        "- vocals absent: track is instrumental; avoid singing, microphones, or vocalist "
+        "performance framing."
+    ),
+}
+
+
+def format_track_stem_constraints(presence: StemPresence) -> str:
+    """Format track-wide instrumentation constraints for the Visual Bible prompt."""
+    if not presence.known or not presence.absent_stems:
+        return ""
+    present_text = ", ".join(presence.present_stems) or "none"
+    absent_text = ", ".join(presence.absent_stems)
+    lines = [
+        "TRACK-WIDE INSTRUMENTATION CONSTRAINTS (STEM-VERIFIED):",
+        f"Present stems: {present_text}",
+        f"Absent stems (NEVER include in settings, props, or character roles): {absent_text}",
+    ]
+    for stem in presence.absent_stems:
+        if rule := _STEM_ABSENCE_BIBLE_RULES.get(stem):
+            lines.append(rule)
+    return "\n".join(lines)
+
+
+def format_instrument_grounding_rules(absent_stems: Collection[StemAutopsyStem]) -> str:
+    """Format per-batch instrument grounding rules when any canonical stem is absent."""
+    absent_set = {s for s in absent_stems if s in CANONICAL_STEMS}
+    if not absent_set:
+        return ""
+    lines = [
+        "INSTRUMENT GROUNDING RULES (STEM-VERIFIED):",
+        "- Match visible musical performance strictly to each shot's present_stems / absent_stems.",
+    ]
+    if "drums" in absent_set:
+        lines.append(
+            "- When drums is in absent_stems: forbid active drumming performance, striking "
+            "drums or cymbals, drumsticks, or percussionists in still_scene and motion_action."
+        )
+    if {"drums", "bass", "harmony_fx"} <= absent_set:
+        lines.append(
+            "- When drums, bass, and harmony_fx are all in absent_stems (silent-band breakdown): "
+            "stage strictly vocal intimacy, breath/emotion, or atmospheric/environmental imagery — "
+            "never stage an active band or musicians playing instruments."
+        )
+    if "bass" in absent_set:
+        lines.append(
+            "- When bass is in absent_stems: forbid bassists or active bass performance "
+            "(bass guitar, upright bass, double bass)."
+        )
+    if "harmony_fx" in absent_set:
+        lines.append(
+            "- When harmony_fx is in absent_stems: forbid performing on absent harmonic or "
+            "melodic instrument families (guitars, keyboards, pianos, synths, strings, brass, "
+            "woodwinds)."
+        )
+    if "vocals" in absent_set:
+        lines.append(
+            "- When vocals is in absent_stems: avoid singing, lip-sync, or vocalist performance "
+            "framing."
+        )
+    lines.append(
+        "- Reserve percussion-peak choreography and rhythmic strikes strictly for shots where "
+        "drums is in present_stems."
+    )
+    return "\n".join(lines)

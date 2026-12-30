@@ -14,7 +14,7 @@ import bisect
 import itertools
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -904,6 +904,7 @@ def cut_points(
     snap_sections: bool = False,
     pacing_plugin: str | None = None,
     genre_override: str = "auto",
+    section_target_asl: Mapping[str, float] | None = None,
 ) -> list[float]:
     """Shot boundaries from 0 to the song's end, on bar lines or phrase boundaries.
 
@@ -922,7 +923,11 @@ def cut_points(
         from mvdirector.planning.scored_cutter import minimum_floor, scored_cut_points
 
         scored = scored_cut_points(
-            analysis, video, handoff_cuts=handoff_cuts, genre_override=genre_override
+            analysis,
+            video,
+            handoff_cuts=handoff_cuts,
+            genre_override=genre_override,
+            section_target_asl=section_target_asl,
         )
         if scored:
             floor = minimum_floor(analysis, video, genre_override)
@@ -1328,6 +1333,7 @@ def segment(
     snap_sections: bool = False,
     pacing_plugin: str | None = None,
     genre_override: str = "auto",
+    section_target_asl: Mapping[str, float] | None = None,
 ) -> list[Segment]:
     points = cut_points(
         analysis,
@@ -1335,6 +1341,7 @@ def segment(
         snap_sections=snap_sections,
         pacing_plugin=pacing_plugin,
         genre_override=genre_override,
+        section_target_asl=section_target_asl,
     )
     transitions: list[str | None] = [None] * max(0, len(points) - 1)
     if video.cut_mode == "scored" and video.transition_typing == "auto":

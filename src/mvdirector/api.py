@@ -227,6 +227,7 @@ __all__ = [
     "load_status",
     "lock_dual_plates",
     "lock_plate",
+    "lock_plate_panel",
     "lock_plate_turnaround",
     "lock_previz",
     "lock_prop",
@@ -1752,14 +1753,40 @@ def lock_plate(
     set_name: str,
     *,
     spot: Path | None = None,
+    is_user_photo: bool = False,
 ) -> Path:
     """Lock an image as a set's plate (and optional close-up spot plate on ``spot_path``)."""
     project = open_project(project_dir)
     with project.edit_manifest() as manifest:
-        locked = plates_mod.lock_plate(project, manifest, image, set_name)
+        locked = plates_mod.lock_plate(
+            project, manifest, image, set_name, is_user_photo=is_user_photo
+        )
         if spot is not None:
             plates_mod.lock_spot_plate(project, manifest, spot, set_name)
         return locked
+
+
+def lock_plate_panel(
+    project_dir: ProjectRef,
+    image: Path,
+    set_name: str,
+    angle: str,
+    *,
+    is_user_photo: bool = False,
+    compose_sheet: bool = True,
+) -> Path:
+    """Lock a single angle image (wide, reverse, side, detail) onto a set's turnaround panels."""
+    project = open_project(project_dir)
+    with project.edit_manifest() as manifest:
+        return plates_mod.lock_plate_panel(
+            project,
+            manifest,
+            image,
+            set_name,
+            angle,
+            is_user_photo=is_user_photo,
+            compose_sheet=compose_sheet,
+        )
 
 
 def lock_dual_plates(
@@ -1781,12 +1808,17 @@ def generate_plate_turnaround(
     count: int = 1,
     lock: bool = True,
     inset: float = 0.012,
+    preserve_uploaded_angles: bool = True,
     comfy_provider: ComfyEndpointProvider | None = None,
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
 ) -> PlateTurnaroundResult:
-    """Generate a 2x2 multi-angle turnaround sheet from one approved set plate."""
+    """Generate a 2x2 multi-angle turnaround sheet from an approved set plate.
+
+    When ``preserve_uploaded_angles=True`` and all 4 angles are already creator-uploaded
+    originals on disk, composes the 2x2 sheet locally with zero GPU lease.
+    """
     if isinstance(inset, bool) or not 0.0 <= inset < 0.2:
         raise ConfigError(f"Turnaround panel inset must be in [0.0, 0.2), got {inset!r}.")
     if isinstance(count, bool) or count < 1:
@@ -1795,13 +1827,29 @@ def generate_plate_turnaround(
     project = open_project(project_dir)
     manifest = project.load_manifest()
     scene = plates_mod.find_set(manifest, set_name)
-    if not scene.plate:
+
+    if preserve_uploaded_angles:
+        with project.run_lock():
+            fresh_manifest = project.load_manifest()
+            direct_result = plates_mod.compose_direct_turnaround_if_complete(
+                project, fresh_manifest, set_name, lock=lock
+            )
+            if direct_result is not None:
+                if lock:
+                    project.save_manifest(fresh_manifest)
+                project.storage.push()
+                return direct_result
+            manifest = fresh_manifest
+            scene = plates_mod.find_set(manifest, set_name)
+
+    seed_rel = scene.plate or scene.panel()
+    if not seed_rel:
         raise ConfigError(
             f"Lock a plate for '{scene.name}' before generating a turnaround: "
             f'`mvd plates lock <image> --set "{scene.name}"`.'
         )
-    if not project.path(scene.plate).is_file():
-        raise ConfigError(f"Plate file for '{scene.name}' is missing: {scene.plate}")
+    if not project.path(seed_rel).is_file():
+        raise ConfigError(f"Plate file for '{scene.name}' is missing: {seed_rel}")
     templates = load_templates(project, ["still"])
     plates_mod.resolve_ref_workflow(templates, f"generate turnaround for '{scene.name}'")
     budget = _build_run_budget(
@@ -1819,6 +1867,7 @@ def generate_plate_turnaround(
             count=count,
             lock=lock,
             inset=inset,
+            preserve_uploaded_angles=preserve_uploaded_angles,
             cancel_event=cancel_event,
             budget=budget,
         )
@@ -1905,11 +1954,19 @@ def lock_plate_turnaround(
     set_name: str,
     *,
     inset: float = 0.012,
+    preserve_uploaded_angles: bool = True,
 ) -> SetDesign:
     """Lock a 2x2 multi-angle set turnaround sheet and crop its 4 angle panels."""
     project = open_project(project_dir)
     with project.edit_manifest() as manifest:
-        return plates_mod.lock_turnaround(project, manifest, Path(image), set_name, inset=inset)
+        return plates_mod.lock_turnaround(
+            project,
+            manifest,
+            Path(image),
+            set_name,
+            inset=inset,
+            preserve_uploaded_angles=preserve_uploaded_angles,
+        )
 
 
 def generate_props(

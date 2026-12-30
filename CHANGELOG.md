@@ -6,6 +6,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-30
+
+Minor release: multi-angle set photo uploads with per-angle provenance, verbatim preservation of uploaded angles during turnaround synthesis, and angle-aware Vision QC user-photo precedence (SF-83).
+
+### Added
+
+- **Per-angle set plate provenance** (#304, SF-83): optional `SetDesign.panel_sources` (`wide`/`reverse`/`side`/`detail` → `original` | `ai_generated`), omitted when empty so older manifests and workers are unaffected; `schemas/manifest.schema.json` updated. `SetDesign.has_user_photo_plate(angle=None)` resolves creator-photo precedence per angle.
+- **Angle photo locking** (#304): `generation.plates.lock_plate_panel`, `normalize_plate_angle`, `compose_plate_turnaround_sheet` (quadrant order matches `split_sheet(..., "grid", panel_names=PLATE_ANGLE_NAMES)`) and `compose_direct_turnaround_if_complete`.
+- **`preserve_uploaded_angles`** (#304), default `True`, on `generate_turnaround` / `lock_turnaround` and `api.generate_plate_turnaround` / `api.lock_plate_turnaround`: uploaded originals are kept verbatim, only missing angles are synthesized, and no GPU lease is taken when all four angles are uploaded.
+
+### Changed
+
+- **Angle-aware Vision QC** (#304): set-plate ground-truth and user-photo exemptions follow the angle panel actually attached to the shot (single-pass and blind-observer).
+- **Turnaround seeding** (#304): turnaround generation falls back to an uploaded angle panel when `SetDesign.plate` is unset. `lock_plate` and `edit_plate` keep `plate_is_user_photo` and `panel_sources` accurate (an AI edit marks that angle `ai_generated`).
+
+### Security
+
+- Panel paths are rejected when absolute, containing `..`, or passing through a symlink anywhere under the project root.
+
+## [2.13.0] - 2026-12-29
+
+Minor release: video Vision QC inherits an approved Frame 1's mouth posture on non-singing clips, a pre-flight open-mouth check for starting stills, and target-face attribution plus a closed-mouth guard for lip-sync scores (SF-82).
+
+### Added
+
+- **`mvdirector.qc.check_still_open_mouth()`** and `StillOpenMouthReport` / `DEFAULT_STILL_OPEN_MOUTH_THRESHOLD`: model-agnostic pre-flight check of whether a starting still's foreground faces have an open mouth, so hosts can warn before rendering a `performance` / `lock_mouth` clip from it. Takes a path or array; rejects symlinked, non-regular, empty, oversized and decompression-bomb files (#302).
+- **Lip-sync target-face attribution:** `SyncMeasurement` gains optional `face_box`, `face_center_x` and `face_height_fraction`, and the `lipsync` check records `scored_face_index`, `detected_face_count`, `target_face_matched`, scored face position/height and mouth-openness stats (`mouth_open_std`, `mouth_open_delta`, `mouth_open_p95`). Multi-face solo shots with face embeddings score the matched target vocalist (#302).
+- **`lipsync.measure_vocal_mouth_activity()`**: mouth-openness dispersion over the contiguous active vocal span (#302).
+
+### Changed
+
+- **Approved Frame 1 mouth posture is inherited** in video Vision QC (`_VIDEO_SCOPE_NOTE`, direction-beats rubric, Blind Observer note and shot spec) for `performance` and `lock_mouth` clips: only new articulation across frames 2 -> N is penalized, so a still that already shows an open mouth no longer burns retries against an impossible "mouths closed" rule. Stills, unapproved starts and `continue` handoffs are unchanged (#302).
+- **Closed-mouth lip-sync guard:** a high lip-sync score is capped below `lipsync_min` (`closed_mouth_anomaly`, `raw_correlation` kept) when landmarks show the scored mouth stayed closed through the vocals; whisper/soft delivery, held vowels, stylized characters and missing landmarks are exempt (#302).
+- `VideoQC.close()` releases a lazily created mouth landmarker, and `QualityGates.close()` now closes `VideoQC` (#302).
+
+## [2.12.0] - 2026-12-29
+
+Minor release: lip-sync, facial vitality and artifacts now outrank minor spec nitpicks when picking an exhausted shot's best take, a config toggle for polyphonic lip-sync demotion, hero-prop placement continuity, climactic chorus pacing, and four new typed motion/continuity hazards.
+
+### Added
+
+- **Polyphonic lip-sync toggle** (`planning.suppress_polyphonic_lipsync`, strict bool, default `true`): gates the pre-thinning polyphonic solo `LIPSYNC` → `PERFORMANCE` demotion and the post-direction polyphonic backstop. Set `false` to keep solo lip-sync across harmony or stacked-vocal passages (#297).
+- **Hero-prop placement continuity** (`PropPlacement`: `carried` / `mounted` / `resting`; `Shot.prop_placements`): the shot writer reports each visible hero prop's placement; within a run of consecutive same-set performer shots a shot without a placement inherits the last one, a single-shot `A → B → A` blip is stabilized, and b-roll props are always `resting`. Remaining jumps surface in prompt lint as `prop_placement_jump`, and the active placements are fed to the next shot batch (#297).
+- **Typed motion and continuity hazards** (`MotionFacts.liquid_or_multi_stage`, `static_prop_moves`, `doorway_parallax`, `mood_mismatch`): reported by the shot writer and retry rewrites, linted as `liquid_or_multi_stage_motion`, `broll_static_prop_drift`, `doorway_parallax_hazard` and `mood_tone_mismatch`, and extracted by the composed-prompt audit with verbatim-quote verification (no new prompt regexes). Locked-off b-roll with props also gets a "keep props stationary" motion clause (#297).
+- **Climactic chorus tightening:** with `video.cut_mode: scored`, a high-energy section whose planned average shot length lags its Visual Bible `section_beats[].target_asl_sec` by more than 15% is re-solved with a tighter window (respecting the floor and editorial locks). The final high section uses its window maximum as the target when no `target_asl_sec` is given (#297).
+
+### Changed
+
+- **Exhausted best-take ranking:** `AssetState.best_attempt()` still ranks clean passing takes first. When no take passed, it now prefers takes without fatal hard failures, then lip-sync, artifact cleanliness and facial vitality, ahead of a minor verified `vision_spec` miss (score ≥ 0.35) (#297).
+- **Wide performance blocking:** single-performer wide `PERFORMANCE` stills get an off-center rule-of-thirds blocking cue, unless `camera_side` is `center` or the scene already stages symmetry (#297).
+- **Rule-based b-roll fallbacks** rotate set dressing, motifs, vantages, framing, camera move and motion phrasing across consecutive fallback cutaways instead of repeating one template (#297).
+- **Audio-jargon lint** no longer flags a term that names a declared `visual_bible.props` entry (whole-phrase match) (#297).
+
+### Fixed
+
+- **Polyphonic turn sweep is linear again:** `_polyphonic_spans_from_turns` copied the remaining turn list on every iteration (O(N²)), so 5,000 alternating turns took ~20 ms locally and over 0.5 s on loaded CI runners. It now scans by index with the same early exit.
+
 ## [2.11.0] - 2026-12-28
 
 Minor release: opt-in FLF2V static camera pinning for drifting locked-off shots, start/end framing parity for auto end frames, a structured redesign escalation for complex timing and prop shots, cross-prompt audit findings persisted on shots, and new forensic QC rubric items.
