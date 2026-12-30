@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-29
+
+Minor release: video Vision QC inherits an approved Frame 1's mouth posture on non-singing clips, a pre-flight open-mouth check for starting stills, and target-face attribution plus a closed-mouth guard for lip-sync scores (SF-82).
+
+### Added
+
+- **`mvdirector.qc.check_still_open_mouth()`** and `StillOpenMouthReport` / `DEFAULT_STILL_OPEN_MOUTH_THRESHOLD`: model-agnostic pre-flight check of whether a starting still's foreground faces have an open mouth, so hosts can warn before rendering a `performance` / `lock_mouth` clip from it. Takes a path or array; rejects symlinked, non-regular, empty, oversized and decompression-bomb files (#302).
+- **Lip-sync target-face attribution:** `SyncMeasurement` gains optional `face_box`, `face_center_x` and `face_height_fraction`, and the `lipsync` check records `scored_face_index`, `detected_face_count`, `target_face_matched`, scored face position/height and mouth-openness stats (`mouth_open_std`, `mouth_open_delta`, `mouth_open_p95`). Multi-face solo shots with face embeddings score the matched target vocalist (#302).
+- **`lipsync.measure_vocal_mouth_activity()`**: mouth-openness dispersion over the contiguous active vocal span (#302).
+
+### Changed
+
+- **Approved Frame 1 mouth posture is inherited** in video Vision QC (`_VIDEO_SCOPE_NOTE`, direction-beats rubric, Blind Observer note and shot spec) for `performance` and `lock_mouth` clips: only new articulation across frames 2 -> N is penalized, so a still that already shows an open mouth no longer burns retries against an impossible "mouths closed" rule. Stills, unapproved starts and `continue` handoffs are unchanged (#302).
+- **Closed-mouth lip-sync guard:** a high lip-sync score is capped below `lipsync_min` (`closed_mouth_anomaly`, `raw_correlation` kept) when landmarks show the scored mouth stayed closed through the vocals; whisper/soft delivery, held vowels, stylized characters and missing landmarks are exempt (#302).
+- `VideoQC.close()` releases a lazily created mouth landmarker, and `QualityGates.close()` now closes `VideoQC` (#302).
+
 ## [2.12.0] - 2026-12-29
 
 Minor release: lip-sync, facial vitality and artifacts now outrank minor spec nitpicks when picking an exhausted shot's best take, a config toggle for polyphonic lip-sync demotion, hero-prop placement continuity, climactic chorus pacing, and four new typed motion/continuity hazards.
