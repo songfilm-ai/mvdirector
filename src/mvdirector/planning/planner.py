@@ -907,6 +907,13 @@ class ShotCreative(_Reply):
     mirror_staging: bool = False
     composited_surface: Literal["screen", "mirror", "sign"] | None = None
     props: list[str] = Field(default_factory=list)
+    focal_objects: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Distinct physical hero objects or props visible in this shot (omit characters, "
+            "wardrobe, lighting, camera terms, and set architecture)."
+        ),
+    )
     camera_angle: CameraAnglePreset | None = None
     camera_side: Literal["", "left", "center", "right"] = ""
     look_direction: Literal["", "screen_left", "screen_right", "camera"] = ""
@@ -1034,6 +1041,27 @@ class ShotCreative(_Reply):
     @classmethod
     def _tolerate_prompt_labels(cls, value: object) -> object:
         return value if isinstance(value, dict) else None
+
+    @field_validator("focal_objects", mode="before")
+    @classmethod
+    def _coerce_focal_objects(cls, value: object) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            norm = sanitize_prompt_text(item, max_chars=60)
+            if not norm:
+                continue
+            key = norm.casefold()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(norm)
+                if len(cleaned) >= 8:
+                    break
+        return cleaned
 
     @field_validator("anchor_line", "visual_setup", mode="before")
     @classmethod
@@ -4878,6 +4906,7 @@ def _build_static_insert_companion(
             companion.spec.motion_action if companion.spec else companion.motion_prompt
         )
         b_props = list(companion.spec.prop_focus) if companion.spec else []
+        b_focal_objects = list(companion.spec.focal_objects) if companion.spec else []
         companion.camera_side, companion.spec = comp_side, ShotSpec()
         update_shot_spec(
             companion,
@@ -4889,6 +4918,7 @@ def _build_static_insert_companion(
             still_scene=b_still,
             motion_action=b_motion,
             prop_focus=b_props,
+            focal_objects=b_focal_objects,
             is_tight_insert=False,
         )
         return companion
@@ -11111,6 +11141,22 @@ def _apply_creative(
         allow_multicut and creative.allow_cuts and shot.composited_surface is None
     )
     shot.props = _resolve_props(bible, creative.props, shot.id)
+    unresolved_props = [
+        cleaned
+        for raw in creative.props
+        if isinstance(raw, str)
+        and (cleaned := sanitize_prompt_text(raw.replace("_", " "), max_chars=60))
+        and bible.find_prop(raw) is None
+    ]
+    effective_focal_objects: list[str] = []
+    seen_focal: set[str] = set()
+    for obj in (*creative.focal_objects, *unresolved_props):
+        key = obj.casefold()
+        if key not in seen_focal:
+            seen_focal.add(key)
+            effective_focal_objects.append(obj)
+            if len(effective_focal_objects) >= 8:
+                break
     shot.prop_states = _resolve_prop_states(bible, creative.prop_states, shot.props, shot.id)
     shot.prop_placements = _resolve_prop_placements(
         bible, creative.prop_placements, shot.props, is_broll=(shot.type is ShotType.BROLL)
@@ -11161,6 +11207,7 @@ def _apply_creative(
 
     if shot.props:
         kept_props: list[str] = []
+        excluded_prop_keys: set[str] = set()
         for pid in shot.props:
             prop_obj = bible.find_prop(pid)
             if prop_obj is not None and prompts.is_prop_excluded_or_destroyed(
@@ -11172,9 +11219,23 @@ def _apply_creative(
                     shot.id,
                     prop_obj.id,
                 )
+                excluded_prop_keys.add(prop_obj.id.replace("_", " ").replace("-", " ").casefold())
+                excluded_prop_keys.add(prop_obj.name.replace("_", " ").replace("-", " ").casefold())
                 continue
             kept_props.append(pid)
         shot.props = kept_props
+        if excluded_prop_keys and effective_focal_objects:
+            effective_focal_objects = [
+                obj
+                for obj in effective_focal_objects
+                if obj.replace("_", " ").replace("-", " ").casefold() not in excluded_prop_keys
+            ]
+    if effective_focal_objects and raw_still_scene:
+        effective_focal_objects = [
+            obj
+            for obj in effective_focal_objects
+            if not prompts.is_prop_excluded_or_destroyed(obj, obj, raw_still_scene)
+        ]
 
     effective_contains_people = (
         False
@@ -11246,6 +11307,7 @@ def _apply_creative(
         "ensemble_stage": creative.ensemble_stage,
         "background_crowd_receding": background_crowd_receding,
         "mirror_staging": effective_mirror_staging,
+        "focal_objects": effective_focal_objects,
     }
     if effective_is_uninhabited is not None:
         spec_kwargs["is_uninhabited"] = effective_is_uninhabited
@@ -11754,6 +11816,7 @@ def apply_rule_based_cutaway(
             still_scene=scene_body[0].upper() + scene_body[1:],
             motion_action=_clean_spec_motion_action(motion_raw),
             prop_focus=[prop.id],
+            focal_objects=[prop.name],
             is_tight_insert=(cutaway_framing is Framing.CLOSE_UP),
             contains_people=collective_atmosphere,
             is_uninhabited=(not collective_atmosphere),
@@ -11827,6 +11890,7 @@ def apply_rule_based_cutaway(
         still_scene=scene_body[0].upper() + scene_body[1:],
         motion_action=_clean_spec_motion_action(motion_raw),
         prop_focus=[],
+        focal_objects=[],
         is_tight_insert=(cutaway_framing is Framing.CLOSE_UP),
         contains_people=collective_atmosphere,
         is_uninhabited=(not collective_atmosphere),
@@ -11862,6 +11926,8 @@ def _apply_rule_based(
             mouth_state=MouthStateMode.SINGING,
             still_scene=f"The singer singing directly to camera, {energy} mood, {shot.setting}.",
             motion_action="The singer performs the line to camera with natural head movement.",
+            prop_focus=[],
+            focal_objects=[],
             contains_people=True,
             is_uninhabited=False,
             subject_locomotion="in_place",
@@ -11884,6 +11950,8 @@ def _apply_rule_based(
         mouth_state=MouthStateMode.CLOSED,
         still_scene=f"The singer moving to the music, {energy} mood, {shot.setting}.",
         motion_action="The singer moves naturally with the music.",
+        prop_focus=[],
+        focal_objects=[],
         contains_people=True,
         is_uninhabited=False,
         subject_locomotion="in_place",

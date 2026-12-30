@@ -2009,6 +2009,14 @@ class ShotSpec(StrictModel):
         default_factory=list,
         description="Optional subset of shot prop IDs emphasized as primary visual focus.",
     )
+    focal_objects: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional list of distinct physical hero objects or props prominently visible in "
+            "this shot (used for preflight reference-coverage linting without prose stopword "
+            "dictionaries)."
+        ),
+    )
     atmosphere_cue: str = Field(
         default="",
         description="Optional single-clause environmental atmosphere accent.",
@@ -2181,6 +2189,8 @@ class ShotSpec(StrictModel):
             data.pop("mirror_staging", None)
         if not self.lighting_override_user_owned:
             data.pop("lighting_override_user_owned", None)
+        if not self.focal_objects:
+            data.pop("focal_objects", None)
         return data
 
     @field_validator("still_scene", "motion_action", "atmosphere_cue", mode="before")
@@ -2204,6 +2214,11 @@ class ShotSpec(StrictModel):
         return sanitize_rule_list(
             value, field_name="negative_additions", max_items=16, max_chars=80
         )
+
+    @field_validator("focal_objects", mode="before")
+    @classmethod
+    def _clean_focal_objects(cls, value: Any) -> list[str]:
+        return sanitize_rule_list(value, field_name="focal_objects", max_items=8, max_chars=60)
 
 
 def allows_receding_rear_crowd(
