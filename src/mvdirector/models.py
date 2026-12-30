@@ -18,6 +18,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
@@ -371,9 +372,33 @@ class VideoStyle(str, Enum):
 # --------------------------------------------------------------------------- analysis
 
 
+def _reject_bool_number(value: Any, info: ValidationInfo) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{info.field_name} must be a number, not a boolean.")
+    return value
+
+
+def _reject_non_bool(value: Any, info: ValidationInfo) -> Any:
+    if not isinstance(value, bool):
+        raise ValueError(f"{info.field_name} must be a boolean.")
+    return value
+
+
+def _strip_nonempty_str(value: str, info: ValidationInfo) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{info.field_name} must not be blank.")
+    return cleaned
+
+
 class TimeSpan(StrictModel):
     start: float
     end: float
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
 
     @property
     def duration(self) -> float:
@@ -734,25 +759,6 @@ class BroadcastAudioQA(StrictModel):
     splice_clicks: list[float] = Field(default_factory=list)
 
 
-def _reject_bool_number(value: Any, info: ValidationInfo) -> Any:
-    if isinstance(value, bool):
-        raise ValueError(f"{info.field_name} must be a number, not a boolean.")
-    return value
-
-
-def _reject_non_bool(value: Any, info: ValidationInfo) -> Any:
-    if not isinstance(value, bool):
-        raise ValueError(f"{info.field_name} must be a boolean.")
-    return value
-
-
-def _strip_nonempty_str(value: str, info: ValidationInfo) -> str:
-    cleaned = value.strip()
-    if not cleaned:
-        raise ValueError(f"{info.field_name} must not be blank.")
-    return cleaned
-
-
 class DspProfile(StrictModel):
     """Stage 1 Module A track-level spectral, psychoacoustic, dynamic, and spatial DSP metrics."""
 
@@ -933,6 +939,7 @@ class BlindGutProfile(StrictModel):
 
 
 StemAutopsyStem = Literal["vocals", "drums", "bass", "harmony_fx"]
+CANONICAL_STEMS: tuple[StemAutopsyStem, ...] = ("vocals", "drums", "bass", "harmony_fx")
 StemAutopsyLayer = Literal[
     "performance_and_framing",
     "edit_cadence",
@@ -1075,11 +1082,50 @@ class StemAutopsyReport(StrictModel):
     )
     events: list[StemAutopsyEvent] = Field(default_factory=list)
     fatigue_override_zones: list[FatigueZone] = Field(default_factory=list)
+    stem_active_spans: dict[StemAutopsyStem, list[TimeSpan]] = Field(
+        default_factory=dict,
+        description=(
+            "Per-canonical-stem active time spans in seconds computed from bleed-suppressed "
+            "clean_stems envelopes. Empty dict indicates a legacy/unmeasured report; present "
+            "canonical keys with empty lists indicate measured silent stems."
+        ),
+    )
 
     @field_validator("bpm", "target_fps", "pre_beat_anticipation_frames", mode="before")
     @classmethod
     def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_number(value, info)
+
+    @field_validator("stem_active_spans", mode="before")
+    @classmethod
+    def _check_active_spans_shape(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                "stem_active_spans must be a mapping of canonical stem to TimeSpan list."
+            )
+        for key, spans in value.items():
+            if not isinstance(spans, (list, tuple)):
+                raise ValueError(f"stem_active_spans[{key!r}] must be a list of TimeSpan objects.")
+        return value
+
+    @field_validator("stem_active_spans")
+    @classmethod
+    def _check_active_spans_bounds(
+        cls, value: dict[StemAutopsyStem, list[TimeSpan]]
+    ) -> dict[StemAutopsyStem, list[TimeSpan]]:
+        for stem, spans in value.items():
+            for sp in spans:
+                if (
+                    not math.isfinite(sp.start)
+                    or not math.isfinite(sp.end)
+                    or sp.start < 0.0
+                    or sp.end <= sp.start
+                ):
+                    raise ValueError(
+                        f"stem_active_spans[{stem!r}] contains invalid span "
+                        f"({sp.start}, {sp.end}): require finite start >= 0.0 and end > start."
+                    )
+        return value
 
     @field_validator("stem_routing_summary", mode="before")
     @classmethod
@@ -1341,6 +1387,222 @@ class Analysis(StrictModel):
                 f"this build reads version {ANALYSIS_SCHEMA_VERSION}."
             )
         return version
+
+
+def stem_role_to_canonical(role: StemRole) -> StemAutopsyStem:
+    """Map a multi-stem pack ``StemRole`` to one of the 4 canonical stems."""
+    if role in ("lead_vocals", "backing_vocals", "vocals"):
+        return "vocals"
+    if role in ("drums", "percussion"):
+        return "drums"
+    if role == "bass":
+        return "bass"
+    return "harmony_fx"
+
+
+@dataclass(frozen=True)
+class StemPresence:
+    """Unified stem instrumentation presence for either track-wide or [start, end] shot scope."""
+
+    known: bool
+    present_stems: tuple[StemAutopsyStem, ...]
+    absent_stems: tuple[StemAutopsyStem, ...]
+    present_labels: tuple[str, ...] = ()
+
+    def is_present(self, stem: StemAutopsyStem) -> bool:
+        return self.known and stem in self.present_stems
+
+    def is_absent(self, stem: StemAutopsyStem) -> bool:
+        return self.known and stem in self.absent_stems
+
+    @property
+    def is_silent_band(self) -> bool:
+        """True when all accompaniment stems (drums, bass, harmony_fx) are measured absent."""
+        return (
+            self.known
+            and "drums" in self.absent_stems
+            and "bass" in self.absent_stems
+            and "harmony_fx" in self.absent_stems
+        )
+
+    @property
+    def is_vocal_only(self) -> bool:
+        """True when vocals are active and all band stems are measured absent."""
+        return self.is_present("vocals") and self.is_silent_band
+
+
+def _spans_active_in_interval(
+    spans: Sequence[TimeSpan],
+    start: float,
+    end: float,
+    *,
+    min_fraction: float,
+    min_overlap_seconds: float,
+) -> bool:
+    dur = end - start
+    if dur <= 0.0 or not spans:
+        return False
+    clipped = [
+        (max(start, sp.start), min(end, sp.end))
+        for sp in spans
+        if min(end, sp.end) > max(start, sp.start)
+    ]
+    if not clipped:
+        return False
+    clipped.sort()
+    overlap = 0.0
+    cur_s, cur_e = clipped[0]
+    for s, e in clipped[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            overlap += cur_e - cur_s
+            cur_s, cur_e = s, e
+    overlap += cur_e - cur_s
+    return overlap > 0.0 and (
+        (overlap / dur + 1e-9 >= min_fraction) or (overlap + 1e-9 >= min_overlap_seconds)
+    )
+
+
+def _spans_active_track_wide(spans: Sequence[TimeSpan]) -> bool:
+    return sum(sp.duration for sp in spans) > 0.0
+
+
+def _tracks_active(
+    tracks: Sequence[StemTrackInfo],
+    *,
+    start: float | None,
+    end: float | None,
+    min_fraction: float,
+    min_overlap_seconds: float,
+) -> bool:
+    if start is not None and end is not None:
+        all_spans = [sp for t in tracks for sp in t.active_spans]
+        return _spans_active_in_interval(
+            all_spans,
+            start,
+            end,
+            min_fraction=min_fraction,
+            min_overlap_seconds=min_overlap_seconds,
+        )
+    return any(_spans_active_track_wide(t.active_spans) or t.active_fraction > 0.01 for t in tracks)
+
+
+def resolve_stem_presence(
+    analysis: Analysis | None,
+    *,
+    start: float | None = None,
+    end: float | None = None,
+    min_fraction: float = 0.20,
+    min_overlap_seconds: float = 0.75,
+) -> StemPresence:
+    """Resolve canonical stem presence for track-wide or ``[start, end]`` shot scope."""
+    if (start is None) != (end is None):
+        raise ValueError("start and end must both be provided or both omitted.")
+    if analysis is None:
+        return StemPresence(known=False, present_stems=(), absent_stems=(), present_labels=())
+    if (
+        start is not None
+        and end is not None
+        and (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not (math.isfinite(start) and math.isfinite(end) and start >= 0.0 and end > start)
+        )
+    ):
+        return StemPresence(known=False, present_stems=(), absent_stems=(), present_labels=())
+
+    pack = analysis.stems if (analysis.stems is not None and bool(analysis.stems.stems)) else None
+    autopsy_spans = (
+        analysis.stem_autopsy.stem_active_spans
+        if (analysis.stem_autopsy is not None and bool(analysis.stem_autopsy.stem_active_spans))
+        else None
+    )
+
+    bucket_tracks: dict[StemAutopsyStem, list[StemTrackInfo]] = {c: [] for c in CANONICAL_STEMS}
+    instrumental_tracks: list[StemTrackInfo] = []
+    pack_is_complete_explicit = False
+    if pack is not None:
+        has_instrumental_catchall = any(t.role == "instrumental" for t in pack.stems)
+        has_explicit_instruments = any(
+            stem_role_to_canonical(t.role) != "vocals" and t.role != "instrumental"
+            for t in pack.stems
+        )
+        pack_is_complete_explicit = (not has_instrumental_catchall) and has_explicit_instruments
+        for track in pack.stems:
+            if track.role == "instrumental":
+                instrumental_tracks.append(track)
+            else:
+                bucket_tracks[stem_role_to_canonical(track.role)].append(track)
+
+    status: dict[StemAutopsyStem, bool | None] = {}
+    for c in CANONICAL_STEMS:
+        if bucket_tracks[c]:
+            status[c] = _tracks_active(
+                bucket_tracks[c],
+                start=start,
+                end=end,
+                min_fraction=min_fraction,
+                min_overlap_seconds=min_overlap_seconds,
+            )
+        elif pack_is_complete_explicit:
+            status[c] = False
+        elif autopsy_spans is not None and c in autopsy_spans:
+            spans = autopsy_spans[c]
+            if start is not None and end is not None:
+                status[c] = _spans_active_in_interval(
+                    spans,
+                    start,
+                    end,
+                    min_fraction=min_fraction,
+                    min_overlap_seconds=min_overlap_seconds,
+                )
+            else:
+                status[c] = _spans_active_track_wide(spans)
+        elif c == "harmony_fx" and instrumental_tracks:
+            status[c] = _tracks_active(
+                instrumental_tracks,
+                start=start,
+                end=end,
+                min_fraction=min_fraction,
+                min_overlap_seconds=min_overlap_seconds,
+            )
+        else:
+            status[c] = None
+
+    present_stems = tuple(c for c in CANONICAL_STEMS if status[c] is True)
+    absent_stems = tuple(c for c in CANONICAL_STEMS if status[c] is False)
+    known = bool(present_stems or absent_stems)
+
+    present_labels: tuple[str, ...]
+    if pack is not None:
+        active_pack_hits: list[tuple[float, str]] = []
+        for track in pack.stems:
+            if track.role in ("lead_vocals", "vocals"):
+                continue
+            if _tracks_active(
+                [track],
+                start=start,
+                end=end,
+                min_fraction=min_fraction,
+                min_overlap_seconds=min_overlap_seconds,
+            ):
+                active_pack_hits.append((track.energy_share, track.name))
+        if active_pack_hits:
+            active_pack_hits.sort(key=lambda item: item[0], reverse=True)
+            present_labels = tuple(name for _, name in active_pack_hits)
+        else:
+            present_labels = tuple(c for c in present_stems if c != "vocals")
+    else:
+        present_labels = tuple(c for c in present_stems if c != "vocals")
+
+    return StemPresence(
+        known=known,
+        present_stems=present_stems,
+        absent_stems=absent_stems,
+        present_labels=present_labels,
+    )
 
 
 # --------------------------------------------------------------------------------- qc

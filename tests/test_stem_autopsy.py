@@ -11,6 +11,7 @@ import hashlib
 import math
 import sys
 import types
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,15 +33,22 @@ from mvdirector.audio.stem_autopsy import (
 from mvdirector.config import ProjectConfig
 from mvdirector.errors import MediaToolError
 from mvdirector.models import (
+    CANONICAL_STEMS,
     STEM_AUTOPSY_LAYER_MAP,
     Analysis,
     BlindGutProfile,
     FatigueZone,
     PhysicalTemperature,
+    StemArrangement,
     StemAutopsyEvent,
     StemAutopsyReport,
+    StemPresence,
     StemRoutingSummary,
+    StemTrackInfo,
+    TimeSpan,
     VideoStyle,
+    resolve_stem_presence,
+    stem_role_to_canonical,
 )
 from mvdirector.project import Project
 from mvdirector.store import LocalAssetStorage
@@ -1638,3 +1646,520 @@ def test_chunked_extract_f0_matches_unchunked_librosa_yin() -> None:
     assert period is None
     assert chunked.shape == direct.shape
     assert np.allclose(chunked, direct, rtol=1e-5, atol=1e-4)
+
+
+# --------------------------------------------------------------------------- SF-97 M1 Tests
+
+
+def _sparse_backbeat_drums(
+    duration_sec: float = 12.0,
+    *,
+    hit_times: Sequence[float] = (),
+    sr: int = SR,
+) -> np.ndarray:
+    n = int(round(duration_sec * sr))
+    sig = np.zeros(n, dtype=np.float64)
+    for t0 in hit_times:
+        idx = int(round(t0 * sr))
+        hit_len = min(int(0.14 * sr), n - idx)
+        if hit_len > 16:
+            ht = np.arange(hit_len, dtype=np.float64) / float(sr)
+            sig[idx : idx + hit_len] += (
+                0.55
+                * np.sin(2.0 * np.pi * (95.0 * np.exp(-ht * 18.0) + 45.0) * ht)
+                * np.exp(-ht * 16.0)
+            )
+    return _to_stereo(sig)
+
+
+def test_sf97_m1_stem_active_spans_single_file_and_no_extra_stft(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-file fallback emits accurate stem_active_spans without extra STFT or RMS calls."""
+    import librosa
+
+    dur = 16.0
+    voc = _synth_vocals(dur, belt_span=(1.0, 7.0))
+    harm = _synth_harmony(dur, pad_amp=0.22)
+    mix_no_drums = voc + harm
+
+    # Verify _gate_bleed_and_noise with out_spans performs identical STFT/RMS call counts.
+    stems_map = {
+        "vocals": voc,
+        "drums": np.zeros_like(voc),
+        "bass": np.zeros_like(voc),
+        "harmony_fx": harm,
+    }
+    stft_calls = 0
+    rms_calls = 0
+    orig_stft = librosa.stft
+    orig_rms = sa._fast_stereo_rms_envelope
+
+    def _counting_stft(*args: Any, **kwargs: Any) -> Any:
+        nonlocal stft_calls
+        stft_calls += 1
+        return orig_stft(*args, **kwargs)
+
+    def _counting_rms(*args: Any, **kwargs: Any) -> Any:
+        nonlocal rms_calls
+        rms_calls += 1
+        return orig_rms(*args, **kwargs)
+
+    monkeypatch.setattr(librosa, "stft", _counting_stft)
+    monkeypatch.setattr(sa, "_fast_stereo_rms_envelope", _counting_rms)
+
+    clean_no_out, active_no_out = sa._gate_bleed_and_noise(stems_map, sr=SR, override_zones=())
+    stft_without = stft_calls
+    rms_without = rms_calls
+
+    stft_calls = 0
+    rms_calls = 0
+    spans_out: dict[Any, list[TimeSpan]] = {}
+    clean_with_out, active_with_out = sa._gate_bleed_and_noise(
+        stems_map, sr=SR, override_zones=(), out_spans=spans_out
+    )
+    assert stft_calls == stft_without
+    assert rms_calls == rms_without
+    assert active_with_out == active_no_out
+    for k in CANONICAL_STEMS:
+        assert np.array_equal(clean_with_out[k], clean_no_out[k])
+
+    monkeypatch.undo()
+
+    # Single-file fallback on vocal + harmony mix (CPU DSP fallback separates harmonic vs drums):
+    # drums must be silent, and harmony_fx covers the active mix.
+    rep = analyze_stem_autopsy(None, master_audio=mix_no_drums, sr=SR, bpm=120.0, use_ml=False)
+    assert set(rep.stem_active_spans.keys()) == set(CANONICAL_STEMS)
+    assert rep.stem_active_spans["drums"] == []
+    assert any(sp.overlap(0.5, 15.5) > 10.0 for sp in rep.stem_active_spans["harmony_fx"])
+
+    # With vocals stem + master_audio (no drums): vocals matches [1, 7], drums [].
+    rep_voc_mix = analyze_stem_autopsy(
+        {"vocals": voc}, master_audio=mix_no_drums, sr=SR, bpm=120.0, use_ml=False
+    )
+    assert rep_voc_mix.stem_active_spans["drums"] == []
+    assert any(sp.overlap(1.0, 7.0) > 4.0 for sp in rep_voc_mix.stem_active_spans["vocals"])
+    assert any(sp.overlap(0.5, 15.5) > 10.0 for sp in rep_voc_mix.stem_active_spans["harmony_fx"])
+
+    # Second-half drums only: [8s, 16s] covered, [0s, 7s] excluded.
+    drums_second_half = _synth_drums(dur, bpm=120.0, dropout_spans=[(0.0, 7.5)])
+    rep_half = analyze_stem_autopsy(
+        {"vocals": voc, "drums": drums_second_half, "harmony_fx": harm},
+        sr=SR,
+        bpm=120.0,
+        use_ml=False,
+    )
+    drum_spans = rep_half.stem_active_spans["drums"]
+    assert drum_spans
+    assert sum(sp.overlap(0.0, 7.0) for sp in drum_spans) == 0.0
+    assert sum(sp.overlap(8.0, 16.0) for sp in drum_spans) >= 6.0
+
+
+def test_sf97_m1_sparse_half_time_drums_preserved_and_short_blip_dropped() -> None:
+    """Sparse/half-time drum grooves merge across ~1.0s gaps; isolated <0.35s blips drop."""
+    dur = 12.0
+    # Half-time backbeat at 120 BPM (2 & 4 -> 1.0s intervals)
+    half_time_hits = [1.0 + i * 1.0 for i in range(9)]
+    drums_sparse = _sparse_backbeat_drums(dur, hit_times=half_time_hits)
+    rep_sparse = analyze_stem_autopsy({"drums": drums_sparse}, sr=SR, bpm=120.0, use_ml=False)
+    assert rep_sparse.stem_active_spans["drums"]
+    assert sum(sp.overlap(1.0, 10.0) for sp in rep_sparse.stem_active_spans["drums"]) >= 7.0
+
+    # 65 BPM sparse groove (~0.923s inter-beat gaps)
+    beat_65 = 60.0 / 65.0
+    hits_65 = [1.0 + i * beat_65 for i in range(10)]
+    drums_65 = _sparse_backbeat_drums(dur, hit_times=hits_65)
+    rep_65 = analyze_stem_autopsy({"drums": drums_65}, sr=SR, bpm=65.0, use_ml=False)
+    assert rep_65.stem_active_spans["drums"]
+    assert sum(sp.overlap(1.0, 10.0) for sp in rep_65.stem_active_spans["drums"]) >= 7.0
+
+    # Isolated < 0.35s bleed blip with no neighbors within 1.35s must be dropped.
+    drums_blip = _sparse_backbeat_drums(dur, hit_times=[5.0])
+    rep_blip = analyze_stem_autopsy({"drums": drums_blip}, sr=SR, bpm=120.0, use_ml=False)
+    assert rep_blip.stem_active_spans["drums"] == []
+
+
+def test_sf97_m1_backwards_compatibility_and_validation() -> None:
+    """Legacy reports, boolean rejection, bounds checks, silence, and sub-min tracks."""
+    # Legacy JSON without stem_active_spans loads with {}.
+    legacy_json = '{"track_id": "legacy_1", "bpm": 120.0}'
+    legacy_rep = StemAutopsyReport.model_validate_json(legacy_json)
+    assert legacy_rep.stem_active_spans == {}
+
+    # Boolean rejection on TimeSpan and stem_active_spans.
+    with pytest.raises(ValidationError):
+        TimeSpan(start=True, end=2.0)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        TimeSpan(start=0.0, end=False)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        StemAutopsyReport(stem_active_spans={"vocals": [{"start": True, "end": 2.0}]})  # type: ignore[dict-item]
+
+    # Bounds and shape validation on stem_active_spans.
+    with pytest.raises(ValidationError):
+        StemAutopsyReport(stem_active_spans={"vocals": [TimeSpan(start=-0.1, end=1.0)]})
+    with pytest.raises(ValidationError):
+        StemAutopsyReport(stem_active_spans={"vocals": [TimeSpan(start=2.0, end=2.0)]})
+    with pytest.raises(ValidationError):
+        StemAutopsyReport(stem_active_spans={"vocals": [TimeSpan(start=3.0, end=1.0)]})
+    with pytest.raises(ValidationError):
+        StemAutopsyReport(stem_active_spans="not_a_dict")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        StemAutopsyReport(stem_active_spans={"vocals": "not_a_list"})  # type: ignore[dict-item]
+
+    # Round-trip equality.
+    rep = StemAutopsyReport(
+        track_id="rt_1",
+        stem_active_spans={
+            "vocals": [TimeSpan(start=0.5, end=4.0)],
+            "drums": [],
+            "bass": [TimeSpan(start=1.0, end=3.5)],
+            "harmony_fx": [],
+        },
+    )
+    assert StemAutopsyReport.model_validate(rep.model_dump()) == rep
+    assert StemAutopsyReport.model_validate_json(rep.model_dump_json()) == rep
+
+    # Digital silence -> all 4 canonical keys with empty lists.
+    rep_silent = analyze_stem_autopsy(
+        {"vocals": np.zeros((SR * 3, 2), dtype=np.float32)}, sr=SR, use_ml=False
+    )
+    assert rep_silent.stem_active_spans == {k: [] for k in CANONICAL_STEMS}
+
+    # Sub-minimum (< 0.10s) -> unmeasured {}.
+    rep_sub = analyze_stem_autopsy(
+        {"harmony_fx": _to_stereo(0.2 * np.sin(2 * np.pi * 440.0 * _time_axis(0.05)))},
+        sr=SR,
+        use_ml=False,
+    )
+    assert rep_sub.stem_active_spans == {}
+
+
+def test_sf97_m1_percussion_peak_alignment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """drum_fill_transition and percussive_swell only survive when overlapping active drum spans."""
+    dur = 12.0
+    harm = _synth_harmony(dur, pad_amp=0.22)
+    rep_no_drums = analyze_stem_autopsy({"harmony_fx": harm}, sr=SR, bpm=120.0, use_ml=False)
+    assert rep_no_drums.stem_active_spans["drums"] == []
+    assert not any(
+        e.type in ("drum_fill_transition", "percussive_swell") for e in rep_no_drums.events
+    )
+
+    # Even if _analyze_drums produces phantom fill/swell outside drum spans, alignment drops them
+    # while keeping drum_dropout_void.
+    drums_second_half = _synth_drums(dur, bpm=120.0, dropout_spans=[(0.0, 6.0)])
+    monkeypatch.setattr(
+        sa,
+        "_analyze_drums",
+        lambda *_a, **_kw: [
+            {
+                "stem": "drums",
+                "type": "drum_fill_transition",
+                "audio_start_sec": 1.0,
+                "audio_end_sec": 2.0,
+                "confidence": 0.9,
+                "priority": "high",
+                "metrics": {"onset_density_ratio": 2.5},
+                "director_cue": "bridge_location_swap",
+                "editorial_lock": False,
+            },
+            {
+                "stem": "drums",
+                "type": "percussive_swell",
+                "audio_start_sec": 2.5,
+                "audio_end_sec": 3.5,
+                "confidence": 0.9,
+                "priority": "high",
+                "metrics": {"hf_4_16khz_rise_db": 12.0},
+                "director_cue": "whip_pan_or_match_cut_prep",
+                "editorial_lock": False,
+            },
+            {
+                "stem": "drums",
+                "type": "drum_dropout_void",
+                "audio_start_sec": 3.5,
+                "audio_end_sec": 5.0,
+                "confidence": 0.94,
+                "priority": "critical",
+                "metrics": {"drum_drop_db": 35.0},
+                "director_cue": "suppress_cuts_enforce_camera_glide",
+                "editorial_lock": True,
+            },
+            {
+                "stem": "drums",
+                "type": "drum_fill_transition",
+                "audio_start_sec": 8.0,
+                "audio_end_sec": 9.0,
+                "confidence": 0.9,
+                "priority": "high",
+                "metrics": {"onset_density_ratio": 2.5},
+                "director_cue": "bridge_location_swap",
+                "editorial_lock": False,
+            },
+        ],
+    )
+    rep = analyze_stem_autopsy(
+        {"drums": drums_second_half, "harmony_fx": harm}, sr=SR, bpm=120.0, use_ml=False
+    )
+    fills = [e for e in rep.events if e.type == "drum_fill_transition"]
+    swells = [e for e in rep.events if e.type == "percussive_swell"]
+    dropouts = [e for e in rep.events if e.type == "drum_dropout_void"]
+    assert len(fills) == 1 and fills[0].audio_start_sec >= 7.5
+    assert swells == []
+    assert len(dropouts) == 1
+
+
+def _make_track(
+    stem_id: str,
+    name: str,
+    role: Any,
+    spans: list[TimeSpan],
+    *,
+    active_fraction: float | None = None,
+    energy_share: float = 0.25,
+) -> StemTrackInfo:
+    frac = active_fraction if active_fraction is not None else (0.5 if spans else 0.0)
+    return StemTrackInfo(
+        id=stem_id,
+        name=name,
+        role=role,
+        path=f"inputs/stems/{stem_id}.wav",
+        active_fraction=frac,
+        energy_share=energy_share,
+        active_spans=spans,
+    )
+
+
+def _base_analysis(
+    *,
+    stems: StemArrangement | None = None,
+    autopsy_spans: dict[Any, list[TimeSpan]] | None = None,
+) -> Analysis:
+    report = (
+        StemAutopsyReport(stem_active_spans=autopsy_spans) if autopsy_spans is not None else None
+    )
+    return Analysis(
+        duration=24.0,
+        tempo_bpm=120.0,
+        beats=[0.0, 0.5],
+        bars=[0.0],
+        bar_intensity=[0.5],
+        vocal_windows=[],
+        stems=stems,
+        stem_autopsy=report,
+    )
+
+
+def test_sf97_m1_resolve_stem_presence_all_sources_and_boundaries() -> None:
+    """resolve_stem_presence handles multi-stem, 2-stem, partial, single-file, and legacy."""
+    # Role mapping across all StemRole categories.
+    assert stem_role_to_canonical("lead_vocals") == "vocals"
+    assert stem_role_to_canonical("backing_vocals") == "vocals"
+    assert stem_role_to_canonical("vocals") == "vocals"
+    assert stem_role_to_canonical("drums") == "drums"
+    assert stem_role_to_canonical("percussion") == "drums"
+    assert stem_role_to_canonical("bass") == "bass"
+    for harm_role in (
+        "guitar",
+        "keys",
+        "strings",
+        "synth",
+        "brass",
+        "woodwinds",
+        "instrumental",
+        "fx",
+        "other",
+    ):
+        assert stem_role_to_canonical(harm_role) == "harmony_fx"  # type: ignore[arg-type]
+
+    # Argument validation & None / legacy / invalid intervals.
+    with pytest.raises(ValueError):
+        resolve_stem_presence(None, start=0.0)
+    with pytest.raises(ValueError):
+        resolve_stem_presence(None, end=2.0)
+
+    assert resolve_stem_presence(None) == StemPresence(
+        known=False, present_stems=(), absent_stems=(), present_labels=()
+    )
+    legacy_analysis = _base_analysis(stems=None, autopsy_spans={})
+    assert resolve_stem_presence(legacy_analysis).known is False
+    assert resolve_stem_presence(legacy_analysis, start=2.0, end=2.0).known is False
+    assert resolve_stem_presence(legacy_analysis, start=float("nan"), end=2.0).known is False
+
+    # Negative interval bounds must return unknown even when stems/autopsy are populated.
+    a_single_basic = _base_analysis(
+        stems=None,
+        autopsy_spans={
+            "vocals": [TimeSpan(start=0.0, end=10.0)],
+            "drums": [],
+            "bass": [],
+            "harmony_fx": [],
+        },
+    )
+    assert resolve_stem_presence(a_single_basic, start=-0.5, end=2.0) == StemPresence(
+        known=False, present_stems=(), absent_stems=(), present_labels=()
+    )
+    assert resolve_stem_presence(a_single_basic, start=-2.0, end=-1.0).known is False
+
+    # Exact IEEE-754 boundary: 0.3 - 0.1 = 0.19999999999999998 on [0.0, 1.0] -> present (>= 0.20).
+    a_float_edge = _base_analysis(
+        stems=None,
+        autopsy_spans={
+            "vocals": [TimeSpan(start=0.1, end=0.3)],
+            "drums": [TimeSpan(start=1.1, end=1.85)],
+            "bass": [],
+            "harmony_fx": [],
+        },
+    )
+    p_frac_edge = resolve_stem_presence(a_float_edge, start=0.0, end=1.0)
+    assert p_frac_edge.is_present("vocals")
+    # 1.85 - 1.1 = 0.7499999999999998 on [0.0, 10.0] -> present (>= 0.75s min_overlap_seconds).
+    p_sec_edge = resolve_stem_presence(a_float_edge, start=0.0, end=10.0)
+    assert p_sec_edge.is_present("drums")
+
+    # 1. Explicit acoustic pack [Lead Vocals, Acoustic Guitar] (no instrumental catch-all).
+    acoustic_pack = StemArrangement(
+        stems=[
+            _make_track(
+                "lead",
+                "Lead Vocals",
+                "lead_vocals",
+                [TimeSpan(start=0.0, end=20.0)],
+                energy_share=0.5,
+            ),
+            _make_track(
+                "gtr",
+                "Acoustic Guitar",
+                "guitar",
+                [TimeSpan(start=0.0, end=12.0)],
+                energy_share=0.5,
+            ),
+        ]
+    )
+    a_acoustic = _base_analysis(stems=acoustic_pack)
+    p_track = resolve_stem_presence(a_acoustic)
+    assert p_track.known is True
+    assert p_track.present_stems == ("vocals", "harmony_fx")
+    assert p_track.absent_stems == ("drums", "bass")
+    assert p_track.present_labels == ("Acoustic Guitar",)
+    assert not p_track.is_silent_band
+
+    # Vocal-only tail interval [14.0, 18.0] after guitar drops out.
+    p_vocal_tail = resolve_stem_presence(a_acoustic, start=14.0, end=18.0)
+    assert p_vocal_tail.present_stems == ("vocals",)
+    assert p_vocal_tail.absent_stems == ("drums", "bass", "harmony_fx")
+    assert p_vocal_tail.is_silent_band is True
+    assert p_vocal_tail.is_vocal_only is True
+
+    # 2. 2-stem [Vocals, Instrumental] without stem_autopsy -> drums/bass indeterminate.
+    two_stem_pack = StemArrangement(
+        stems=[
+            _make_track(
+                "voc", "Vocals", "vocals", [TimeSpan(start=0.0, end=20.0)], energy_share=0.5
+            ),
+            _make_track(
+                "inst",
+                "Instrumental",
+                "instrumental",
+                [TimeSpan(start=0.0, end=20.0)],
+                energy_share=0.5,
+            ),
+        ]
+    )
+    p_two = resolve_stem_presence(_base_analysis(stems=two_stem_pack))
+    assert p_two.present_stems == ("vocals", "harmony_fx")
+    assert p_two.absent_stems == ()  # drums & bass indeterminate, NOT falsely absent
+
+    # 3. 2-stem pack [Vocals, Instrumental] WITH stem_autopsy falls back to autopsy_spans.
+    a_two_plus_autopsy = _base_analysis(
+        stems=two_stem_pack,
+        autopsy_spans={
+            "vocals": [TimeSpan(start=0.0, end=20.0)],
+            "drums": [],
+            "bass": [TimeSpan(start=8.0, end=16.0)],
+            "harmony_fx": [TimeSpan(start=0.0, end=20.0)],
+        },
+    )
+    p_two_early = resolve_stem_presence(a_two_plus_autopsy, start=0.0, end=4.0)
+    assert p_two_early.present_stems == ("vocals", "harmony_fx")
+    assert p_two_early.absent_stems == ("drums", "bass")
+    p_two_mid = resolve_stem_presence(a_two_plus_autopsy, start=10.0, end=14.0)
+    assert p_two_mid.present_stems == ("vocals", "bass", "harmony_fx")
+    assert p_two_mid.absent_stems == ("drums",)
+
+    # 4. Partial [Vocals, Drums, Instrumental] + stem_autopsy checks autopsy for bass/harmony.
+    partial_pack = StemArrangement(
+        stems=[
+            _make_track(
+                "voc",
+                "Lead Vocals",
+                "lead_vocals",
+                [TimeSpan(start=0.0, end=20.0)],
+                energy_share=0.4,
+            ),
+            _make_track(
+                "drm", "Drums", "drums", [TimeSpan(start=8.0, end=20.0)], energy_share=0.35
+            ),
+            _make_track(
+                "inst",
+                "Instrumental",
+                "instrumental",
+                [TimeSpan(start=0.0, end=20.0)],
+                energy_share=0.25,
+            ),
+        ]
+    )
+    a_partial = _base_analysis(
+        stems=partial_pack,
+        autopsy_spans={
+            "vocals": [TimeSpan(start=0.0, end=20.0)],
+            "drums": [TimeSpan(start=8.0, end=20.0)],
+            "bass": [],
+            "harmony_fx": [TimeSpan(start=0.0, end=20.0)],
+        },
+    )
+    p_partial_intro = resolve_stem_presence(a_partial, start=1.0, end=5.0)
+    assert p_partial_intro.present_stems == ("vocals", "harmony_fx")
+    assert p_partial_intro.absent_stems == ("drums", "bass")
+    assert p_partial_intro.present_labels == ("Instrumental",)
+
+    # 5. Single-file fallback (stems=None, stem_active_spans populated): interval thresholds.
+    a_single = _base_analysis(
+        stems=None,
+        autopsy_spans={
+            "vocals": [TimeSpan(start=0.0, end=24.0)],
+            "drums": [TimeSpan(start=9.0, end=16.0)],
+            "bass": [TimeSpan(start=3.85, end=8.0)],
+            "harmony_fx": [],
+        },
+    )
+    # 0.15s boundary overlap on [1.0, 4.0] (3.0s shot -> 5% < 20% and < 0.75s) -> bass absent.
+    p_boundary = resolve_stem_presence(a_single, start=1.0, end=4.0)
+    assert p_boundary.is_absent("bass")
+    assert p_boundary.is_absent("drums")
+    assert p_boundary.is_absent("harmony_fx")
+    assert p_boundary.is_vocal_only
+
+    # 1.2s late drum entry in 10.0s shot [0.2, 10.2] (12% < 20%, 1.2s >= 0.75s) -> present.
+    p_late_entry = resolve_stem_presence(a_single, start=0.2, end=10.2)
+    assert p_late_entry.is_present("drums")
+    assert p_late_entry.is_present("bass")
+    assert p_late_entry.is_absent("harmony_fx")
+
+    # Present labels sorted by energy_share descending when pack is present (excluding lead).
+    multi_pack = StemArrangement(
+        stems=[
+            _make_track(
+                "lead",
+                "Lead Vocals",
+                "lead_vocals",
+                [TimeSpan(start=0.0, end=10.0)],
+                energy_share=0.5,
+            ),
+            _make_track("keys", "Keys", "keys", [TimeSpan(start=0.0, end=10.0)], energy_share=0.15),
+            _make_track(
+                "brass", "Brass", "brass", [TimeSpan(start=0.0, end=10.0)], energy_share=0.35
+            ),
+        ]
+    )
+    p_sorted = resolve_stem_presence(_base_analysis(stems=multi_pack), start=0.0, end=8.0)
+    assert p_sorted.present_labels == ("Brass", "Keys")
