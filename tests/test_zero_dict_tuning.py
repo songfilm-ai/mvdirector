@@ -104,6 +104,8 @@ def test_positive_voice_range_and_standalone_vocal_cues_match_cleanly(
         "90s Mandopop power ballad, subtle French horn, subtle English horn",
         "90s Mandopop orchestral ballad, French and English horns",
         "Solo horn (French), grand piano",
+        "90s Mandopop song with subtle solo horn (French)",
+        "90s Mandopop track featuring muted horn (English)",
         "Baroque chamber suite with English concertina and French accordion",
         "Instrumental French touch house groove",
         "Rich harmony in French horn during the bridge",
@@ -269,3 +271,9 @@ def test_zero_dictionary_parsers_stay_linear_time_under_adversarial_whitespace()
     t1 = time.monotonic()
     assert tuning._is_vocal_group_section_tag(huge_tag) is False
     assert (time.monotonic() - t1) < 0.05
+
+    # Repeated parenthesized language payload must stay strictly O(n) (no slice DoS).
+    huge_paren_lang = ("a " * 6_000) + ("(french) " * 6_000)
+    t2 = time.monotonic()
+    assert tuning._has_contextual_language_cue(huge_paren_lang, "french") is False
+    assert (time.monotonic() - t2) < 0.05

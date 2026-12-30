@@ -243,6 +243,32 @@ def _tokenize_for_context(
     return out
 
 
+def _local_paren_prefix(
+    tokens: list[str], paren_idx: int, *, max_words: int = 2
+) -> tuple[list[str], bool]:
+    """Return ``(prefix_tokens, is_standalone_open)`` immediately before ``tokens[paren_idx]``.
+
+    Strictly $O(1)$ bounded lookback (at most ``max_words`` tokens, stopping at clause breaks,
+    prepositions, or joiners) so parenthesized instrument qualifiers like
+    ``"Mandopop track featuring muted horn (English)"`` or repeated ``"(french) "`` payloads
+    stay linear-time and never bleed earlier clause words into the paren head.
+    """
+    if paren_idx <= 0 or tokens[paren_idx - 1] in {":", ",", "–", "—"}:
+        return [], True
+    prefix: list[str] = []
+    idx = paren_idx - 1
+    while (
+        idx >= 0
+        and len(prefix) < max_words
+        and tokens[idx] not in _CLAUSE_BREAK_TOKENS
+        and tokens[idx] not in _PREP_STOP_WORDS
+        and tokens[idx] not in _COORD_JOINERS
+    ):
+        prefix.append(tokens[idx])
+        idx -= 1
+    return prefix, False
+
+
 def _has_contextual_language_cue(text: str, target_word: str) -> bool:
     """True when ``target_word`` (e.g. ``'english'``/``'french'``) denotes a language in ``text``.
 
@@ -274,10 +300,12 @@ def _has_contextual_language_cue(text: str, target_word: str) -> bool:
             if target_word not in tokens[chain_start : chain_end + 1]:
                 continue
 
-            # Guard parenthesized qualifiers ("Solo horn (French)") unless preceded by vocal/lang.
+            # Guard parenthesized qualifiers ("Solo horn (French)") via O(1) local head check.
             if chain_start > 0 and tokens[chain_start - 1] == "(":
-                prefix = tokens[: chain_start - 1]
-                if prefix and not any(tok in _LANG_PAREN_PREFIX_OK for tok in prefix):
+                prefix, is_standalone_paren = _local_paren_prefix(tokens, chain_start - 1)
+                if not is_standalone_paren and not any(
+                    tok in _LANG_PAREN_PREFIX_OK for tok in prefix
+                ):
                     continue
 
             next_idx = chain_end + 1
@@ -1274,18 +1302,12 @@ def _has_explicit_gender_vocal(text: str, gender: Literal["male", "female"]) -> 
             if not (chain_regs & vocal_regs):
                 continue
 
-            # Guard parenthesized qualifiers like "sax (tenor)" vs "vocals (baritone)".
+            # Guard parenthesized qualifiers ("sax (tenor)") via O(1) local head check.
             if chain_start > 0 and tokens[chain_start - 1] == "(":
-                look_start = chain_start - 2
-                while (
-                    look_start >= 0
-                    and tokens[look_start] not in _CLAUSE_BREAK_TOKENS
-                    and tokens[look_start] not in _PREP_STOP_WORDS
-                    and tokens[look_start] not in _COORD_JOINERS
+                prefix, is_standalone_paren = _local_paren_prefix(tokens, chain_start - 1)
+                if not is_standalone_paren and not any(
+                    tok in _REGISTER_PAREN_PREFIX_OK for tok in prefix
                 ):
-                    look_start -= 1
-                prefix = tokens[look_start + 1 : chain_start - 1]
-                if prefix and not any(tok in _REGISTER_PAREN_PREFIX_OK for tok in prefix):
                     continue
 
             next_idx = chain_end + 1
