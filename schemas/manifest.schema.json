@@ -1951,6 +1951,18 @@
           "title": "Panels",
           "type": "object"
         },
+        "panel_sources": {
+          "additionalProperties": {
+            "enum": [
+              "original",
+              "ai_generated"
+            ],
+            "type": "string"
+          },
+          "description": "Per-angle provenance keyed by plate angle (wide, reverse, side, detail) with values 'original' (creator-uploaded photo) or 'ai_generated'.",
+          "title": "Panel Sources",
+          "type": "object"
+        },
         "spot_path": {
           "anyOf": [
             {

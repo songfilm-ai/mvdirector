@@ -1588,6 +1588,36 @@ def requested_marks(
     return deduped
 
 
+def _resolve_attached_plate_angle(
+    scene: Any,
+    shot: Shot,
+    attached_plate_path: Path | None,
+) -> str | None:
+    """Identify which angle panel (if any) matches the attached reference set plate."""
+    if attached_plate_path is None:
+        return None
+    attached_posix = attached_plate_path.as_posix().lower()
+    panels = getattr(scene, "panels", None)
+    if isinstance(panels, Mapping) and panels:
+        for angle, rel in panels.items():
+            if not isinstance(rel, str) or not rel.strip():
+                continue
+            rel_posix = Path(rel.strip()).as_posix().lstrip("./").lower()
+            if attached_posix == rel_posix or attached_posix.endswith(f"/{rel_posix}"):
+                return str(angle).strip().lower()
+    plate = getattr(scene, "plate", None)
+    if isinstance(plate, str) and plate.strip():
+        plate_posix = Path(plate.strip()).as_posix().lstrip("./").lower()
+        if attached_posix == plate_posix or attached_posix.endswith(f"/{plate_posix}"):
+            return None
+    override = shot.still.retry_override
+    if override is not None and override.plate_angle:
+        return str(override.plate_angle).strip().lower()
+    if shot.plate_angle:
+        return str(shot.plate_angle).strip().lower()
+    return None
+
+
 def _build_shot_dynamic_spec(
     shot: Shot,
     manifest: Manifest,
@@ -1597,6 +1627,7 @@ def _build_shot_dynamic_spec(
     overlay_hook: PromptOverlayHook | None = None,
     kind: AssetKind | None = None,
     has_set_plate: bool = False,
+    attached_set_plate_path: Path | None = None,
 ) -> str:
     """Per-shot specification placed after static project rules and media."""
     bible = manifest.visual_bible
@@ -1637,7 +1668,19 @@ def _build_shot_dynamic_spec(
     silhouette = shot.type is ShotType.PERFORMANCE and eff_compiled.is_silhouette
     hide_frontal_facial = rear_view or hands_detail
     effective_framing = eff_compiled.framing
-    user_photo_plate = bool(scene is not None and getattr(scene, "plate_is_user_photo", False))
+    attached_angle = (
+        _resolve_attached_plate_angle(scene, shot, attached_set_plate_path)
+        if scene is not None
+        else None
+    )
+    user_photo_plate = bool(
+        scene is not None
+        and (
+            scene.has_user_photo_plate(attached_angle)
+            if hasattr(scene, "has_user_photo_plate")
+            else getattr(scene, "plate_is_user_photo", False)
+        )
+    )
     setting_line = f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else "")
     if has_set_plate and user_photo_plate:
         setting_line += (
@@ -2377,16 +2420,16 @@ class VisionJudge:
         *,
         show_singer: bool,
         blind_observer: bool,
-    ) -> bool:
-        """Append Prop / Set / secondary-Character reference blocks; return True if a Set attached.
+    ) -> Path | None:
+        """Append Prop / Set / secondary-Character reference blocks; return attached Set path.
 
         Deduplicates repeated ``Set:`` entries so a set plate is never double-sent at
         ``detail="high"``, and skips missing or unreadable set-plate files cleanly instead of
         crashing evaluation or leaving ``has_set_plate=True`` untruthfully.
         """
-        attached_set_plate = False
+        attached_set_plate: Path | None = None
         if not extra_references:
-            return False
+            return None
         for label, ref_path in extra_references:
             safe_label = _sanitize_ref_label(label)
             if label.startswith("Prop:"):
@@ -2395,7 +2438,7 @@ class VisionJudge:
                     image_block(ref_path, cacheable=True),
                 ]
             elif label.startswith("Set:"):
-                if attached_set_plate:
+                if attached_set_plate is not None:
                     continue
                 set_name = _sanitize_ref_label(label.removeprefix("Set:")) or "set"
                 try:
@@ -2419,7 +2462,7 @@ class VisionJudge:
                     text_block(prompt_text, cacheable=True),
                     plate_block,
                 ]
-                attached_set_plate = True
+                attached_set_plate = ref_path
             elif show_singer:
                 char_label = _sanitize_ref_label(label.removeprefix("Character:")) or "performer"
                 content += [
@@ -2583,7 +2626,7 @@ class VisionJudge:
                 ),
                 image_block(reference_image, cacheable=True),
             ]
-        has_set_plate = self._append_extra_reference_blocks(
+        attached_set_plate = self._append_extra_reference_blocks(
             content,
             extra_references,
             show_singer=show_singer,
@@ -2595,7 +2638,8 @@ class VisionJudge:
             supports_camera_motion=effective_cam_motion,
             compiled=compiled,
             kind=kind,
-            has_set_plate=has_set_plate,
+            has_set_plate=attached_set_plate is not None,
+            attached_set_plate_path=attached_set_plate,
         )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
@@ -2652,7 +2696,7 @@ class VisionJudge:
                 ),
                 image_block(reference_image, cacheable=True),
             ]
-        has_set_plate = self._append_extra_reference_blocks(
+        attached_set_plate = self._append_extra_reference_blocks(
             obs_content,
             extra_references,
             show_singer=shot.type.shows_singer,
@@ -2698,7 +2742,8 @@ class VisionJudge:
             supports_camera_motion=supports_camera_motion,
             compiled=compiled,
             kind=AssetKind.VIDEO if is_video else AssetKind.STILL,
-            has_set_plate=has_set_plate,
+            has_set_plate=attached_set_plate is not None,
+            attached_set_plate_path=attached_set_plate,
         )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
