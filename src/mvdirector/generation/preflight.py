@@ -10,8 +10,10 @@ first generation. A missing asset otherwise shows up as a run of failed or incon
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shlex
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
@@ -26,6 +28,7 @@ from mvdirector.models import (
     Manifest,
     ShotType,
     ascii_fold,
+    sanitize_prompt_text,
 )
 from mvdirector.project import Project
 
@@ -327,8 +330,13 @@ def check_assets(
 
 # ------------------------------------------------------------------------- reference coverage lint
 
-_WORD_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)?")
-_LEADING_ARTICLE_RE = re.compile(r"^(?:a|an|the)\s+")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_LEADING_ARTICLE_RE = re.compile(r"^(?:a|an|the)\s+", re.IGNORECASE)
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
+_NEGATION_CLAUSE_RE = re.compile(
+    r"\b(?:no|not|without|never|neither|nor|lacking|missing|absent)\b[^,.;:!?()\[\]\n]*",
+    re.IGNORECASE,
+)
 _SINGULAR_KEEP = frozenset({"lens", "series", "species"})
 
 
@@ -348,41 +356,64 @@ class CoverageFinding:
 
 
 def _singularize(word: str) -> str:
-    if len(word) <= 3 or word in _SINGULAR_KEEP or not (word[-1].isalpha() and word[-2].isalpha()):
+    if (
+        not word.isascii()
+        or len(word) <= 3
+        or word in _SINGULAR_KEEP
+        or not (word[-1].isalpha() and word[-2].isalpha())
+    ):
         return word
+    if word == "lenses":
+        return "lens"
     if word.endswith("ies") and len(word) > 4:
         return word[:-3] + "y"
     if word.endswith(("ches", "shes", "xes", "zes", "sses")) and len(word) > 4:
         return word[:-2]
-    if word.endswith("s") and not word.endswith(("ss", "us", "is")):
+    if word.endswith("s") and not word.endswith(("ss", "us", "is", "as")):
         return word[:-1]
     return word
 
 
 def _normalize_phrase(text: str) -> str:
-    folded = ascii_fold(text).lower()
+    folded = unicodedata.normalize("NFC", ascii_fold(text)).casefold()
     words = _WORD_RE.findall(folded)
     if not words:
         return ""
     return " ".join(_singularize(w) for w in words)
 
 
+def _clean_display_label(raw: str, *, max_chars: int = 160) -> str:
+    stripped = _ANSI_CSI_RE.sub(" ", raw)
+    return sanitize_prompt_text(stripped, max_chars=max_chars)
+
+
+def _strip_negation_clauses(text: str) -> str:
+    return _NEGATION_CLAUSE_RE.sub(" ", text)
+
+
 def _normalize_object_label(raw: str) -> str:
-    cleaned = raw.replace("_", " ").strip()
+    cleaned = _clean_display_label(raw, max_chars=120).replace("_", " ").replace("-", " ").strip()
     if not cleaned:
         return ""
-    folded = _LEADING_ARTICLE_RE.sub("", ascii_fold(cleaned).lower().strip())
-    norm = _normalize_phrase(folded)
-    return norm if len(norm) >= 2 else ""
+    stripped = _LEADING_ARTICLE_RE.sub("", cleaned).strip()
+    norm = _normalize_phrase(stripped)
+    return norm if (len(norm) >= 2 or (norm and not norm.isascii())) else ""
 
 
-def _clean_display_label(raw: str) -> str:
-    return "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127).strip()
+def _display_object_label(raw: str, norm_key: str) -> str:
+    cleaned = _clean_display_label(raw, max_chars=80).replace("_", " ").strip()
+    cleaned = " ".join(_LEADING_ARTICLE_RE.sub("", cleaned).split())
+    if not cleaned or cleaned.isascii():
+        return norm_key
+    return cleaned
 
 
 def _safe_prop_slug(noun: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", ascii_fold(noun).lower()).strip("_")
-    return slug or "prop"
+    if slug:
+        return slug
+    digest = hashlib.sha1(noun.encode("utf-8")).hexdigest()[:8]
+    return f"prop_{digest}"
 
 
 @dataclass
@@ -393,8 +424,8 @@ class _DeclaredEntity:
     aliases: set[str]
     raw_keys: set[str]
     alias_words: set[str]
-    coverage_texts: tuple[str, ...]
-    coverage_words: set[str]
+    affirmative_texts: tuple[str, ...]
+    affirmative_words: set[str]
     locked: bool
     suggested_command: str
 
@@ -411,6 +442,7 @@ class _NormalizedShot:
     text: str
     still_override: str = ""
     spec_still_scene: str = ""
+    shows_singer: bool = True
 
 
 def _as_dict_list(value: Any) -> list[Mapping[str, Any]]:
@@ -433,38 +465,47 @@ def _opt_str(mapping: Mapping[str, Any] | Any, key: str) -> str:
 
 
 def _build_entity_coverage(
-    parts: Sequence[str],
+    affirmative_parts: Sequence[str],
     aliases: set[str],
+    *,
+    strip_negations: bool = False,
 ) -> tuple[set[str], tuple[str, ...], set[str]]:
     alias_words = {word for alias in aliases for word in alias.split()}
     seen_texts: set[str] = set()
-    coverage_texts: list[str] = []
-    coverage_words: set[str] = set(alias_words)
-    for raw in (*aliases, *parts):
+    affirmative_texts: list[str] = []
+    affirmative_words: set[str] = set(alias_words)
+    for alias in aliases:
+        padded_alias = f" {alias} "
+        if padded_alias not in seen_texts:
+            seen_texts.add(padded_alias)
+            affirmative_texts.append(padded_alias)
+    for raw in affirmative_parts:
         if not raw:
             continue
-        norm = _normalize_phrase(raw.replace("_", " "))
+        source = _strip_negation_clauses(raw) if strip_negations else raw
+        norm = _normalize_phrase(source)
         if not norm:
             continue
         padded = f" {norm} "
         if padded not in seen_texts:
             seen_texts.add(padded)
-            coverage_texts.append(padded)
-            coverage_words.update(norm.split())
-    return alias_words, tuple(coverage_texts), coverage_words
+            affirmative_texts.append(padded)
+            affirmative_words.update(norm.split())
+    return alias_words, tuple(affirmative_texts), affirmative_words
 
 
 def _object_matches_entity(norm_obj: str, entity: _DeclaredEntity) -> bool:
     if norm_obj in entity.aliases:
         return True
-    padded = f" {norm_obj} "
-    if any(padded in text for text in entity.coverage_texts):
-        return True
-    if " " in norm_obj:
+    if entity.kind == "prop":
         words = norm_obj.split()
-        if words[-1] in entity.alias_words and all(w in entity.coverage_words for w in words):
-            return True
-    return False
+        return (
+            bool(words)
+            and words[-1] in entity.alias_words
+            and all(w in entity.affirmative_words for w in words)
+        )
+    padded = f" {norm_obj} "
+    return any(padded in text for text in entity.affirmative_texts)
 
 
 def _extract_inputs(
@@ -485,18 +526,23 @@ def _extract_inputs(
         )
         single_unnamed = not manifest.characters
         for cid, char in chars.items():
+            clean_cid = _clean_display_label(cid) or cid
+            clean_cname = _clean_display_label(char.name) if char.name else ""
             locked = char.default_reference is not None or any(
                 bool(ref.sheet or ref.panels) for ref in char.references.values()
             )
             role_aliases = _as_str_list(getattr(char, "role_aliases", ()))
             aliases = {
                 norm
-                for v in (cid.replace("_", " "), char.name, *role_aliases)
+                for v in (clean_cid, clean_cname, *role_aliases)
                 if v and (norm := _normalize_phrase(v))
             }
-            raw_keys = {v.strip().casefold() for v in (cid, char.name) if v and v.strip()}
+            raw_keys = {
+                v.strip().casefold()
+                for v in (cid, clean_cid, char.name, clean_cname)
+                if v and v.strip()
+            }
             desc_parts = [
-                char.name,
                 char.appearance,
                 char.all_invariants,
                 *(
@@ -506,77 +552,96 @@ def _extract_inputs(
                     if part
                 ),
             ]
-            alias_words, coverage_texts, coverage_words = _build_entity_coverage(
-                desc_parts, aliases
+            alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+                desc_parts, aliases, strip_negations=True
             )
             cmd = (
                 "mvd reference generate"
                 if single_unnamed
-                else f"mvd reference generate --character {shlex.quote(cid)}"
+                else f"mvd reference generate --character {shlex.quote(clean_cid)}"
             )
             entities.append(
                 _DeclaredEntity(
                     kind="character",
-                    key=cid,
-                    display_name=char.name or cid,
+                    key=clean_cid,
+                    display_name=clean_cname or clean_cid,
                     aliases=aliases,
                     raw_keys=raw_keys,
                     alias_words=alias_words,
-                    coverage_texts=coverage_texts,
-                    coverage_words=coverage_words,
+                    affirmative_texts=affirmative_texts,
+                    affirmative_words=affirmative_words,
                     locked=locked,
                     suggested_command=cmd,
                 )
             )
         for scene in manifest.visual_bible.settings:
+            clean_sname = _clean_display_label(scene.name)
+            if not clean_sname:
+                continue
             locked = bool(scene.plate or scene.panels)
-            aliases = {_normalize_phrase(scene.name)} - {""}
-            raw_keys = {scene.name.strip().casefold()} - {""}
-            desc_parts = [scene.name, scene.description, *(scene.set_dressing or ())]
-            alias_words, coverage_texts, coverage_words = _build_entity_coverage(
-                desc_parts, aliases
+            aliases = {_normalize_phrase(clean_sname)} - {""}
+            raw_keys = {v.strip().casefold() for v in (scene.name, clean_sname) if v and v.strip()}
+            # Scope set object coverage strictly to aliases + explicit set_dressing items.
+            alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+                list(scene.set_dressing or ()), aliases
             )
             entities.append(
                 _DeclaredEntity(
                     kind="set",
-                    key=scene.name,
-                    display_name=scene.name,
+                    key=clean_sname,
+                    display_name=clean_sname,
                     aliases=aliases,
                     raw_keys=raw_keys,
                     alias_words=alias_words,
-                    coverage_texts=coverage_texts,
-                    coverage_words=coverage_words,
+                    affirmative_texts=affirmative_texts,
+                    affirmative_words=affirmative_words,
                     locked=locked,
-                    suggested_command=f"mvd plates generate --set {shlex.quote(scene.name)}",
+                    suggested_command=f"mvd plates generate --set {shlex.quote(clean_sname)}",
                 )
             )
         for prop in manifest.visual_bible.props:
+            clean_pid = _clean_display_label(prop.id)
+            clean_pname = _clean_display_label(prop.name) or clean_pid
+            clean_pid = clean_pid or clean_pname
+            if not clean_pid:
+                continue
             locked = bool(prop.plate)
             aliases = {
-                norm
-                for v in (prop.id.replace("_", " "), prop.name)
-                if v and (norm := _normalize_phrase(v))
+                norm for v in (clean_pid, clean_pname) if v and (norm := _normalize_phrase(v))
             }
-            raw_keys = {v.strip().casefold() for v in (prop.id, prop.name) if v and v.strip()}
-            alias_words, coverage_texts, coverage_words = _build_entity_coverage(
-                [prop.name, prop.description], aliases
+            raw_keys = {
+                v.strip().casefold()
+                for v in (prop.id, prop.name, clean_pid, clean_pname)
+                if v and v.strip()
+            }
+            alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+                [prop.description], aliases, strip_negations=True
             )
             entities.append(
                 _DeclaredEntity(
                     kind="prop",
-                    key=prop.id,
-                    display_name=prop.name,
+                    key=clean_pid,
+                    display_name=clean_pname,
                     aliases=aliases,
                     raw_keys=raw_keys,
                     alias_words=alias_words,
-                    coverage_texts=coverage_texts,
-                    coverage_words=coverage_words,
+                    affirmative_texts=affirmative_texts,
+                    affirmative_words=affirmative_words,
                     locked=locked,
-                    suggested_command=f"mvd props generate --prop {shlex.quote(prop.id)}",
+                    suggested_command=f"mvd props generate --prop {shlex.quote(clean_pid)}",
                 )
             )
         for shot in manifest.shots:
-            still_override = (shot.still.prompt_override or "").strip()
+            raw_ov = getattr(shot, "raw_override", None)
+            raw_still_ov = (
+                raw_ov.still.strip()
+                if raw_ov is not None
+                and bool(getattr(raw_ov, "bypass_structured_render", False))
+                and isinstance(getattr(raw_ov, "still", None), str)
+                and raw_ov.still.strip()
+                else ""
+            )
+            still_override = raw_still_ov or (shot.still.prompt_override or "").strip()
             spec = shot.spec
             still_parts = [
                 still_override or shot.still_prompt,
@@ -602,6 +667,7 @@ def _extract_inputs(
                     text="\n".join(p for p in text_parts if p),
                     still_override=still_override,
                     spec_still_scene=(spec.still_scene or "").strip() if spec is not None else "",
+                    shows_singer=bool(shot.type.shows_singer),
                 )
             )
         return shots_out, entities
@@ -616,7 +682,7 @@ def _extract_inputs(
     elif isinstance(raw_chars, Sequence) and not isinstance(raw_chars, (str, bytes)):
         for cdata in raw_chars:
             if isinstance(cdata, Mapping):
-                cid = str(cdata.get("id") or cdata.get("name") or "character")
+                cid = _opt_str(cdata, "id") or _opt_str(cdata, "name") or "character"
                 char_items.append((cid, cdata, False))
     elif isinstance(manifest.get("character"), Mapping):
         cdata = manifest["character"]
@@ -624,6 +690,7 @@ def _extract_inputs(
             char_items.append(("lead", cdata, True))
 
     for cid, cdata, single_unnamed in char_items:
+        clean_cid = _clean_display_label(cid) or "character"
         refs = cdata.get("references")
         locked = False
         if isinstance(refs, Mapping):
@@ -631,14 +698,19 @@ def _extract_inputs(
                 isinstance(r, Mapping) and bool(r.get("sheet") or r.get("panels"))
                 for r in refs.values()
             )
-        cname = _opt_str(cdata, "name")
+        raw_cname = _opt_str(cdata, "name")
+        clean_cname = _clean_display_label(raw_cname) if raw_cname else ""
         role_aliases = _as_str_list(cdata.get("role_aliases"))
         aliases = {
             norm
-            for v in (cid.replace("_", " "), cname, *role_aliases)
+            for v in (clean_cid, clean_cname, *role_aliases)
             if v and (norm := _normalize_phrase(v))
         }
-        raw_keys = {v.strip().casefold() for v in (cid, cname) if v and v.strip()}
+        raw_keys = {
+            v.strip().casefold()
+            for v in (cid, clean_cid, raw_cname, clean_cname)
+            if v and v.strip()
+        }
         wardrobe_parts: list[str] = []
         for w in _as_dict_list(cdata.get("wardrobe")):
             for field_name in ("id", "name", "description"):
@@ -647,27 +719,28 @@ def _extract_inputs(
                     wardrobe_parts.append(val)
             wardrobe_parts.extend(_as_str_list(w.get("accessories")))
         desc_parts = [
-            cname,
             _opt_str(cdata, "appearance"),
             _opt_str(cdata, "invariants"),
             *wardrobe_parts,
         ]
-        alias_words, coverage_texts, coverage_words = _build_entity_coverage(desc_parts, aliases)
+        alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+            desc_parts, aliases, strip_negations=True
+        )
         cmd = (
             "mvd reference generate"
             if single_unnamed
-            else f"mvd reference generate --character {shlex.quote(cid)}"
+            else f"mvd reference generate --character {shlex.quote(clean_cid)}"
         )
         entities.append(
             _DeclaredEntity(
                 kind="character",
-                key=cid,
-                display_name=cname or cid,
+                key=clean_cid,
+                display_name=clean_cname or clean_cid,
                 aliases=aliases,
                 raw_keys=raw_keys,
                 alias_words=alias_words,
-                coverage_texts=coverage_texts,
-                coverage_words=coverage_words,
+                affirmative_texts=affirmative_texts,
+                affirmative_words=affirmative_words,
                 locked=locked,
                 suggested_command=cmd,
             )
@@ -676,69 +749,76 @@ def _extract_inputs(
     vb = manifest.get("visual_bible")
     vb_map = vb if isinstance(vb, Mapping) else {}
     for sdata in _as_dict_list(vb_map.get("settings")):
-        sname = _opt_str(sdata, "name")
-        if not sname:
+        raw_sname = _opt_str(sdata, "name")
+        clean_sname = _clean_display_label(raw_sname)
+        if not clean_sname:
             continue
         locked = bool(sdata.get("plate") or sdata.get("panels"))
-        aliases = {_normalize_phrase(sname)} - {""}
-        raw_keys = {sname.casefold()}
+        aliases = {_normalize_phrase(clean_sname)} - {""}
+        raw_keys = {v.casefold() for v in (raw_sname, clean_sname) if v}
         dressing_items = _as_str_list(sdata.get("set_dressing"))
-        sdesc = _opt_str(sdata, "description")
-        alias_words, coverage_texts, coverage_words = _build_entity_coverage(
-            [sname, sdesc, *dressing_items], aliases
+        alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+            dressing_items, aliases
         )
         entities.append(
             _DeclaredEntity(
                 kind="set",
-                key=sname,
-                display_name=sname,
+                key=clean_sname,
+                display_name=clean_sname,
                 aliases=aliases,
                 raw_keys=raw_keys,
                 alias_words=alias_words,
-                coverage_texts=coverage_texts,
-                coverage_words=coverage_words,
+                affirmative_texts=affirmative_texts,
+                affirmative_words=affirmative_words,
                 locked=locked,
-                suggested_command=f"mvd plates generate --set {shlex.quote(sname)}",
+                suggested_command=f"mvd plates generate --set {shlex.quote(clean_sname)}",
             )
         )
     for pdata in _as_dict_list(vb_map.get("props")):
-        pid = _opt_str(pdata, "id")
-        pname = _opt_str(pdata, "name")
-        pid = pid or pname
-        pname = pname or pid
-        if not pid and not pname:
+        raw_pid = _opt_str(pdata, "id")
+        raw_pname = _opt_str(pdata, "name")
+        clean_pid = _clean_display_label(raw_pid)
+        clean_pname = _clean_display_label(raw_pname)
+        clean_pid = clean_pid or clean_pname
+        clean_pname = clean_pname or clean_pid
+        if not clean_pid:
             continue
         locked = bool(pdata.get("plate"))
-        aliases = {
-            norm for v in (pid.replace("_", " "), pname) if v and (norm := _normalize_phrase(v))
-        }
-        raw_keys = {v.casefold() for v in (pid, pname) if v}
+        aliases = {norm for v in (clean_pid, clean_pname) if v and (norm := _normalize_phrase(v))}
+        raw_keys = {v.casefold() for v in (raw_pid, raw_pname, clean_pid, clean_pname) if v}
         pdesc = _opt_str(pdata, "description")
-        alias_words, coverage_texts, coverage_words = _build_entity_coverage(
-            [pname, pdesc], aliases
+        alias_words, affirmative_texts, affirmative_words = _build_entity_coverage(
+            [pdesc], aliases, strip_negations=True
         )
         entities.append(
             _DeclaredEntity(
                 kind="prop",
-                key=pid,
-                display_name=pname,
+                key=clean_pid,
+                display_name=clean_pname,
                 aliases=aliases,
                 raw_keys=raw_keys,
                 alias_words=alias_words,
-                coverage_texts=coverage_texts,
-                coverage_words=coverage_words,
+                affirmative_texts=affirmative_texts,
+                affirmative_words=affirmative_words,
                 locked=locked,
-                suggested_command=f"mvd props generate --prop {shlex.quote(pid)}",
+                suggested_command=f"mvd props generate --prop {shlex.quote(clean_pid)}",
             )
         )
 
     for idx, sdata in enumerate(_as_dict_list(manifest.get("shots")), start=1):
-        sid = _opt_str(sdata, "id") or f"s{idx:03d}"
+        sid = _clean_display_label(_opt_str(sdata, "id")) or f"s{idx:03d}"
         still_obj = sdata.get("still")
         video_obj = sdata.get("video")
         spec_obj = sdata.get("spec")
+        raw_ov_obj = sdata.get("raw_override")
         spec_map = spec_obj if isinstance(spec_obj, Mapping) else {}
-        still_override = _opt_str(still_obj, "prompt_override")
+        raw_still_ov = (
+            _opt_str(raw_ov_obj, "still")
+            if isinstance(raw_ov_obj, Mapping)
+            and raw_ov_obj.get("bypass_structured_render") is True
+            else ""
+        )
+        still_override = raw_still_ov or _opt_str(still_obj, "prompt_override")
         video_override = _opt_str(video_obj, "prompt_override")
         spec_still_scene = _opt_str(spec_map, "still_scene")
         still_parts = [
@@ -763,6 +843,7 @@ def _extract_inputs(
         primary_char = _opt_str(sdata, "character")
         if primary_char and primary_char not in char_list:
             char_list.insert(0, primary_char)
+        shot_type_norm = _opt_str(sdata, "type").casefold()
         shots_out.append(
             _NormalizedShot(
                 shot_id=sid,
@@ -775,6 +856,7 @@ def _extract_inputs(
                 text="\n".join(p for p in text_parts if p),
                 still_override=still_override,
                 spec_still_scene=spec_still_scene,
+                shows_singer=shot_type_norm != "broll",
             )
         )
     return shots_out, entities
@@ -814,6 +896,10 @@ def lint_reference_coverage(
         return []
 
     unlocked_entities = [entity for entity in entities if not entity.locked]
+    locked_props = [entity for entity in entities if entity.locked and entity.kind == "prop"]
+    locked_sets = [entity for entity in entities if entity.locked and entity.kind == "set"]
+    locked_chars = [entity for entity in entities if entity.locked and entity.kind == "character"]
+    total_char_entities = sum(1 for entity in entities if entity.kind == "character")
     declared_set_aliases: set[str] = {
         alias for entity in entities if entity.kind == "set" for alias in entity.aliases
     }
@@ -825,6 +911,7 @@ def lint_reference_coverage(
     entity_sections: dict[tuple[str, str], list[str]] = {}
     undeclared_prop_shots: dict[str, list[str]] = {}
     undeclared_prop_sections: dict[str, list[str]] = {}
+    undeclared_prop_display: dict[str, str] = {}
     undeclared_set_shots: dict[str, list[str]] = {}
     undeclared_set_sections: dict[str, list[str]] = {}
     undeclared_set_display: dict[str, str] = {}
@@ -844,43 +931,55 @@ def lint_reference_coverage(
             if section not in seclist:
                 seclist.append(section)
 
+    def _mentioned_in_text(entity: _DeclaredEntity, padded_text: str) -> bool:
+        return any(
+            f" {alias} " in padded_text
+            for alias in entity.aliases
+            if len(alias) >= 3 or (not alias.isascii() and len(alias) >= 2)
+        )
+
     for shot in shots:
         norm_text = _normalize_phrase(shot.text)
         padded_norm_text = f" {norm_text} " if norm_text else ""
         explicit_prop_raw = {
             p.strip().casefold() for p in (*shot.props, *shot.prop_focus) if p.strip()
         }
-        norm_prop_refs = {
-            norm for p in (*shot.props, *shot.prop_focus) if (norm := _normalize_object_label(p))
-        }
+        norm_prop_refs: dict[str, str] = {}
+        for raw_prop in (*shot.props, *shot.prop_focus):
+            norm_p = _normalize_object_label(raw_prop)
+            if norm_p and norm_p not in norm_prop_refs:
+                norm_prop_refs[norm_p] = _display_object_label(raw_prop, norm_p)
         norm_setting = _normalize_phrase(shot.setting)
         raw_setting_key = shot.setting.strip().casefold()
-        norm_char_refs = {
-            norm for c in shot.characters if (norm := _normalize_phrase(c.replace("_", " ")))
-        }
+        norm_char_refs = {norm for c in shot.characters if (norm := _normalize_phrase(c))}
         raw_char_keys = {c.strip().casefold() for c in shot.characters if c.strip()}
 
-        # Guard ShotSpec.focal_objects against stale still.prompt_override edits: when the user
-        # replaced the still prompt with different text, keep a focal object only if it (or its
-        # head word) still appears in the override text. Explicit shot.props always remain active.
+        # Guard ShotSpec.focal_objects against stale still.prompt_override or raw_override.still:
+        # when an override replaces the still scene with different text, keep a focal object only
+        # if it (or its head token) still appears in the override text. Explicit shot.props always
+        # stay active because the workflow binds them directly.
         override_norm = _normalize_phrase(shot.still_override) if shot.still_override else ""
         spec_scene_norm = _normalize_phrase(shot.spec_still_scene) if shot.spec_still_scene else ""
         override_stale = bool(override_norm and override_norm != spec_scene_norm)
         padded_override = f" {override_norm} " if override_stale else ""
 
-        active_focal_objs: set[str] = set()
+        active_focal_objs: dict[str, str] = {}
         for raw_obj in shot.focal_objects:
             norm_obj = _normalize_object_label(raw_obj)
             if not norm_obj:
                 continue
             if override_stale:
                 head = norm_obj.rsplit(" ", 1)[-1]
+                head_ok = len(head) >= 3 or (not head.isascii() and len(head) >= 2)
                 if f" {norm_obj} " not in padded_override and not (
-                    len(head) >= 3 and f" {head} " in padded_override
+                    head_ok and f" {head} " in padded_override
                 ):
                     continue
-            active_focal_objs.add(norm_obj)
+            if norm_obj not in active_focal_objs:
+                active_focal_objs[norm_obj] = _display_object_label(raw_obj, norm_obj)
 
+        all_prop_cands: dict[str, str] = {**norm_prop_refs, **active_focal_objs}
+        recorded_unlocked: list[_DeclaredEntity] = []
         for entity in unlocked_entities:
             ekey = (entity.kind, entity.key)
             explicitly_referenced = (
@@ -888,8 +987,7 @@ def lint_reference_coverage(
                     entity.kind == "prop"
                     and (
                         bool(explicit_prop_raw & entity.raw_keys)
-                        or bool(norm_prop_refs & entity.aliases)
-                        or any(_object_matches_entity(obj, entity) for obj in active_focal_objs)
+                        or any(_object_matches_entity(obj, entity) for obj in all_prop_cands)
                     )
                 )
                 or (
@@ -907,11 +1005,9 @@ def lint_reference_coverage(
                     )
                 )
             )
-            mentioned_in_text = any(
-                f" {alias} " in padded_norm_text for alias in entity.aliases if len(alias) >= 3
-            )
-            if explicitly_referenced or mentioned_in_text:
+            if explicitly_referenced or _mentioned_in_text(entity, padded_norm_text):
                 _record(entity_shots, entity_sections, ekey, shot.shot_id, shot.section)
+                recorded_unlocked.append(entity)
 
         if (
             norm_setting
@@ -928,9 +1024,31 @@ def lint_reference_coverage(
                 shot.section,
             )
 
-        for cand in active_focal_objs | norm_prop_refs:
-            if any(_object_matches_entity(cand, entity) for entity in entities):
+        # Build the exact set of entities allowed to suppress undeclared prop findings on THIS
+        # shot: locked props (globally declared), locked sets/characters active on this shot, and
+        # unlocked entities ONLY when they were recorded on this shot (preventing silent drops).
+        suppressing_entities: list[_DeclaredEntity] = list(locked_props)
+        for entity in locked_sets:
+            if (
+                (bool(raw_setting_key) and raw_setting_key in entity.raw_keys)
+                or (bool(norm_setting) and norm_setting in entity.aliases)
+                or _mentioned_in_text(entity, padded_norm_text)
+            ):
+                suppressing_entities.append(entity)
+        for entity in locked_chars:
+            if (
+                bool(raw_char_keys & entity.raw_keys)
+                or bool(norm_char_refs & entity.aliases)
+                or _mentioned_in_text(entity, padded_norm_text)
+                or (total_char_entities == 1 and shot.shows_singer)
+            ):
+                suppressing_entities.append(entity)
+        suppressing_entities.extend(recorded_unlocked)
+
+        for cand, display_label in all_prop_cands.items():
+            if any(_object_matches_entity(cand, entity) for entity in suppressing_entities):
                 continue
+            undeclared_prop_display.setdefault(cand, display_label)
             _record(
                 undeclared_prop_shots,
                 undeclared_prop_sections,
@@ -1004,9 +1122,10 @@ def lint_reference_coverage(
     for cand, sids in qualifying_props.items():
         if cand in suppressed_props:
             continue
+        display_prop = undeclared_prop_display.get(cand, cand)
         findings.append(
             CoverageFinding(
-                noun=cand,
+                noun=display_prop,
                 count=len(sids),
                 sections=undeclared_prop_sections.get(cand, []),
                 shot_ids=sids,

@@ -11298,6 +11298,7 @@ def _apply_creative(
 
     if shot.props:
         kept_props: list[str] = []
+        excluded_prop_keys: set[str] = set()
         for pid in shot.props:
             prop_obj = bible.find_prop(pid)
             if prop_obj is not None and prompts.is_prop_excluded_or_destroyed(
@@ -11309,9 +11310,23 @@ def _apply_creative(
                     shot.id,
                     prop_obj.id,
                 )
+                excluded_prop_keys.add(prop_obj.id.replace("_", " ").replace("-", " ").casefold())
+                excluded_prop_keys.add(prop_obj.name.replace("_", " ").replace("-", " ").casefold())
                 continue
             kept_props.append(pid)
         shot.props = kept_props
+        if excluded_prop_keys and effective_focal_objects:
+            effective_focal_objects = [
+                obj
+                for obj in effective_focal_objects
+                if obj.replace("_", " ").replace("-", " ").casefold() not in excluded_prop_keys
+            ]
+    if effective_focal_objects and raw_still_scene:
+        effective_focal_objects = [
+            obj
+            for obj in effective_focal_objects
+            if not prompts.is_prop_excluded_or_destroyed(obj, obj, raw_still_scene)
+        ]
 
     if (
         shot.type is ShotType.BROLL
@@ -11959,6 +11974,8 @@ def _apply_rule_based(
             mouth_state=MouthStateMode.SINGING,
             still_scene=f"The singer singing directly to camera, {energy} mood, {shot.setting}.",
             motion_action="The singer performs the line to camera with natural head movement.",
+            prop_focus=[],
+            focal_objects=[],
         )
         return
     perf_face_vis = FaceVisibilityMode.FRONTAL
@@ -11978,6 +11995,8 @@ def _apply_rule_based(
         mouth_state=MouthStateMode.CLOSED,
         still_scene=f"The singer moving to the music, {energy} mood, {shot.setting}.",
         motion_action="The singer moves naturally with the music.",
+        prop_focus=[],
+        focal_objects=[],
     )
 
 

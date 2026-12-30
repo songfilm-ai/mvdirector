@@ -355,3 +355,292 @@ def test_lint_guards_stale_still_prompt_override_and_deduplicates_unlocked_props
     assert "Brass Compass" in by_noun and by_noun["Brass Compass"].declared is True
     assert "engraved compass" not in by_noun
     assert "undeclared lantern" in by_noun and by_noun["undeclared lantern"].declared is False
+
+
+def test_pass1_review_entity_matching_negations_scoping_and_symmetry() -> None:
+    # 1. Wardrobe and prop negation clauses ("no hat, no guitar, no cape", "not gold") never
+    # suppress recurring focal_objects.
+    neg_manifest = Manifest(
+        title="Negation Clause Test",
+        duration=12.0,
+        fps=24,
+        character=Character(
+            name="Lead",
+            appearance="Singer in casual clothes.",
+            wardrobe=[
+                WardrobeState(
+                    id="casual",
+                    description="Denim jacket, no hat, no guitar, no cape.",
+                )
+            ],
+            references={"base": ReferenceSet(sheet="assets/ref/lead.png")},
+        ),
+        visual_bible=VisualBible(
+            props=[
+                PropDesign(
+                    id="silver_key",
+                    name="Silver Key",
+                    description="Antique silver key, not gold.",
+                    plate="assets/props/key.png",
+                )
+            ]
+        ),
+        shots=[
+            _make_shot(
+                i + 1,
+                section=sec,
+                focal_objects=["guitar", "cape", "hat", "gold key"],
+            )
+            for i, sec in enumerate(["Verse 1", "Chorus", "Bridge"])
+        ],
+    )
+    neg_nouns = {f.noun for f in lint_reference_coverage(neg_manifest)}
+    assert {"guitar", "cape", "hat", "gold key"}.issubset(neg_nouns)
+
+    # 2. Unlocked set descriptions and locked set descriptions never leak across unrelated sets,
+    # and unlocked character appearance never suppresses B-roll focal objects.
+    scope_manifest = Manifest(
+        title="Cross-Set Isolation Test",
+        duration=12.0,
+        fps=24,
+        character=Character(
+            name="Elena",
+            appearance="24yo woman with a small scar near her left temple.",
+        ),
+        visual_bible=VisualBible(
+            settings=[
+                SetDesign(
+                    name="Harbor Pier",
+                    description="Weathered wooden pier with a hanging lantern.",
+                    set_dressing=["hanging lantern"],
+                ),
+                SetDesign(
+                    name="Jazz Club",
+                    description="Smoky lounge with a brass trumpet on the bar.",
+                    set_dressing=["brass trumpet"],
+                    plate="assets/plates/jazz.png",
+                ),
+                SetDesign(
+                    name="Attic", description="Dusty attic.", plate="assets/plates/attic.png"
+                ),
+            ]
+        ),
+        shots=[
+            Shot(
+                id=f"s00{i + 1}",
+                index=i,
+                start=float(i * 4),
+                end=float((i + 1) * 4),
+                num_frames=97,
+                type=ShotType.BROLL,
+                framing=Framing.MEDIUM,
+                section=sec,
+                setting="Attic",
+                spec=ShotSpec(focal_objects=["lantern", "brass trumpet", "temple"]),
+                audio_slice=AudioSlice(path="a.wav", start=0.0, end=4.0, head_handle=0.0),
+            )
+            for i, sec in enumerate(["Verse 1", "Chorus", "Bridge"])
+        ],
+    )
+    scope_nouns = {f.noun for f in lint_reference_coverage(scope_manifest)}
+    assert {"lantern", "brass trumpet", "temple"}.issubset(scope_nouns)
+
+    # 3. Unlocked prop description never misattributes an unrelated object ("violin case") to
+    # "Ceramic Mask", and unlocked prop symmetry holds for shot.props=["engraved_compass"].
+    sym_manifest = Manifest(
+        title="Symmetry & Attribution Test",
+        duration=12.0,
+        fps=24,
+        visual_bible=VisualBible(
+            props=[
+                PropDesign(
+                    id="mask",
+                    name="Ceramic Mask",
+                    description="Painted mask resting on a violin case.",
+                ),
+                PropDesign(
+                    id="brass_compass",
+                    name="Brass Compass",
+                    description="Engraved maritime compass.",
+                ),
+            ]
+        ),
+        shots=[
+            _make_shot(
+                i + 1,
+                section=sec,
+                props=["engraved_compass"],
+                focal_objects=["violin case"],
+            )
+            for i, sec in enumerate(["Verse 1", "Chorus", "Bridge"])
+        ],
+    )
+    sym_by_noun = {f.noun: f for f in lint_reference_coverage(sym_manifest)}
+    assert "Ceramic Mask" not in sym_by_noun
+    assert "violin case" in sym_by_noun and sym_by_noun["violin case"].declared is False
+    assert "Brass Compass" in sym_by_noun and sym_by_noun["Brass Compass"].declared is True
+
+
+def test_pass1_review_unicode_hyphens_control_chars_singularize_and_raw_override() -> None:
+    import shlex
+    import unicodedata
+
+    from mvdirector.models import RawPromptOverride
+
+    # 1. Non-Latin focal objects and sets produce distinct valid slugs and preserve Unicode display.
+    unicode_manifest = Manifest(
+        title="Unicode Test",
+        duration=12.0,
+        fps=24,
+        shots=[
+            _make_shot(
+                i + 1,
+                section=sec,
+                setting="京都茶室",
+                focal_objects=[
+                    "三味線",
+                    "提灯",
+                    "балалайка",
+                    "가야금",
+                    "painted canvas",
+                    "camera lenses",
+                ],
+            )
+            for i, sec in enumerate(["Intro", "Verse 1", "Chorus"])
+        ],
+    )
+    u_by_noun = {f.noun: f for f in lint_reference_coverage(unicode_manifest)}
+    assert "京都茶室" in u_by_noun and u_by_noun["京都茶室"].entity_kind == "set"
+    for obj in ("三味線", "提灯", "балалайка", "가야금", "painted canvas", "camera lens"):
+        assert obj in u_by_noun, f"missing {obj!r} in {sorted(u_by_noun)}"
+    # Non-Latin slugs are distinct and shell-safe (no collision on "prop").
+    slugs = {
+        shlex.split(u_by_noun[obj].suggested_command)[-1]
+        for obj in ("三味線", "提灯", "балалайка", "가야금")
+    }
+    assert len(slugs) == 4
+    assert all(s.startswith("prop_") for s in slugs)
+
+    # 2. Hyphen, underscore, and space variants normalize identically for matching and grouping.
+    sep_manifest = Manifest(
+        title="Separator Equivalence Test",
+        duration=12.0,
+        fps=24,
+        visual_bible=VisualBible(
+            props=[
+                PropDesign(
+                    id="pocket_watch",
+                    name="Pocket Watch",
+                    description="Brass watch",
+                    plate="assets/props/pw.png",
+                )
+            ]
+        ),
+        shots=[
+            _make_shot(1, section="Intro", focal_objects=["pocket-watch", "two-headed-axe"]),
+            _make_shot(2, section="Verse 1", focal_objects=["pocket watch", "two headed axe"]),
+            _make_shot(3, section="Chorus", focal_objects=["pocket_watch", "two_headed_axe"]),
+        ],
+    )
+    sep_nouns = {f.noun for f in lint_reference_coverage(sep_manifest)}
+    assert "pocket watch" not in sep_nouns
+    assert "pocket-watch" not in sep_nouns
+    assert "two headed axe" in sep_nouns
+
+    # 3. Raw dict manifests with C0/C1 control chars and ANSI escapes are sanitized everywhere.
+    evil_raw = {
+        "characters": {"bad\x1b[31m\nchar": {"name": "Lead\nName\x9b31m"}},
+        "visual_bible": {
+            "settings": [{"name": "Alley\n; rm -rf /"}],
+            "props": [{"id": "bad\x1b[31m\nprop", "name": "Bad\nProp"}],
+        },
+        "shots": [
+            {
+                "id": f"s00{i}",
+                "section": f"Sec {i}",
+                "setting": "Harbor\nPier\x9b31m" if i > 0 else "Alley\n; rm -rf /",
+                "characters": ["bad\x1b[31m\nchar"],
+                "props": ["bad\x1b[31m\nprop"],
+            }
+            for i in range(4)
+        ],
+    }
+    evil_findings = lint_reference_coverage(evil_raw)
+    assert len(evil_findings) >= 3
+    for f in evil_findings:
+        for text in (f.noun, f.suggested_command):
+            assert not any(unicodedata.category(ch) in ("Cc", "Cf") for ch in text)
+            assert "\x1b" not in text and "\x9b" not in text and "31m" not in text
+
+    # 4. RawPromptOverride(still=..., bypass_structured_render=True) guards stale focal_objects.
+    raw_ov_manifest = Manifest(
+        title="Raw Override Guard",
+        duration=12.0,
+        fps=24,
+        shots=[
+            _make_shot(
+                i + 1,
+                section=sec,
+                still_prompt="Singer holds a glass hourglass.",
+                focal_objects=["glass hourglass"],
+            ).model_copy(
+                update={
+                    "raw_override": RawPromptOverride(
+                        still="Empty snowy meadow at dawn.",
+                        bypass_structured_render=True,
+                    )
+                }
+            )
+            for i, sec in enumerate(["Verse 1", "Chorus", "Bridge"])
+        ],
+    )
+    assert lint_reference_coverage(raw_ov_manifest) == []
+
+
+def test_pass1_review_planner_excluded_props_and_rule_based_fallback_clear_focal_objects() -> None:
+    bible = VisualBible(
+        style="noir",
+        settings=[SetDesign(name="Stage", description="Dark stage.")],
+        props=[PropDesign(id="brass_lantern", name="Brass Lantern", description="Warm lantern.")],
+    )
+    # 1. Excluded/destroyed prop in still_scene is pruned from BOTH shot.props and focal_objects.
+    shot = _make_shot(1, section="Verse 1", setting="Stage")
+    creative = planner.ShotCreative.model_validate(
+        {
+            "id": "s001",
+            "type": "performance",
+            "framing": "medium",
+            "setting": "Stage",
+            "still_scene": "Singer stands at an empty table with no brass lantern anywhere.",
+            "motion_action": "Stands calmly.",
+            "props": ["brass_lantern"],
+            "focal_objects": ["brass lantern", "vintage radio"],
+        }
+    )
+    planner._apply_creative(
+        shot,
+        creative,
+        bible,
+        lipsync_widest=Framing.MEDIUM_CLOSE,
+        characters={"lead": Character(name="Singer", appearance="vocalist")},
+    )
+    assert shot.props == []
+    assert shot.spec is not None
+    assert shot.spec.focal_objects == ["vintage radio"]
+
+    # 2. _apply_rule_based_with_set on LIPSYNC/PERFORMANCE clears stale focal_objects/prop_focus.
+    for stype in (ShotType.LIPSYNC, ShotType.PERFORMANCE):
+        fallback_shot = _make_shot(
+            2,
+            section="Chorus",
+            setting="Stage",
+            props=["brass_lantern"],
+            prop_focus=["brass_lantern"],
+            focal_objects=["stale_lantern"],
+        )
+        fallback_shot.type = stype
+        planner._apply_rule_based_with_set(fallback_shot, bible, "Stage")
+        assert fallback_shot.props == []
+        assert fallback_shot.spec is not None
+        assert fallback_shot.spec.prop_focus == []
+        assert fallback_shot.spec.focal_objects == []
