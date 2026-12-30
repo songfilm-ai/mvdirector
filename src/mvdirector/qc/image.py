@@ -175,27 +175,19 @@ _BROLL_MIN_FACE_CONFIDENCE = 0.80
 _PROMINENT_EXTRA_FACE_MIN_CONFIDENCE = 0.72
 _PROMINENT_EXTRA_FACE_MIN_HEIGHT = 0.06
 _PROMINENT_EXTRA_FACE_RELATIVE_RATIO = 0.55
-# Scene + shot cues where extra real/reflected faces belong in the scene.
-_SCENE_EXTRA_FACE_EXEMPT_RE = re.compile(
+# Minimal legacy fallback used ONLY when ShotSpec.expected_extra_faces is unset or overridden.
+_LEGACY_EXTRA_FACE_EXEMPT_RE = re.compile(
     r"\b(?:mirrors?|mirrored|reflections?|reflected|crowd|audience|dancers|extras|"
-    r"bystanders|pedestrians|partygoers|spectators|choir|orchestra|bandmates?|ensemble)\b",
-    re.IGNORECASE,
-)
-# Shot-only cues for explicit clones, split screens, or focal depicted faces.
-_SHOT_EXTRA_FACE_EXEMPT_RE = re.compile(
-    r"\b(?:split[\s-]?screen|collage|triptych|diptych|clones?|doppelgangers?|"
-    r"double\s+exposure|holograms?|projections?|multiple\s+versions|"
-    r"portraits?|paintings?|billboards?|statues?|mannequins?|monitors?|tv\s+screens?|television)\b",
+    r"bystanders|pedestrians|spectators|choir|orchestra|bandmates?|ensemble|"
+    r"split[\s-]?screen|portraits?|paintings?|statues?|mannequins?|monitors?|screens?)\b",
     re.IGNORECASE,
 )
 _MAX_REF_FACE_CACHE_ENTRIES = 256
-_NONHUMAN_FACE_RE = re.compile(
-    r"\b(?:skeleton|skeletal|skull|cranium|full[- ]face\s+mask|domino\s+mask|masquerade\s+mask|"
-    r"eye\s+mask|helmeted|faceless|robotic\s+head|automaton|puppet\w*|muppet\w*|marionette\w*|"
-    r"plushie\w*|plush\s+(?:puppet|toy|doll|character|creature|animal|figure|head|face)|"
-    r"felt\s+(?:puppet|doll|character|figurine|face|head)|button\s+eyes|claymation|"
-    r"(?:clay|ceramic|porcelain|wooden|painted|miniature|stop[\s-]?motion)\s+figurine|"
-    r"rag[\s-]?doll|mascot\s+(?:costume|character|head|suit|figure))\b",
+# Minimal legacy fallback used ONLY when Character.is_nonhuman_or_stylized is False on legacy
+# manifests (new manifests set Character.is_nonhuman_or_stylized=True upstream).
+_LEGACY_NONHUMAN_FACE_RE = re.compile(
+    r"\b(?:skeleton|skeletal|skull|puppet\w*|muppet\w*|marionette\w*|automaton|"
+    r"faceless|mascot|full[- ]face\s+mask|claymation|rag[\s-]?doll)\b",
     re.IGNORECASE,
 )
 
@@ -218,10 +210,8 @@ _OVERSIZE_SOFTENABLE_MULTIPLIERS: dict[Framing, float] = {
     Framing.MEDIUM_CLOSE: 1.12,
 }
 _WIDE_CONTEXT_MULTIPLIER = 1.6
-_WIDE_CONTEXT_CUE_RE = re.compile(
-    r"\b(?:medium[\s-]?wide|two[\s-]?shot|three[\s-]?shot|group\s+shot|"
-    r"seated\s+(?:at|in|inside|around|across|beside|together)|booth|table|sofa|couch|"
-    r"bench|car\s+interior|cab\s+interior|vehicle\s+interior|dining|facing\s+each\s+other)\b",
+_LEGACY_WIDE_FRAMING_CUE_RE = re.compile(
+    r"\b(?:medium[\s-]?wide|two[\s-]?shot|three[\s-]?shot|group\s+shot)\b",
     re.IGNORECASE,
 )
 # Narrow soft-tolerance band on undersize face_framing (up to 2 percentage points below
@@ -243,19 +233,37 @@ def _is_context_relaxed_wide(
     *,
     is_distant: bool = False,
 ) -> bool:
-    """True for non-distant WIDE compositions (multi-subject, booth/table/medium-wide framing)."""
+    """True for non-distant WIDE compositions (multi-subject, ensemble, or medium-wide framing)."""
     if effective_framing is not Framing.WIDE or is_distant:
         return False
+    if len(manifest.visible_characters(shot)) >= 2:
+        return True
+    spec = shot.spec
+    still_override = (shot.still.prompt_override or "").strip()
+    still_matches_spec = spec is not None and (
+        not still_override or still_override == (spec.still_scene or "").strip()
+    )
+    if (
+        still_matches_spec
+        and spec is not None
+        and (
+            spec.ensemble_stage is True
+            or spec.expected_extra_faces is True
+            or spec.is_distant_subject is False
+        )
+    ):
+        return True
     raw_prompt = (
         shot.still.prompt_override
-        or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
+        or (spec.still_scene if spec is not None and spec.still_scene else "")
         or shot.still_prompt
         or shot.motion_prompt
         or ""
     )
     angle = shot.camera_angle or ""
-    return len(manifest.visible_characters(shot)) >= 2 or bool(
-        _WIDE_CONTEXT_CUE_RE.search(raw_prompt) or (angle and _WIDE_CONTEXT_CUE_RE.search(angle))
+    return bool(
+        _LEGACY_WIDE_FRAMING_CUE_RE.search(raw_prompt)
+        or (angle and _LEGACY_WIDE_FRAMING_CUE_RE.search(angle))
     )
 
 
@@ -282,15 +290,26 @@ def _characters_text(manifest: Manifest, shot: Shot, *, singing_only: bool = Fal
 
 def _has_nonhuman_face(manifest: Manifest, shot: Shot, *, singing_only: bool = False) -> bool:
     """True when a visible/singing character (or style) has a non-human, masked, or puppet head."""
-    char_text = _characters_text(manifest, shot, singing_only=singing_only)
+    entries = (
+        manifest.singing_characters(shot) if singing_only else manifest.visible_characters(shot)
+    )
+    if not entries:
+        return False
+    if any(char.is_nonhuman_or_stylized for _, char, _ in entries):
+        return True
+    char_text = " ".join(
+        f"{char.name} {char.appearance} {char.pinned()}".strip() for _, char, _ in entries
+    ).strip()
     if not char_text:
         return False
     combined = f"{char_text} {manifest.visual_bible.style}"
-    return bool(_NONHUMAN_FACE_RE.search(combined))
+    return bool(_LEGACY_NONHUMAN_FACE_RE.search(combined))
 
 
 def _uses_stylized_proportions(manifest: Manifest, shot: Shot) -> bool:
     """True when the project style or visible characters intentionally use stylized proportions."""
+    if any(char.is_nonhuman_or_stylized for _, char, _ in manifest.visible_characters(shot)):
+        return True
     return has_stylized_proportions(
         manifest.visual_bible.style,
         _characters_text(manifest, shot),
@@ -1108,26 +1127,42 @@ class ImageQC:
                     expected_entries.append(entry)
             expected_cast = len(expected_entries)
             if expected_cast >= 1 and len(faces) > expected_cast:
-                from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
+                spec = shot.spec
+                still_override = (shot.still.prompt_override or "").strip()
+                spec_still = (spec.still_scene or "").strip() if spec is not None else ""
+                still_matches_spec = (
+                    spec is not None
+                    and not eff_compiled.user_owned
+                    and (not still_override or still_override == spec_still)
+                )
+                extra_faces_exempt: bool | None = None
+                if still_matches_spec and spec is not None:
+                    if spec.expected_extra_faces is not None:
+                        extra_faces_exempt = spec.expected_extra_faces
+                    elif (
+                        spec.mirror_staging
+                        or spec.ensemble_stage is True
+                        or spec.background_crowd_receding
+                    ):
+                        extra_faces_exempt = True
+                if extra_faces_exempt is None:
+                    from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
 
-                active_still = (
-                    eff_compiled.still_scene
-                    or (shot.still.prompt_override or "").strip()
-                    or shot.still_prompt
-                    or ""
-                )
-                scene = manifest.visual_bible.find_set(shot.setting)
-                scene_text = (
-                    f"{scene.description} {' '.join(scene.set_dressing)}"
-                    if scene is not None
-                    else ""
-                )
-                combined_text = f"{active_still} {scene_text}"
-                if (
-                    not _BACKGROUND_CROWD_RE.search(combined_text)
-                    and not _SCENE_EXTRA_FACE_EXEMPT_RE.search(combined_text)
-                    and not _SHOT_EXTRA_FACE_EXEMPT_RE.search(active_still)
-                ):
+                    active_still = (
+                        eff_compiled.still_scene or still_override or shot.still_prompt or ""
+                    )
+                    scene = manifest.visual_bible.find_set(shot.setting)
+                    scene_text = (
+                        f"{scene.description} {' '.join(scene.set_dressing)}"
+                        if scene is not None
+                        else ""
+                    )
+                    combined_text = f"{active_still} {scene_text}"
+                    extra_faces_exempt = bool(
+                        _BACKGROUND_CROWD_RE.search(combined_text)
+                        or _LEGACY_EXTRA_FACE_EXEMPT_RE.search(combined_text)
+                    )
+                if not extra_faces_exempt:
                     largest_h = max(f.height_fraction for f in faces)
                     prominent_floor = max(
                         _PROMINENT_EXTRA_FACE_MIN_HEIGHT,
