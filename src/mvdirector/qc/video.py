@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import inspect
 import logging
 import math
 import re
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -21,7 +24,7 @@ from PIL import Image
 from mvdirector import media, plugins
 from mvdirector import tuning as tuning_mod
 from mvdirector.config import QCConfig, VideoConfig, VideoQCConfig
-from mvdirector.errors import MediaToolError
+from mvdirector.errors import DependencyMissing, MediaToolError
 from mvdirector.models import (
     DEFAULT_OPENING_SECONDS,
     MOUTH_HIDDEN_VIDEO_ROLES,
@@ -40,6 +43,7 @@ from mvdirector.planning.compiled import (
     compile_shot_for_qc,
     shot_staging_hides_mouth,
 )
+from mvdirector.planning.prompts import has_stylized_proportions
 from mvdirector.qc import continuity as continuity_mod
 from mvdirector.qc import lipsync
 from mvdirector.qc.common import (
@@ -54,9 +58,13 @@ from mvdirector.qc.faces import (
     Face,
     FaceAnalyzer,
     IdentityReference,
+    InsightFaceAnalyzer,
+    MediaPipeFaceAnalyzer,
+    MediaPipeMouthTracker,
     MouthTracker,
     derive_mouth_box_from_face_bbox,
 )
+from mvdirector.qc.image import _characters_text, _has_nonhuman_face
 from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, RemoteVideoQCResult
 from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
 from mvdirector.qc.tiebreaker import vision_kept_after_lipsync_failure
@@ -66,6 +74,15 @@ log = logging.getLogger(__name__)
 
 _MOTION_SIDE = 64
 _STATIC_DETAIL = "clip is almost static"
+# Closed-mouth sanity guard for scored lip-sync faces: catches suspiciously high lip-sync
+# scores when facial landmarks confirm the scored mouth stayed effectively closed/inactive
+# across active vocals, while preserving soft/whisper, held-vowel, and stylized/non-human shots.
+_LIPSYNC_CLOSED_MOUTH_STD_MAX = 0.008
+_LIPSYNC_CLOSED_MOUTH_DELTA_MAX = 0.025
+_LIPSYNC_CLOSED_MOUTH_P95_MAX = 0.045
+_LIPSYNC_CLOSED_MOUTH_MIN_FRAMES = 6
+_LIPSYNC_CLOSED_MOUTH_MIN_PRESENCE = 0.50
+_LIPSYNC_BACKGROUND_FACE_SCALE = 0.60
 # Directional intentional-lighting cues, matched against the motion prompt only (static still
 # words such as "sunset" or "spotlights" describe frame 1, not a change). Each cue waives only its
 # own direction, so an unrequested blowout or color cast in the same clip is still caught. Only
@@ -745,6 +762,34 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
     )
 
 
+def _face_horizontal_label(center_x: float | None) -> str:
+    if center_x is None or not math.isfinite(center_x):
+        return ""
+    return "left" if center_x < 0.38 else ("right" if center_x > 0.62 else "center")
+
+
+def _valid_box4(value: Any) -> tuple[float, float, float, float] | None:
+    if not (isinstance(value, tuple) and len(value) == 4):
+        return None
+    n0, n1, n2, n3 = (_finite_number(v) for v in value)
+    if n0 is None or n1 is None or n2 is None or n3 is None or n2 <= 0.0 or n3 <= 0.0:
+        return None
+    return (n0, n1, n2, n3)
+
+
+def _box_at(seq: Any, idx: int) -> tuple[float, float, float, float] | None:
+    if isinstance(seq, Sequence) and 0 <= idx < len(seq):
+        return _valid_box4(seq[idx])
+    return None
+
+
+def _is_stylized_or_nonhuman_singer(manifest: Manifest, shot: Shot) -> bool:
+    """True when singing cast or visual style is non-human, masked, or stylized."""
+    return _has_nonhuman_face(manifest, shot, singing_only=True) or has_stylized_proportions(
+        manifest.visual_bible.style, _characters_text(manifest, shot, singing_only=True)
+    )
+
+
 class VideoQC:
     def __init__(
         self,
@@ -771,6 +816,39 @@ class VideoQC:
         self._opening_seconds = opening_seconds
         self._remote_local_qc = remote_local_qc
         self._local_fallback = local_fallback
+        self._mouth_lock = threading.Lock()
+        self._lazy_mouth: MouthTracker | None = None
+        self._mouth_unavailable = False
+        self._closed = False
+
+    def close(self) -> None:
+        """Release any lazily created mouth landmark backend owned by this VideoQC instance."""
+        with self._mouth_lock:
+            self._closed = True
+            owned, self._lazy_mouth = self._lazy_mouth, None
+        if owned is not None:
+            closer = getattr(owned, "close", None)
+            if callable(closer):
+                with contextlib.suppress(Exception):
+                    closer()
+
+    def _resolve_mouth_tracker(self) -> MouthTracker | None:
+        """Return the active MouthTracker, lazily loading a dedicated one if needed."""
+        if self._mouth is not None:
+            return self._mouth
+        with self._mouth_lock:
+            if self._lazy_mouth is not None:
+                return self._lazy_mouth
+            if self._closed or self._mouth_unavailable:
+                return None
+            if isinstance(self._faces, (MediaPipeFaceAnalyzer, InsightFaceAnalyzer)):
+                try:
+                    self._lazy_mouth = MediaPipeMouthTracker()
+                except (DependencyMissing, OSError, RuntimeError, ValueError) as exc:
+                    log.debug("Lazy face landmarker unavailable for video QC: %s", exc)
+                    self._mouth_unavailable = True
+                    return None
+            return self._lazy_mouth
 
     def _ensure_local_backends(
         self, reference: IdentityReference | None
@@ -914,6 +992,7 @@ class VideoQC:
                 clip_path=path,
                 clip_has_audio=bool(getattr(info, "has_audio", False)),
                 outputs_audio=outputs_audio,
+                reference=reference,
             )
         elif self._cfg.mouth_leak_enabled and shot.lock_mouth and shot.type.shows_singer:
             leak_check = self._mouth_leak_check(frames, shot, compiled=eff_compiled)
@@ -1708,6 +1787,7 @@ class VideoQC:
         clip_path: Path | None = None,
         clip_has_audio: bool = False,
         outputs_audio: bool = False,
+        reference: IdentityReference | None = None,
     ) -> list[CheckResult]:
         names = ("face_presence", "lipsync")
         eff_framing = compiled.framing if compiled is not None else shot.framing
@@ -1766,7 +1846,17 @@ class VideoQC:
             syllables_per_second=shot_syl if shot_syl > 0.0 else None,
             base_decoy_shifts=self._cfg.lipsync_decoy_shifts,
         )
-        mouth_tracks: list[list[np.ndarray]] = []  # MediaPipe tracks, reused for decoy audio
+        mouth_tracks: list[list[np.ndarray]] = []  # landmark tracks, reused for decoy audio
+        sampled_face_hits: list[tuple[np.ndarray, list[Face]]] = []
+        if self._faces is not None and frames and not sparse_vocal:
+            step = max(1, len(frames) // 5)
+            for fr in frames[::step]:
+                hits = self._faces.faces(fr)
+                if hits:
+                    sampled_face_hits.append((fr, hits))
+
+        embedding_target_idx: int | None = None
+        scored_idx = -1
         if sparse_vocal and (self._mouth is not None or self._faces is not None):
             # Avoid running heavy neural lip-sync inference when the vocal slice is too sparse to
             # score; measure face_presence with the lightweight mouth/face tracker instead.
@@ -1799,7 +1889,9 @@ class VideoQC:
                         face_presence=(detected / len(sampled)) if sampled else 0.0,
                     )
                 ]
-            result = self._select_sync_result(measurements, needed_singers, multi_capable)
+            scored_idx, result = self._select_sync_result_with_index(
+                measurements, needed_singers, multi_capable
+            )
             decoy_best = None
         else:
             prepare_visual = (
@@ -1824,7 +1916,30 @@ class VideoQC:
                 smooth_width=smooth_width,
                 prepared_visual=prepared_visual,
             )
-            result = self._select_sync_result(measurements, needed_singers, multi_capable)
+            embedding_target_idx = self._resolve_target_face_by_embedding(
+                sampled_face_hits,
+                measurements,
+                shot,
+                manifest,
+                reference,
+                needed_singers=needed_singers,
+            )
+            select_target = (
+                embedding_target_idx
+                if (
+                    embedding_target_idx is not None
+                    and embedding_target_idx >= 0
+                    and needed_singers == 1
+                    and multi_capable
+                )
+                else None
+            )
+            scored_idx, result = self._select_sync_result_with_index(
+                measurements,
+                needed_singers,
+                multi_capable,
+                target_face_index=select_target,
+            )
             decoy_best = (
                 None
                 if sparse_vocal
@@ -1841,6 +1956,7 @@ class VideoQC:
                     smooth_width=smooth_width,
                     decoy_shifts=decoy_shifts,
                     prepared_visual=prepared_visual,
+                    target_face_index=select_target,
                 )
             )
 
@@ -1881,31 +1997,137 @@ class VideoQC:
                     metrics={"active_vocal_ratio": round(vocal_ratio, 3)},
                 ),
             ]
-        in_sync = result.correlation >= self._cfg.lipsync_min
+        raw_correlation = (
+            float(result.correlation) if math.isfinite(float(result.correlation)) else 0.0
+        )
+        in_sync = raw_correlation >= self._cfg.lipsync_min
         severe_syncnet_fail = (
             not in_sync
             and self._qc.lipsync_backend == "stable_syncnet"
             and self._cfg.lipsync_severe_hard_min > 0.0
-            and result.correlation < self._cfg.lipsync_severe_hard_min
+            and raw_correlation < self._cfg.lipsync_severe_hard_min
         )
         blocking = self._cfg.lipsync_blocking or severe_syncnet_fail
         lag_fps = result.eval_fps or fps
         lag_seconds = round(result.lag_frames / lag_fps, 3)
         sync_metrics: dict[str, float] = {
-            "correlation": round(result.correlation, 4),
+            "correlation": round(raw_correlation, 4),
             "lag_seconds": lag_seconds,
         }
         beats_decoys = True
         if decoy_best is not None:
-            margin = result.correlation - decoy_best
+            margin = raw_correlation - decoy_best
             sync_metrics["decoy_best"] = round(decoy_best, 4)
             sync_metrics["decoy_margin"] = round(margin, 4)
             beats_decoys = margin > self._cfg.lipsync_decoy_margin
             in_sync = in_sync and beats_decoys
-        if result.confidence is not None:
-            sync_metrics["sync_confidence"] = round(result.confidence, 4)
-        # Compute recommended playback offset compensation (audio xcorr > neural sync scorer;
-        # raw visual mouth-opening vs. vocal-RMS lag never drives sync_delay_seconds).
+        if result.confidence is not None and math.isfinite(float(result.confidence)):
+            sync_metrics["sync_confidence"] = round(float(result.confidence), 4)
+
+        face_mouth_boxes: list[tuple[float, float, float, float]] = []
+        face_fracs: list[float] = []
+        face_counts: list[int] = []
+        for fr, face_hits in sampled_face_hits:
+            face_counts.append(len(face_hits))
+            face_fracs.append(face_hits[0].height_fraction)
+            if mbox := derive_mouth_box_from_face_bbox(face_hits[0].bbox, fr.shape[1], fr.shape[0]):
+                face_mouth_boxes.append(mbox)
+        if face_fracs:
+            med_face = float(np.median(face_fracs))
+            sync_metrics["median_face_fraction"] = round(med_face, 4)
+            vis_w = (
+                1.0
+                if med_face >= self._cfg.desync_face_fraction_min
+                else med_face / max(self._cfg.desync_face_fraction_min, 1e-6)
+            )
+            sync_metrics["desync_risk"] = round(abs(lag_seconds) * vis_w, 4)
+
+        # Target-face attribution telemetry for solo and multi-performer shots.
+        tracked_face_count = sum(1 for m in measurements if m.face_presence > 0.0)
+        analyzer_face_count = int(round(float(np.median(face_counts)))) if face_counts else 0
+        detected_face_count = max(tracked_face_count, analyzer_face_count)
+        scored_face_index = scored_idx if (scored_idx >= 0 and result.face_presence > 0.0) else -1
+        valid_fbox = _valid_box4(result.face_box)
+        raw_cx = (
+            valid_fbox[0] + 0.5 * valid_fbox[2]
+            if valid_fbox is not None
+            else _finite_number(result.face_center_x)
+        )
+        scored_cx = round(max(0.0, min(1.0, raw_cx)), 4) if raw_cx is not None else None
+        raw_h = _finite_number(result.face_height_fraction)
+        scored_height = raw_h if (raw_h is not None and raw_h > 0.0) else None
+        target_face_matched, attribution_note = self._build_face_attribution(
+            scored_face_index=scored_face_index,
+            detected_face_count=detected_face_count,
+            tracked_face_count=tracked_face_count,
+            measurements=measurements,
+            needed_singers=needed_singers,
+            visible_count=visible_count,
+            multi_capable=multi_capable,
+            scored_cx=scored_cx,
+            scored_height=scored_height,
+            embedding_target_idx=embedding_target_idx,
+            sync_metrics=sync_metrics,
+        )
+        sync_metrics.update(
+            {
+                "scored_face_index": float(scored_face_index),
+                "detected_face_count": float(detected_face_count),
+                "target_face_matched": 1.0 if target_face_matched else 0.0,
+            }
+        )
+        if scored_cx is not None and math.isfinite(scored_cx):
+            sync_metrics["scored_face_center_x"] = scored_cx
+        if scored_height is not None and math.isfinite(scored_height):
+            sync_metrics["scored_face_height_fraction"] = round(float(scored_height), 4)
+
+        # Resolve landmark mouth series specifically for the scored face.
+        scored_mouth_series, matched_mouth_box = self._resolve_scored_mouth_series(
+            frames,
+            measurements=measurements,
+            scored_idx=scored_face_index,
+            result=result,
+            mouth_tracks=mouth_tracks,
+            max_faces=max_faces,
+            detected_face_count=detected_face_count,
+        )
+        mouth_activity = (
+            lipsync.measure_vocal_mouth_activity(scored_mouth_series, envelope)
+            if scored_mouth_series is not None
+            else None
+        )
+        if mouth_activity is not None and mouth_activity.valid_frames >= 1:
+            sync_metrics["mouth_open_std"] = mouth_activity.std
+            sync_metrics["mouth_open_delta"] = mouth_activity.delta
+            sync_metrics["mouth_open_p95"] = mouth_activity.p95
+
+        # Closed-mouth guard: cap suspiciously high sync scores when landmarks show the scored
+        # mouth stayed effectively closed across active vocals (exempting soft/whisper & stylized).
+        vd = shot.vocal_dynamics
+        v_regime = vd.delivery_regime if vd is not None else "normal"
+        v_intensity = vd.intensity if vd is not None else max(0.0, min(1.0, float(shot.intensity)))
+        is_whisper_or_soft = v_regime == "whisper" or (v_regime == "normal" and v_intensity < 0.32)
+        closed_mouth_anomaly = (
+            mouth_activity is not None
+            and mouth_activity.valid_frames >= _LIPSYNC_CLOSED_MOUTH_MIN_FRAMES
+            and mouth_activity.presence >= _LIPSYNC_CLOSED_MOUTH_MIN_PRESENCE
+            and not is_whisper_or_soft
+            and not _is_stylized_or_nonhuman_singer(manifest, shot)
+            and mouth_activity.std < _LIPSYNC_CLOSED_MOUTH_STD_MAX
+            and mouth_activity.delta < _LIPSYNC_CLOSED_MOUTH_DELTA_MAX
+            and mouth_activity.p95 < _LIPSYNC_CLOSED_MOUTH_P95_MAX
+            and raw_correlation >= self._cfg.lipsync_min
+        )
+        effective_correlation = raw_correlation
+        if closed_mouth_anomaly:
+            effective_correlation = min(
+                raw_correlation, max(0.0, round(self._cfg.lipsync_min - 0.05, 4))
+            )
+            sync_metrics["raw_correlation"] = round(raw_correlation, 4)
+            sync_metrics["correlation"] = round(effective_correlation, 4)
+            sync_metrics["closed_mouth_anomaly"] = 1.0
+            in_sync = False
+
         self._apply_sync_delay_metrics(
             sync_metrics,
             outputs_audio=outputs_audio,
@@ -1913,56 +2135,20 @@ class VideoQC:
             clip_has_audio=clip_has_audio,
             mono=mono,
             sample_rate=sample_rate,
-            neural_result=result,
+            neural_result=None if closed_mouth_anomaly else result,
             neural_lag_seconds=lag_seconds,
             beats_decoys=beats_decoys,
         )
-        face_mouth_boxes: list[tuple[float, float, float, float]] = []
-        if self._faces is not None and frames:
-            step = max(1, len(frames) // 5)
-            face_fracs: list[float] = []
-            for fr in frames[::step]:
-                face_hits = self._faces.faces(fr)
-                if not face_hits:
-                    continue
-                face_fracs.append(face_hits[0].height_fraction)
-                if mbox := derive_mouth_box_from_face_bbox(
-                    face_hits[0].bbox, fr.shape[1], fr.shape[0]
-                ):
-                    face_mouth_boxes.append(mbox)
-            if face_fracs:
-                med_face = float(np.median(face_fracs))
-                sync_metrics["median_face_fraction"] = round(med_face, 4)
-                vis_w = (
-                    1.0
-                    if med_face >= self._cfg.desync_face_fraction_min
-                    else med_face / max(self._cfg.desync_face_fraction_min, 1e-6)
-                )
-                sync_metrics["desync_risk"] = round(abs(lag_seconds) * vis_w, 4)
 
-        # Resolve mouth track before reading last_mouth_box so it reflects this shot only.
-        tail_series: np.ndarray | None = None
-        mouth_ran = bool(mouth_tracks and mouth_tracks[0])
-        if mouth_ran:
-            tail_series = max(
-                mouth_tracks[0], key=lambda s: float(np.mean(~np.isnan(s))) if len(s) else -1.0
-            )
-        elif self._mouth is not None and frames:
-            try:
-                tail_series = self._mouth.track(frames)
-                mouth_ran = True
-            except Exception:  # noqa: BLE001
-                tail_series = None
-
-        tbox = getattr(self._mouth, "last_mouth_box", None) if mouth_ran else None
-        if isinstance(tbox, tuple) and len(tbox) == 4:
-            mouth_box: tuple[float, ...] | None = tbox
-        elif face_mouth_boxes:
+        mouth_box: tuple[float, ...] | None = matched_mouth_box
+        if mouth_box is None and valid_fbox is not None:
+            fx, fy, fw, fh = valid_fbox
+            px = (round(fx * 1e3), round(fy * 1e3), round((fx + fw) * 1e3), round((fy + fh) * 1e3))
+            mouth_box = derive_mouth_box_from_face_bbox(px, 1000, 1000)
+        elif mouth_box is None and face_mouth_boxes:
             mouth_box = tuple(
                 round(float(np.median([b[i] for b in face_mouth_boxes])), 4) for i in range(4)
             )
-        else:
-            mouth_box = None
         if mouth_box is not None:
             for k, v in zip(
                 ("mouth_box_x", "mouth_box_y", "mouth_box_w", "mouth_box_h"), mouth_box
@@ -1970,6 +2156,11 @@ class VideoQC:
                 sync_metrics[k] = v
 
         # Slice to played shot window [head_handle : head_handle + duration] (shot-relative).
+        tail_series = scored_mouth_series
+        if tail_series is None and mouth_tracks and mouth_tracks[0]:
+            tail_series = max(
+                mouth_tracks[0], key=lambda s: float(np.mean(~np.isnan(s))) if len(s) else -1.0
+            )
         tail_assessment = None
         if tail_series is not None and len(tail_series) >= 6 and fps > 0:
             head_idx = max(0, int(round(shot.audio_slice.head_handle * fps)))
@@ -1993,12 +2184,22 @@ class VideoQC:
                 sync_metrics["tail_cutaway_recommended_at_seconds"] = (
                     tail_assessment.tail_cutaway_recommended_at_seconds
                 )
-        if in_sync:
+        if closed_mouth_anomaly and mouth_activity is not None:
+            sync_detail = (
+                "scored face mouth remained effectively closed across active vocals "
+                f"(mouth_open_std={mouth_activity.std:.4f}, delta={mouth_activity.delta:.4f}, "
+                f"raw correlation {raw_correlation:.2f} capped to {effective_correlation:.2f})"
+            )
+            sync_hint: str | None = (
+                "Keep the vocalist's face frontal and visibly articulating each sung syllable "
+                "with clear jaw and lip movement."
+            )
+        elif in_sync:
             sync_detail, sync_hint = "", None
-        elif not beats_decoys and result.correlation >= self._cfg.lipsync_min:
+        elif not beats_decoys and raw_correlation >= self._cfg.lipsync_min:
             sync_detail = (
                 "mouth movement follows a time-shifted copy of the vocal as well as the real one "
-                f"(correlation {result.correlation:.2f}, best shifted {decoy_best:.2f})"
+                f"(correlation {raw_correlation:.2f}, best shifted {decoy_best:.2f})"
             )
             sync_hint = (
                 "Keep the face frontal with the mouth unobstructed, and make the mouth shapes "
@@ -2007,7 +2208,7 @@ class VideoQC:
         elif needed_singers >= 2 and multi_capable:
             sync_detail = (
                 "both singers must lip-sync together; co-singer mouth movement does not follow "
-                f"the vocal (correlation {result.correlation:.2f})"
+                f"the vocal (correlation {raw_correlation:.2f})"
             )
             sync_hint = (
                 "Both singers must visibly sing together with clear, unobstructed mouth movement "
@@ -2015,12 +2216,14 @@ class VideoQC:
             )
         else:
             sync_detail = (
-                f"mouth movement does not follow the vocal (correlation {result.correlation:.2f})"
+                f"mouth movement does not follow the vocal (correlation {raw_correlation:.2f})"
             )
             sync_hint = (
                 "Keep the face frontal with the mouth unobstructed, and simplify body and "
                 "camera movement so the mouth can follow the vocal."
             )
+        if attribution_note:
+            sync_detail = f"{sync_detail}; {attribution_note}" if sync_detail else attribution_note
         if not in_sync and tail_assessment and tail_assessment.tail_cutaway_recommended_at_seconds:
             cut_s = tail_assessment.tail_cutaway_recommended_at_seconds
             suffix = f" (vocal core passed; consider early B-roll tail cutaway at {cut_s:.2f}s)"
@@ -2029,14 +2232,14 @@ class VideoQC:
             # A passing lip-sync check must score at least pass_score so its heavy weight cannot
             # drag an otherwise-passing clip below the overall pass mark and waste retry renders.
             sync_score: float | None = floor_passing_score(
-                result.correlation,
+                effective_correlation,
                 self._cfg.lipsync_min,
                 self._cfg.lipsync_good,
                 self._qc.pass_score if pass_score is None else pass_score,
             )
         elif blocking:
             sync_score = linear_score(
-                result.correlation, self._cfg.lipsync_bad, self._cfg.lipsync_good
+                effective_correlation, self._cfg.lipsync_bad, self._cfg.lipsync_good
             )
         else:
             # A weak advisory result carries no score, so it cannot pull a clip below the pass mark.
@@ -2051,6 +2254,199 @@ class VideoQC:
             metrics=sync_metrics,
         )
         return [presence, sync]
+
+    def _resolve_target_face_by_embedding(
+        self,
+        sampled_face_hits: Sequence[tuple[np.ndarray, list[Face]]],
+        measurements: Sequence[lipsync.SyncMeasurement],
+        shot: Shot,
+        manifest: Manifest,
+        reference: IdentityReference | None,
+        *,
+        needed_singers: int,
+    ) -> int | None:
+        """Match multi-face tracks to the sole target vocalist via embeddings when available."""
+        if not (reference and sampled_face_hits and len(measurements) >= 2 and needed_singers == 1):
+            return None
+        singing, visible = manifest.singing_characters(shot), manifest.visible_characters(shot)
+        if singing and visible and singing[0][0] != visible[0][0]:
+            return None
+        if not any(f.embedding is not None for _, hits in sampled_face_hits for f in hits):
+            return None
+
+        per_track: list[list[float]] = [[] for _ in measurements]
+        t_centers = [
+            (
+                (fb[0] + 0.5 * fb[2], max(0.22, fb[2]))
+                if (fb := _valid_box4(m.face_box)) is not None
+                else ((cx, 0.22) if (cx := _finite_number(m.face_center_x)) is not None else None)
+            )
+            for m in measurements
+        ]
+        try:
+            for fr, hits in sampled_face_hits:
+                with_box = [f for f in hits if f.bbox is not None and f.embedding is not None]
+                if not with_box:
+                    continue
+                fw = max(1, fr.shape[1])
+                if all(tc is not None for tc in t_centers):
+                    for face in with_box:
+                        assert face.bbox is not None
+                        fcx = 0.5 * (face.bbox[0] + face.bbox[2]) / fw
+                        cands = [
+                            (ti, abs(fcx - tc[0]))
+                            for ti, tc in enumerate(t_centers)
+                            if tc is not None and abs(fcx - tc[0]) <= tc[1]
+                        ]
+                        if cands:
+                            sim = _finite_number(reference.similarity(face))
+                            if sim is not None:
+                                per_track[min(cands, key=lambda p: p[1])[0]].append(sim)
+                elif len(with_box) == len(measurements):
+                    ordered = sorted(with_box, key=lambda f: 0.5 * (f.bbox[0] + f.bbox[2]))  # type: ignore[index]
+                    for ti, face in enumerate(ordered):
+                        if (sim := _finite_number(reference.similarity(face))) is not None:
+                            per_track[ti].append(sim)
+        except ValueError:
+            return None
+
+        medians = [(ti, float(np.median(s))) for ti, s in enumerate(per_track) if s]
+        if len(medians) < 2:
+            return None
+        medians.sort(key=lambda pair: pair[1], reverse=True)
+        best_i, best_s = medians[0]
+        id_min = self._cfg.identity_hard_min
+        return best_i if (best_s >= id_min and best_s - medians[1][1] >= 0.08) else None
+
+    def _build_face_attribution(
+        self,
+        *,
+        scored_face_index: int,
+        detected_face_count: int,
+        tracked_face_count: int,
+        measurements: Sequence[lipsync.SyncMeasurement],
+        needed_singers: int,
+        visible_count: int,
+        multi_capable: bool,
+        scored_cx: float | None,
+        scored_height: float | None,
+        embedding_target_idx: int | None,
+        sync_metrics: dict[str, float],
+    ) -> tuple[bool, str]:
+        """Classify target-face attribution and construct human-readable multi-face detail."""
+        if scored_face_index < 0 or detected_face_count <= 0:
+            return False, ""
+        if detected_face_count <= 1:
+            return True, ""
+        side = _face_horizontal_label(scored_cx)
+        tag = f"face {scored_face_index + 1}/{detected_face_count}" + (f" ({side})" if side else "")
+        heights = [
+            fh
+            for m in measurements
+            if (fh := _finite_number(m.face_height_fraction)) is not None and fh > 0.0
+        ]
+        is_bg = (
+            scored_height is not None
+            and len(heights) >= 2
+            and scored_height
+            < sorted(heights, reverse=True)[min(needed_singers, len(heights)) - 1]
+            * _LIPSYNC_BACKGROUND_FACE_SCALE
+        )
+        if embedding_target_idx is not None and embedding_target_idx == scored_face_index:
+            others = [
+                c
+                for i, m in enumerate(measurements)
+                if i != scored_face_index and (c := _finite_number(m.correlation)) is not None
+            ]
+            scored_c = _finite_number(measurements[scored_face_index].correlation) or 0.0
+            if others and max(others) > scored_c + 0.05:
+                sync_metrics["non_target_best_correlation"] = round(max(others), 4)
+            return True, f"scored {tag} (matched target vocalist)"
+        if is_bg and scored_height is not None and heights:
+            return (
+                False,
+                f"scored secondary/background {tag} ({scored_height:.0%} height vs foreground "
+                f"{max(heights):.0%})",
+            )
+        if needed_singers >= 2:
+            if multi_capable and tracked_face_count >= needed_singers:
+                return True, f"scored bottleneck {tag}"
+            return False, f"scored {tag} (tracked {tracked_face_count} of {needed_singers} singers)"
+        if visible_count == 1 and (not multi_capable or scored_height is not None):
+            return True, f"scored foreground {tag}"
+        return (
+            False,
+            f"scored {tag} (target vocalist unverified among {detected_face_count} visible faces)",
+        )
+
+    def _resolve_scored_mouth_series(
+        self,
+        frames: list[np.ndarray],
+        *,
+        measurements: Sequence[lipsync.SyncMeasurement],
+        scored_idx: int,
+        result: lipsync.SyncMeasurement,
+        mouth_tracks: list[list[np.ndarray]],
+        max_faces: int,
+        detected_face_count: int,
+    ) -> tuple[np.ndarray | None, tuple[float, float, float, float] | None]:
+        """Resolve the facial-landmark mouth series and mouth box for the scored face only."""
+        if mouth_tracks and mouth_tracks[0]:
+            tracks = mouth_tracks[0]
+            fallback = _valid_box4(getattr(self._mouth, "last_mouth_box", None))
+            if 0 <= scored_idx < len(tracks):
+                mbox = _box_at(getattr(self._mouth, "last_track_boxes", None), scored_idx)
+                return tracks[scored_idx], (mbox or (fallback if len(tracks) == 1 else None))
+            return (tracks[0], fallback) if len(tracks) == 1 else (None, None)
+
+        tracker = self._resolve_mouth_tracker()
+        if tracker is None or not frames:
+            return None, None
+        track_all = getattr(tracker, "track_all", None)
+        try:
+            if (detected_face_count > 1 or len(measurements) > 1) and callable(track_all):
+                limit = min(4, max(max_faces, detected_face_count, len(measurements)))
+                all_tracks = list(track_all(frames, max_faces=limit))
+                if not all_tracks:
+                    return None, None
+                raw_centers = getattr(tracker, "last_track_centers_x", None)
+                raw_boxes = getattr(tracker, "last_track_boxes", None)
+                valid_rfbox = _valid_box4(result.face_box)
+                scored_cx = (
+                    valid_rfbox[0] + 0.5 * valid_rfbox[2]
+                    if valid_rfbox is not None
+                    else _finite_number(result.face_center_x)
+                )
+                if (
+                    scored_cx is not None
+                    and isinstance(raw_centers, Sequence)
+                    and len(raw_centers) == len(all_tracks)
+                ):
+                    tol = (
+                        max(0.08, min(0.18, 0.65 * valid_rfbox[2]))
+                        if valid_rfbox is not None
+                        else 0.15
+                    )
+                    cands = [
+                        (j, abs(cx - scored_cx))
+                        for j, raw_cx in enumerate(raw_centers)
+                        if (cx := _finite_number(raw_cx)) is not None and abs(cx - scored_cx) <= tol
+                    ]
+                    if not cands:
+                        return None, None
+                    best_j = min(cands, key=lambda p: p[1])[0]
+                    return all_tracks[best_j], _box_at(raw_boxes, best_j)
+                if len(all_tracks) == len(measurements) and 0 <= scored_idx < len(all_tracks):
+                    mbox = _box_at(raw_boxes, scored_idx)
+                    if mbox is None and len(all_tracks) == 1:
+                        mbox = _valid_box4(getattr(tracker, "last_mouth_box", None))
+                    return all_tracks[scored_idx], mbox
+                if len(measurements) == 1 and len(all_tracks) == 1:
+                    return all_tracks[0], _valid_box4(getattr(tracker, "last_mouth_box", None))
+                return None, None
+            return tracker.track(frames), _valid_box4(getattr(tracker, "last_mouth_box", None))
+        except Exception:  # noqa: BLE001
+            return None, None
 
     def _sync_measurements(
         self,
@@ -2069,7 +2465,7 @@ class VideoQC:
     ) -> tuple[list[lipsync.SyncMeasurement], bool]:
         """Per-face sync of ``frames`` against ``mono``, and whether faces were scored separately.
 
-        MediaPipe mouth tracks and SyncNet visual/audio embeddings only depend on the clip once,
+        Landmark mouth tracks and neural visual/audio embeddings only depend on the clip once,
         so later calls (decoy audio shifts) reuse them rather than re-encoding from scratch.
         """
         eff_max_lag = (
@@ -2095,44 +2491,80 @@ class VideoQC:
         track_all = getattr(self._mouth, "track_all", None)
         multi_capable = visible_count > 1 and callable(track_all)
         if not mouth_tracks:
-            if multi_capable:
-                assert track_all is not None
-                mouth_tracks.append(list(track_all(frames, max_faces=max_faces)))
-            else:
-                mouth_tracks.append([self._mouth.track(frames)])
+            computed = (
+                list(track_all(frames, max_faces=max_faces))
+                if multi_capable and callable(track_all)
+                else [self._mouth.track(frames)]
+            )
+            mouth_tracks.append(computed)
         envelope = lipsync.envelope_at_fps(mono, sample_rate, fps, len(frames))
         max_lag = max(1, round(eff_max_lag * fps))
-        return [
-            lipsync.measure_sync(series, envelope, max_lag, smooth_width=smooth_width)
-            for series in mouth_tracks[0]
-        ], multi_capable
+        raw_centers = getattr(self._mouth, "last_track_centers_x", None)
+        raw_heights = getattr(self._mouth, "last_track_face_heights", None)
+        out: list[lipsync.SyncMeasurement] = []
+        for idx, series in enumerate(mouth_tracks[0]):
+            base = lipsync.measure_sync(series, envelope, max_lag, smooth_width=smooth_width)
+            cx = (
+                _finite_number(raw_centers[idx])
+                if isinstance(raw_centers, Sequence) and idx < len(raw_centers)
+                else None
+            )
+            fh_val = (
+                _finite_number(raw_heights[idx])
+                if isinstance(raw_heights, Sequence) and idx < len(raw_heights)
+                else None
+            )
+            out.append(
+                dataclasses.replace(
+                    base,
+                    face_center_x=cx,
+                    face_height_fraction=fh_val if (fh_val and fh_val > 0.0) else None,
+                )
+            )
+        return out, multi_capable
 
-    def _select_sync_result(
+    def _select_sync_result_with_index(
         self,
         measurements: list[lipsync.SyncMeasurement],
         needed_singers: int,
         multi_capable: bool,
-    ) -> lipsync.SyncMeasurement:
-        """The measurement that decides the shot: the weakest needed singer, or the best face."""
+        *,
+        target_face_index: int | None = None,
+    ) -> tuple[int, lipsync.SyncMeasurement]:
+        """Return ``(scored_index, measurement)`` for the face that decides the shot."""
+        if (
+            target_face_index is not None
+            and needed_singers == 1
+            and multi_capable
+            and 0 <= target_face_index < len(measurements)
+        ):
+            return target_face_index, measurements[target_face_index]
         if needed_singers >= 2 and multi_capable:
             if len(measurements) < needed_singers:
-                return lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
+                return -1, lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
             ordered = sorted(
-                measurements,
-                key=lambda m: (
-                    m.face_presence >= self._cfg.face_presence_min,
-                    m.correlation,
-                    m.face_presence,
+                enumerate(measurements),
+                key=lambda pair: (
+                    pair[1].face_presence >= self._cfg.face_presence_min,
+                    pair[1].correlation,
+                    pair[1].face_presence,
                 ),
                 reverse=True,
             )
             return ordered[needed_singers - 1]
-        present = [m for m in measurements if m.face_presence >= self._cfg.face_presence_min]
+        present = [
+            (idx, m)
+            for idx, m in enumerate(measurements)
+            if m.face_presence >= self._cfg.face_presence_min
+        ]
         if present:
-            return max(present, key=lambda m: (m.correlation, m.face_presence))
+            return max(present, key=lambda pair: (pair[1].correlation, pair[1].face_presence))
         if measurements:
-            return max(measurements, key=lambda m: (m.face_presence, m.correlation))
-        return lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
+            return max(
+                enumerate(measurements),
+                key=lambda pair: (pair[1].face_presence, pair[1].correlation),
+            )
+        return -1, lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
 
     def _decoy_best_correlation(
         self,
@@ -2149,6 +2581,7 @@ class VideoQC:
         smooth_width: int = 3,
         decoy_shifts: Sequence[float] | None = None,
         prepared_visual: Any = None,
+        target_face_index: int | None = None,
     ) -> float | None:
         """Best sync against the vocal circularly shifted by each ``lipsync_decoy_shifts`` value.
 
@@ -2198,7 +2631,10 @@ class VideoQC:
                     smooth_width=smooth_width,
                     prepared_visual=prepared_visual,
                 )
-            correlation = self._select_sync_result(found, needed_singers, multi).correlation
+            _, selected = self._select_sync_result_with_index(
+                found, needed_singers, multi, target_face_index=target_face_index
+            )
+            correlation = selected.correlation
             best = correlation if best is None else max(best, correlation)
         return best
 

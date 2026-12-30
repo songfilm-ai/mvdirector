@@ -82,9 +82,13 @@ _XFADE_MAP = {
     "dip_black": "fadeblack",
 }
 _MIN_STATIC_MICRO_PUSH_FRAMES = 12
-_STATIC_MICRO_PUSH_SUPERSAMPLE = 4
+_ZOOMPAN_SUPERSAMPLE = 4
+_ZOOMPAN_SUPERSAMPLE_4X_MAX_DIM = 2048
+_ZOOMPAN_MAX_DIM = 16384
+_STILL_KEN_BURNS_ZOOM = 0.06
 _MAX_FFMPEG_THREADS = 64
-_FPS_EXPR_RE = re.compile(r"^[1-9]\d*(?:/[1-9]\d*)?$")
+_FPS_EXPR_RE = re.compile(r"^[1-9][0-9]*(?:/[1-9][0-9]*)?\Z")
+_ZOOM_EXPR_RE = re.compile(r"^[0-9A-Za-z_+\-*/.,()]+\Z")
 _SAME_SET_MAX_MATRIX_DEVIATION = 0.14
 _SAME_SET_MAX_BIAS = 0.08
 _OUTRO_SECTION_RE = re.compile(
@@ -251,6 +255,65 @@ def halation_filter(strength: float, *, width: int = 0, height: int = 0) -> str 
     )
 
 
+def _zoompan_supersample_factor(width: int, height: int) -> int:
+    """Return a bounded pre-``zoompan`` supersampling factor keeping frames within 16384 px.
+
+    FFmpeg ``zoompan`` crops at whole-pixel x/y coordinates, so slow pushes at native resolution
+    step and visibly jitter (~1.6 px frame-to-frame at 720p). Pre-scaling gives the crop
+    sub-pixel precision: 4x up to 2048 px, 2x up to 8192 px (keeping 4K/8K within FFmpeg's
+    16384 px frame limit), and 1x above 8192 px so dimensions never exceed the limit.
+    """
+    max_dim = max(width, height)
+    if max_dim <= _ZOOMPAN_SUPERSAMPLE_4X_MAX_DIM:
+        return _ZOOMPAN_SUPERSAMPLE
+    if max_dim * 2 <= _ZOOMPAN_MAX_DIM:
+        return 2
+    return 1
+
+
+def _supersampled_zoompan_filter(
+    zoom_expr: str,
+    *,
+    width: int,
+    height: int,
+    fps_expr: str,
+    bt709_scale_opts: bool = False,
+) -> str | None:
+    """Build a centered ``zoompan`` filter preceded by bounded bicubic supersampling.
+
+    Forces ``format=yuv444p`` ahead of ``zoompan`` so 4:2:0 output encoding never triggers
+    even-pixel chroma-aligned crop snapping (which would otherwise double crop jitter).
+    """
+    if (
+        not isinstance(zoom_expr, str)
+        or not _ZOOM_EXPR_RE.fullmatch(zoom_expr)
+        or isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or width < 2
+        or height < 2
+        or width > _ZOOMPAN_MAX_DIM
+        or height > _ZOOMPAN_MAX_DIM
+        or not isinstance(fps_expr, str)
+        or not _FPS_EXPR_RE.fullmatch(fps_expr)
+    ):
+        return None
+    supersample = _zoompan_supersample_factor(width, height)
+    zoompan = (
+        f"format=yuv444p,"
+        f"zoompan=z='{zoom_expr}':d=1:"
+        f"x='round(iw/2-(iw/zoom/2))':y='round(ih/2-(ih/zoom/2))':"
+        f"s={width}x{height}:fps={fps_expr},setsar=1"
+    )
+    if supersample <= 1:
+        if bt709_scale_opts:
+            return f"scale=flags=accurate_rnd:{media.SDR_BT709_SCALE_OPTS},{zoompan}"
+        return zoompan
+    scale_tail = f":{media.SDR_BT709_SCALE_OPTS}" if bt709_scale_opts else ""
+    return f"scale={width * supersample}:{height * supersample}:flags=bicubic{scale_tail},{zoompan}"
+
+
 def static_micro_push_filter(
     push: float,
     *,
@@ -262,29 +325,43 @@ def static_micro_push_filter(
     """Build a smooth cosine-eased centered push-in ``zoompan`` filter for static video clips."""
     if (
         isinstance(push, bool)
+        or not isinstance(push, (int, float))
         or not math.isfinite(push)
         or push <= 0.0
         or isinstance(frames, bool)
-        or isinstance(width, bool)
-        or isinstance(height, bool)
+        or not isinstance(frames, int)
         or frames < _MIN_STATIC_MICRO_PUSH_FRAMES
-        or width < 2
-        or height < 2
-        or not isinstance(fps_expr, str)
-        or not _FPS_EXPR_RE.fullmatch(fps_expr)
     ):
         return None
     clamped = max(0.0, min(0.10, float(push)))
+    if round(clamped, 4) <= 0.0:
+        return None
     denom = max(1, frames - 1)
-    # zoompan crops at whole-pixel x/y, so a slow push on a native-size frame steps and shakes
-    # (~1.6 px frame-to-frame at 720p). Supersampling first gives the crop sub-pixel precision
-    # (~0.4 px at 4x); 2x keeps 4K inputs within FFmpeg's 16384 px frame limit.
-    supersample = _STATIC_MICRO_PUSH_SUPERSAMPLE if max(width, height) <= 2048 else 2
-    return (
-        f"scale={width * supersample}:{height * supersample}:flags=bicubic,"
-        f"zoompan=z='1+{clamped:.4f}*0.5*(1-cos(PI*min(on/{denom},1)))':d=1:"
-        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        f"s={width}x{height}:fps={fps_expr},setsar=1"
+    return _supersampled_zoompan_filter(
+        f"1+{clamped:.4f}*0.5*(1-cos(PI*min(on/{denom},1)))",
+        width=width,
+        height=height,
+        fps_expr=fps_expr,
+    )
+
+
+def still_ken_burns_filter(
+    *,
+    frames: int,
+    width: int,
+    height: int,
+    fps_expr: str,
+) -> str | None:
+    """Build a smooth supersampled centered push-in ``zoompan`` filter for still-image clips."""
+    if isinstance(frames, bool) or not isinstance(frames, int) or frames < 2:
+        return None
+    denom = max(1, frames - 1)
+    return _supersampled_zoompan_filter(
+        f"1+{_STILL_KEN_BURNS_ZOOM:.2f}*min(on/{denom},1)",
+        width=width,
+        height=height,
+        fps_expr=fps_expr,
+        bt709_scale_opts=True,
     )
 
 
@@ -2656,16 +2733,17 @@ def clip_command(
             "-i",
             str(plan.source.resolve()),
         ]
-        if target_frames > 1 and plan.post_recolor_mask is None:
-            denom = max(1, target_frames - 1)
-            filters = (
-                f"fps={fps_expr},{fit},"
-                f"zoompan=z='1+0.06*on/{denom}':d=1:"
-                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                f"s={width}x{height}:fps={fps_expr},setsar=1"
+        kb_vf = (
+            still_ken_burns_filter(
+                frames=target_frames,
+                width=width,
+                height=height,
+                fps_expr=fps_expr,
             )
-        else:
-            filters = f"fps={fps_expr},{fit}"
+            if plan.post_recolor_mask is None
+            else None
+        )
+        filters = f"fps={fps_expr},{fit},{kb_vf}" if kb_vf else f"fps={fps_expr},{fit}"
     lb_vf = letterbox_filter(width, height, letterbox_aspect)
     settb_vf = f"settb={tb_expr}"
     if (

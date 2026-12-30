@@ -17,16 +17,18 @@ import logging
 import re
 import threading
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from PIL import Image
+
 from mvdirector.comfy.client import ComfyClient, linked_cancel_event
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import validate_max_concurrency
-from mvdirector.errors import BudgetExceeded, ComfyCancelledError, ConfigError
+from mvdirector.errors import BudgetExceeded, ComfyCancelledError, ConfigError, MVDError
 from mvdirector.generation.candidates import (
     atomic_save_png,
     load_rgb_candidate,
@@ -37,6 +39,7 @@ from mvdirector.models import (
     PLATE_ANGLE_NAMES,
     Framing,
     Manifest,
+    PlatePanelSource,
     SetDesign,
     Shot,
     ShotType,
@@ -482,7 +485,179 @@ def generate_candidates(
     return results
 
 
-def lock_plate(project: Project, manifest: Manifest, image: Path, set_name: str) -> Path:
+def normalize_plate_angle(angle: str) -> str:
+    """Validate and normalize a set plate angle name against ``PLATE_ANGLE_NAMES``."""
+    if not isinstance(angle, str):
+        allowed = ", ".join(PLATE_ANGLE_NAMES)
+        raise ConfigError(f"Unknown plate angle {angle!r}; expected one of: {allowed}.")
+    norm = angle.strip().lower()
+    if norm not in PLATE_ANGLE_NAMES:
+        allowed = ", ".join(PLATE_ANGLE_NAMES)
+        raise ConfigError(f"Unknown plate angle {angle!r}; expected one of: {allowed}.")
+    return norm
+
+
+def _safe_project_file(project: Project, rel_path: str | None) -> Path | None:
+    """Return a regular, non-symlink file path contained within ``project.root``, or None."""
+    if not rel_path or not isinstance(rel_path, str) or not rel_path.strip():
+        return None
+    raw = Path(rel_path.strip())
+    if raw.is_absolute() or ".." in raw.parts:
+        return None
+    # Inspect the unresolved path and every ancestor beneath project.root before resolving,
+    # since project.path() resolves symlinks internally and would hide in-project symlinks.
+    root = project.root
+    try:
+        cur = root / raw
+        while cur != root and cur != cur.parent:
+            if cur.is_symlink():
+                return None
+            cur = cur.parent
+        resolved = project.path(raw)
+        return resolved if resolved.is_file() else None
+    except (MVDError, OSError, ValueError):
+        return None
+
+
+def compose_plate_turnaround_sheet(
+    panel_images: Mapping[str, Image.Image],
+    *,
+    max_cell_side: int = 1024,
+) -> Image.Image:
+    """Compose a 2x2 plate turnaround sheet in canonical ``PLATE_ANGLE_NAMES`` grid order.
+
+    Quadrant order matches ``split_sheet(..., 'grid', panel_names=PLATE_ANGLE_NAMES)``:
+    top-left ``wide``, top-right ``reverse``, bottom-left ``side``, bottom-right ``detail``.
+    """
+    valid: dict[str, Image.Image] = {}
+    for angle in PLATE_ANGLE_NAMES:
+        img = panel_images.get(angle)
+        if img is not None:
+            valid[angle] = img.convert("RGB")
+    if not valid:
+        raise ConfigError("At least one plate panel image is required to compose a 2x2 sheet.")
+
+    anchor = valid.get("wide") or next(iter(valid.values()))
+    max_w = max(im.width for im in valid.values())
+    max_h = max(im.height for im in valid.values())
+    # Preserve the anchor panel's aspect ratio for uniform quadrants without distortion.
+    anchor_ratio = max(0.45, min(2.5, anchor.width / max(1, anchor.height)))
+    if max_w / max(1, max_h) >= anchor_ratio:
+        cell_w = min(max_w, max_cell_side)
+        cell_h = max(64, int(round(cell_w / anchor_ratio)))
+    else:
+        cell_h = min(max_h, max_cell_side)
+        cell_w = max(64, int(round(cell_h * anchor_ratio)))
+    if max(cell_w, cell_h) > max_cell_side:
+        scale = max_cell_side / max(cell_w, cell_h)
+        cell_w = max(64, int(round(cell_w * scale)))
+        cell_h = max(64, int(round(cell_h * scale)))
+    cell_w = max(64, cell_w - (cell_w % 2))
+    cell_h = max(64, cell_h - (cell_h % 2))
+
+    sheet = Image.new("RGB", (cell_w * 2, cell_h * 2), (18, 17, 15))
+    offsets = {
+        "wide": (0, 0),
+        "reverse": (cell_w, 0),
+        "side": (0, cell_h),
+        "detail": (cell_w, cell_h),
+    }
+    for angle in PLATE_ANGLE_NAMES:
+        src = valid.get(angle)
+        if src is None:
+            continue
+        scale = min(cell_w / max(1, src.width), cell_h / max(1, src.height))
+        new_w = max(1, min(cell_w, int(round(src.width * scale))))
+        new_h = max(1, min(cell_h, int(round(src.height * scale))))
+        resized = (
+            src
+            if (src.width == new_w and src.height == new_h)
+            else src.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        )
+        ox, oy = offsets[angle]
+        sheet.paste(resized, (ox + (cell_w - new_w) // 2, oy + (cell_h - new_h) // 2))
+    return sheet
+
+
+def _preserved_original_angles(project: Project, scene: SetDesign) -> dict[str, str]:
+    """Return existing creator-uploaded angle panel paths that exist as regular project files."""
+    preserved: dict[str, str] = {}
+    for angle in PLATE_ANGLE_NAMES:
+        if scene.panel_sources.get(angle) == "original":
+            rel = scene.panels.get(angle)
+            if rel and _safe_project_file(project, rel) is not None:
+                preserved[angle] = rel
+    # Legacy single-photo upload compatibility (plate_is_user_photo=True before panel_sources).
+    if (
+        scene.plate_is_user_photo
+        and "wide" not in preserved
+        and scene.panel_sources.get("wide") != "ai_generated"
+        and scene.plate
+        and not any(a != "wide" and p == scene.plate for a, p in scene.panels.items())
+        and _safe_project_file(project, scene.plate) is not None
+    ):
+        preserved["wide"] = scene.plate
+    return preserved
+
+
+def compose_direct_turnaround_if_complete(
+    project: Project,
+    manifest: Manifest,
+    set_name: str,
+    *,
+    lock: bool = True,
+) -> PlateTurnaroundResult | None:
+    """Bypass GPU synthesis when all 4 angles are already creator-uploaded originals on disk."""
+    scene = find_set(manifest, set_name)
+    preserved = _preserved_original_angles(project, scene)
+    if not all(angle in preserved for angle in PLATE_ANGLE_NAMES):
+        return None
+    loaded: dict[str, Image.Image] = {}
+    for angle in PLATE_ANGLE_NAMES:
+        path = _safe_project_file(project, preserved[angle])
+        if path is None:
+            return None
+        try:
+            loaded[angle] = load_rgb_candidate(path, f"Uploaded {angle} plate")
+        except (ConfigError, OSError, ValueError):
+            return None
+
+    sheet_img = compose_plate_turnaround_sheet(loaded)
+    slug = plate_slug(scene.name)
+    project.plates_dir.mkdir(parents=True, exist_ok=True)
+    sheet_name = f"{slug}_sheet.png" if lock else f"{slug}_turnaround_candidate_01.png"
+    sheet_path = project.path(Path("assets") / "plates" / sheet_name)
+    atomic_save_png(sheet_img, sheet_path)
+    sheet_rel = project.rel(sheet_path)
+    if lock:
+        scene.sheet = sheet_rel
+        scene.panels = {angle: preserved[angle] for angle in PLATE_ANGLE_NAMES}
+        scene.panel_sources = {angle: "original" for angle in PLATE_ANGLE_NAMES}
+        if (
+            scene.plate is None
+            or not scene.plate_is_user_photo
+            or _safe_project_file(project, scene.plate) is None
+        ):
+            scene.plate = scene.panels["wide"]
+        scene.plate_is_user_photo = True
+    return PlateTurnaroundResult(
+        set_name=scene.name,
+        candidates=[sheet_path],
+        sheet=scene.sheet,
+        panels=dict(scene.panels)
+        if lock
+        else {angle: preserved[angle] for angle in PLATE_ANGLE_NAMES},
+    )
+
+
+def lock_plate(
+    project: Project,
+    manifest: Manifest,
+    image: Path,
+    set_name: str,
+    *,
+    is_user_photo: bool = False,
+) -> Path:
     """Copy the chosen image into the project and record it on the set."""
     plate = load_rgb_candidate(image, "Plate")
     scene = find_set(manifest, set_name)
@@ -490,7 +665,71 @@ def lock_plate(project: Project, manifest: Manifest, image: Path, set_name: str)
     locked = project.path(Path("assets") / "plates" / f"{plate_slug(scene.name)}.png")
     atomic_save_png(plate, locked)
     scene.plate = project.rel(locked)
+    scene.plate_is_user_photo = bool(is_user_photo)
+    if scene.sheet or scene.panels or scene.panel_sources:
+        scene.sheet = None
+        scene.panels = {}
+        scene.panel_sources = {}
     return locked
+
+
+def lock_plate_panel(
+    project: Project,
+    manifest: Manifest,
+    image: Path,
+    set_name: str,
+    angle: str,
+    *,
+    is_user_photo: bool = False,
+    compose_sheet: bool = True,
+) -> Path:
+    """Lock a single angle photo/render into ``scene.panels[angle]`` with provenance."""
+    norm_angle = normalize_plate_angle(angle)
+    panel_img = load_rgb_candidate(image, f"Plate ({norm_angle})")
+    scene = find_set(manifest, set_name)
+    slug = plate_slug(scene.name)
+    panel_dir = project.path(Path("assets") / "plates" / slug)
+    panel_dir.mkdir(parents=True, exist_ok=True)
+    panel_path = panel_dir / f"{slug}_{norm_angle}.png"
+    atomic_save_png(panel_img, panel_path)
+    rel = project.rel(panel_path)
+
+    # Upgrade legacy single-photo plate seamlessly when adding a second angle.
+    if (
+        norm_angle != "wide"
+        and "wide" not in scene.panels
+        and scene.plate
+        and not any(a != "wide" and p == scene.plate for a, p in scene.panels.items())
+        and _safe_project_file(project, scene.plate) is not None
+    ):
+        scene.panels["wide"] = scene.plate
+        scene.panel_sources.setdefault(
+            "wide", "original" if scene.plate_is_user_photo else "ai_generated"
+        )
+
+    prev_panel = scene.panels.get(norm_angle)
+    scene.panels[norm_angle] = rel
+    scene.panel_sources[norm_angle] = "original" if is_user_photo else "ai_generated"
+    if norm_angle == "wide" or not scene.plate or scene.plate == prev_panel:
+        scene.plate = rel
+        scene.plate_is_user_photo = bool(is_user_photo)
+
+    if compose_sheet:
+        readable: dict[str, Image.Image] = {}
+        for cand_angle in PLATE_ANGLE_NAMES:
+            cand_path = _safe_project_file(project, scene.panels.get(cand_angle))
+            if cand_path is None:
+                continue
+            try:
+                readable[cand_angle] = load_rgb_candidate(cand_path, f"Plate ({cand_angle})")
+            except (ConfigError, OSError, ValueError):
+                continue
+        if len(readable) >= 2:
+            sheet_img = compose_plate_turnaround_sheet(readable)
+            sheet_path = project.path(Path("assets") / "plates" / f"{slug}_sheet.png")
+            atomic_save_png(sheet_img, sheet_path)
+            scene.sheet = project.rel(sheet_path)
+    return panel_path
 
 
 def lock_spot_plate(project: Project, manifest: Manifest, image: Path, set_name: str) -> Path:
@@ -714,8 +953,15 @@ def lock_turnaround(
     set_name: str,
     *,
     inset: float = 0.012,
+    preserve_uploaded_angles: bool = True,
 ) -> SetDesign:
-    """Save a 2x2 multi-angle set turnaround sheet and crop its 4 angle panels."""
+    """Save a 2x2 multi-angle set turnaround sheet and crop its 4 angle panels.
+
+    When ``preserve_uploaded_angles=True``, any creator-uploaded original angle panels
+    already bound to the set are kept verbatim (with ``panel_sources[angle] = 'original'``)
+    and only missing/non-original angles are populated from ``image``, then the 2x2 sheet
+    is re-composed so its quadrants match the preserved originals + synthesized angles.
+    """
     if isinstance(inset, bool) or not 0.0 <= inset < 0.2:
         raise ConfigError(f"Turnaround panel inset must be in [0.0, 0.2), got {inset!r}.")
     sheet = load_rgb_candidate(image, "Plate turnaround")
@@ -727,23 +973,63 @@ def lock_turnaround(
             f"{image.name} is {sheet.width}x{sheet.height}, whose aspect ratio ({ratio:.2f}) "
             f"is outside the supported 2x2 plate turnaround range ({low}..{high})."
         )
+
+    preserved = _preserved_original_angles(project, scene) if preserve_uploaded_angles else {}
     slug = plate_slug(scene.name)
     project.plates_dir.mkdir(parents=True, exist_ok=True)
     sheet_path = project.path(Path("assets") / "plates" / f"{slug}_sheet.png")
-    atomic_save_png(sheet, sheet_path)
-    scene.sheet = project.rel(sheet_path)
-
     panel_dir = project.path(Path("assets") / "plates" / slug)
     panel_dir.mkdir(parents=True, exist_ok=True)
+
     cropped = split_sheet(sheet, "grid", inset, panel_names=PLATE_ANGLE_NAMES, detect_gutters=False)
     panels: dict[str, str] = {}
+    panel_sources: dict[str, PlatePanelSource] = {}
+    sheet_images: dict[str, Image.Image] = {}
+    kept_any_original = False
+
     for angle, crop in cropped.items():
+        if angle in preserved:
+            orig_path = _safe_project_file(project, preserved[angle])
+            if orig_path is not None:
+                try:
+                    sheet_images[angle] = load_rgb_candidate(orig_path, f"Uploaded {angle} plate")
+                    panels[angle] = preserved[angle]
+                    panel_sources[angle] = "original"
+                    kept_any_original = True
+                    continue
+                except (ConfigError, OSError, ValueError) as exc:
+                    log.warning(
+                        "Could not read preserved %s plate for '%s' (%s); falling back to "
+                        "turnaround crop: %s",
+                        angle,
+                        scene.name,
+                        orig_path,
+                        exc,
+                    )
         panel_path = project.path(Path("assets") / "plates" / slug / f"{slug}_{angle}.png")
         atomic_save_png(crop, panel_path)
         panels[angle] = project.rel(panel_path)
+        panel_sources[angle] = "ai_generated"
+        sheet_images[angle] = crop
+
+    final_sheet = compose_plate_turnaround_sheet(sheet_images) if kept_any_original else sheet
+    atomic_save_png(final_sheet, sheet_path)
+    scene.sheet = project.rel(sheet_path)
     scene.panels = panels
-    if scene.plate is None and "wide" in panels:
+    scene.panel_sources = panel_sources
+    if (
+        scene.plate is None or _safe_project_file(project, scene.plate) is None
+    ) and "wide" in panels:
         scene.plate = panels["wide"]
+    matched_plate_angle = next((a for a, p in panels.items() if p == scene.plate), None)
+    if matched_plate_angle is not None:
+        scene.plate_is_user_photo = panel_sources.get(matched_plate_angle) == "original"
+    elif not preserve_uploaded_angles:
+        scene.plate_is_user_photo = False
+    else:
+        scene.plate_is_user_photo = bool(
+            scene.plate_is_user_photo and _safe_project_file(project, scene.plate) is not None
+        )
     return scene
 
 
@@ -757,22 +1043,37 @@ def generate_turnaround(
     *,
     lock: bool = True,
     inset: float = 0.012,
+    preserve_uploaded_angles: bool = True,
     cancel_event: threading.Event | None = None,
     budget: RunBudget | None = None,
 ) -> PlateTurnaroundResult:
-    """Generate a 2x2 multi-angle turnaround sheet from one approved set plate."""
+    """Generate a 2x2 multi-angle turnaround sheet from an approved set plate.
+
+    When ``preserve_uploaded_angles=True``, any creator-uploaded original angles are kept
+    verbatim and only missing angles are synthesized (skipping GPU synthesis completely when
+    all 4 angles are already uploaded originals).
+    """
     if isinstance(inset, bool) or not 0.0 <= inset < 0.2:
         raise ConfigError(f"Turnaround panel inset must be in [0.0, 0.2), got {inset!r}.")
     bible, video = manifest.visual_bible, project.config.video
     scene = find_set(manifest, set_name)
-    if not scene.plate:
+
+    if preserve_uploaded_angles:
+        direct_result = compose_direct_turnaround_if_complete(
+            project, manifest, scene.name, lock=lock
+        )
+        if direct_result is not None:
+            return direct_result
+
+    seed_rel = scene.plate or scene.panel()
+    if not seed_rel:
         raise ConfigError(
             f"Lock a plate for '{scene.name}' before generating a turnaround: "
             f'`mvd plates lock <image> --set "{scene.name}"`.'
         )
-    plate_path = project.path(scene.plate)
+    plate_path = project.path(seed_rel)
     if not plate_path.is_file():
-        raise ConfigError(f"Plate file for '{scene.name}' is missing: {scene.plate}")
+        raise ConfigError(f"Plate file for '{scene.name}' is missing: {seed_rel}")
     tpl_map = templates if isinstance(templates, dict) else {"still": templates}
     still_tpl, ref_param = resolve_ref_workflow(tpl_map, f"generate turnaround for '{scene.name}'")
     base_negative = prompts.merge_negative_prompt(bible.negative_prompt, bible.exclusions)
@@ -799,7 +1100,14 @@ def generate_turnaround(
         budget=budget,
     )
     if lock:
-        lock_turnaround(project, manifest, candidates[0], scene.name, inset=inset)
+        lock_turnaround(
+            project,
+            manifest,
+            candidates[0],
+            scene.name,
+            inset=inset,
+            preserve_uploaded_angles=preserve_uploaded_angles,
+        )
     return PlateTurnaroundResult(
         set_name=scene.name,
         candidates=candidates,
@@ -837,10 +1145,7 @@ def edit_plate(
 
     normalized_angle: str | None = None
     if angle is not None and angle.strip():
-        normalized_angle = angle.strip().lower()
-        if normalized_angle not in PLATE_ANGLE_NAMES:
-            allowed = ", ".join(PLATE_ANGLE_NAMES)
-            raise ConfigError(f"Unknown plate angle {angle!r}; expected one of: {allowed}.")
+        normalized_angle = normalize_plate_angle(angle)
 
     bible, video = manifest.visual_bible, project.config.video
     scene = find_set(manifest, set_name)
@@ -929,8 +1234,10 @@ def edit_plate(
             rel_panel = project.rel(panel_path)
             old_panel = scene.panels.get(normalized_angle)
             scene.panels[normalized_angle] = rel_panel
-            if normalized_angle == "wide" and (scene.plate is None or scene.plate == old_panel):
+            scene.panel_sources[normalized_angle] = "ai_generated"
+            if scene.plate == old_panel or (normalized_angle == "wide" and scene.plate is None):
                 scene.plate = rel_panel
+                scene.plate_is_user_photo = False
         else:
             lock_plate(project, manifest, candidates[0], scene.name)
 

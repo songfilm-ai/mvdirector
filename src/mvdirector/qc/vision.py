@@ -150,8 +150,12 @@ _DIRECTION_BEATS_RUBRIC = """Structured direction adherence ('direction_beats'):
     contradicted (e.g., eyes close or look down when unbroken eye contact was requested, or
     facing camera instead of angled away).
   * 'mouth_state': explicit singing vs. closed-mouth constraint (e.g., mouth stays closed on a
-    silent shot). Mark 'reversed' if a silent subject opens their mouth wide or smiles toothily
-    when closed lips were specified.
+    silent shot). On video clips with an approved Frame 1 baseline, inherit Frame 1's starting
+    mouth posture and mark 'reversed' ONLY when new talking or singing articulation (jaw opening
+    or lip flapping relative to Frame 1) begins across frames 2 -> N, NOT for a static open or
+    parted mouth already present in Frame 1. On stills or unapproved starting frames, mark
+    'reversed' if a silent subject opens their mouth wide or smiles toothily when closed lips
+    were specified.
   * 'prop_or_framing': explicit hero prop presence/interaction or framing scale (on videos, judge
     temporal prop/framing continuity across frames 2 -> N rather than static frame-1 layout).
 - Only include aspects explicitly requested in the shot specification (omit unrequested aspects).
@@ -263,16 +267,20 @@ _VIDEO_SCOPE_NOTE = """
   dutch_tilt, overhead, or eye-level), baseline lighting polarity (such as front-lit
   vs. backlit silhouette), baseline costume exposure/colors, starting garment collar/lapel/button
   closure state, starting resting hand/arm placement (such as a hand already positioned near the
-  jaw/chin in frame 1), set layout, background crowd presence or absence in frame 1, or minor
-  left/right accessory placement inherited from frame 1. NEVER hard-fail spec_match, artifact_free,
-  or character_match for static framing scale, static camera angle/elevation/tilt, lighting
-  polarity, costume exposure/closure, starting hand
-  placement, or background crowd presence already present in frame 1. Instead, judge spec_match and
-  artifact_free strictly on temporal execution across
+  jaw/chin in frame 1), baseline starting mouth posture already present in frame 1 (such as an
+  approved still that begins with parted lips or an open mouth), set layout, background crowd
+  presence or absence in frame 1, or minor left/right accessory placement inherited from frame 1.
+  NEVER hard-fail spec_match, artifact_free, or character_match for static framing scale, static
+  camera angle/elevation/tilt, lighting polarity, costume exposure/closure, starting hand
+  placement, static baseline mouth posture, or background crowd presence already present in
+  frame 1. Instead, judge spec_match and artifact_free strictly on temporal execution across
   frames 1 -> N: motion adherence, natural grounded human acting and locomotion (penalize nervous
   jitter, erratic head/shoulder twitching, aimless back-and-forth pacing or direction reversals,
   or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
-  (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots; on active
+  (on non-singing or locked-mouth clips animated from an approved frame 1, inherit frame 1's
+  baseline mouth posture and penalize ONLY new jaw drops or talking/singing mouth flaps introduced
+  across frames 2 -> N — never fail spec_match or mark direction_beats.mouth_state='reversed'
+  solely because frame 1 already started with an open or parted mouth; on active
   lip-sync shots normal open-mouth singing/rapping articulation is expected and must NEVER be
   penalized as a violation, whereas when 'Expression register' calls for a grave, solemn,
   resolute, urgent, defiant, angry, or melancholic vocal delivery penalize any clear warm/cheerful
@@ -317,11 +325,13 @@ _VIDEO_OBSERVER_NOTE = """
 - temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
   (initial framing/crop, static camera angle/elevation/horizon tilt, baseline front-lit vs.
   silhouette lighting polarity, baseline costume
-  colors/collar closure, starting hand placement, baseline background crowd presence or absence,
-  baseline practical light sources) from changes introduced across frames 2 -> N: note any
-  nervous jitter, erratic head/body twitching, aimless back-and-forth pacing or direction
-  reversals, abrupt unintended 180-degree orientation flips, or unwanted mouth opening on silent
-  shots; any unintended camera zoom-in, scale drift (>~25% tighter framing), or dolly overshoot
+  colors/collar closure, starting hand placement, baseline starting mouth posture (closed vs.
+  already parted/open in frame 1), baseline background crowd presence or absence, baseline
+  practical light sources) from changes introduced across frames 2 -> N: note any nervous jitter,
+  erratic head/body twitching, aimless back-and-forth pacing or direction reversals, abrupt
+  unintended 180-degree orientation flips, or new jaw opening or talking/singing mouth
+  articulation deltas introduced after frame 1 on silent shots; any unintended camera zoom-in,
+  scale drift (>~25% tighter framing), or dolly overshoot
   cropping the subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1;
   any spontaneous mid-clip exposure darkening/blowout, neon/color-cast shifts, light/energy
   streaks, unrequested internal/emissive/neon glows or blinding halos erupting from opaque
@@ -1578,6 +1588,36 @@ def requested_marks(
     return deduped
 
 
+def _resolve_attached_plate_angle(
+    scene: Any,
+    shot: Shot,
+    attached_plate_path: Path | None,
+) -> str | None:
+    """Identify which angle panel (if any) matches the attached reference set plate."""
+    if attached_plate_path is None:
+        return None
+    attached_posix = attached_plate_path.as_posix().lower()
+    panels = getattr(scene, "panels", None)
+    if isinstance(panels, Mapping) and panels:
+        for angle, rel in panels.items():
+            if not isinstance(rel, str) or not rel.strip():
+                continue
+            rel_posix = Path(rel.strip()).as_posix().lstrip("./").lower()
+            if attached_posix == rel_posix or attached_posix.endswith(f"/{rel_posix}"):
+                return str(angle).strip().lower()
+    plate = getattr(scene, "plate", None)
+    if isinstance(plate, str) and plate.strip():
+        plate_posix = Path(plate.strip()).as_posix().lstrip("./").lower()
+        if attached_posix == plate_posix or attached_posix.endswith(f"/{plate_posix}"):
+            return None
+    override = shot.still.retry_override
+    if override is not None and override.plate_angle:
+        return str(override.plate_angle).strip().lower()
+    if shot.plate_angle:
+        return str(shot.plate_angle).strip().lower()
+    return None
+
+
 def _build_shot_dynamic_spec(
     shot: Shot,
     manifest: Manifest,
@@ -1587,6 +1627,7 @@ def _build_shot_dynamic_spec(
     overlay_hook: PromptOverlayHook | None = None,
     kind: AssetKind | None = None,
     has_set_plate: bool = False,
+    attached_set_plate_path: Path | None = None,
 ) -> str:
     """Per-shot specification placed after static project rules and media."""
     bible = manifest.visual_bible
@@ -1627,7 +1668,19 @@ def _build_shot_dynamic_spec(
     silhouette = shot.type is ShotType.PERFORMANCE and eff_compiled.is_silhouette
     hide_frontal_facial = rear_view or hands_detail
     effective_framing = eff_compiled.framing
-    user_photo_plate = bool(scene is not None and getattr(scene, "plate_is_user_photo", False))
+    attached_angle = (
+        _resolve_attached_plate_angle(scene, shot, attached_set_plate_path)
+        if scene is not None
+        else None
+    )
+    user_photo_plate = bool(
+        scene is not None
+        and (
+            scene.has_user_photo_plate(attached_angle)
+            if hasattr(scene, "has_user_photo_plate")
+            else getattr(scene, "plate_is_user_photo", False)
+        )
+    )
     setting_line = f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else "")
     if has_set_plate and user_photo_plate:
         setting_line += (
@@ -1664,11 +1717,11 @@ def _build_shot_dynamic_spec(
         lines.extend(
             [
                 "Approved Frame 1 baseline (locked — do NOT re-audit static framing, camera "
-                "angle, lighting, set fixtures, signage, windows, or wardrobe already visible in "
-                "Frame 1; judge frames 2 -> N motion, lip-sync, and temporal fidelity only, "
-                "and HARD-FAIL artifact_free <= 0.35 if semi-transparent ghost silhouettes, "
-                "double-exposure subject echoes, or blended translucent duplicate torsos/heads "
-                "emerge in frames 2 -> N): "
+                "angle, lighting, set fixtures, signage, windows, wardrobe, or starting mouth "
+                "posture already visible in Frame 1; judge frames 2 -> N motion, lip-sync, and "
+                "temporal fidelity only, and HARD-FAIL artifact_free <= 0.35 if semi-transparent "
+                "ghost silhouettes, double-exposure subject echoes, or blended translucent "
+                "duplicate torsos/heads emerge in frames 2 -> N): "
                 f"{active_still}",
                 f"Action: {active_motion}",
             ]
@@ -1747,17 +1800,31 @@ def _build_shot_dynamic_spec(
             "direction_beats and judge temporal quality on facial singing/acting, lip-sync, "
             "natural head/shoulder poise, identity, and artifact freedom."
         )
-    if shot.type.shows_singer and len(manifest.characters) > 1:
+    non_singing_locked = shot.type is ShotType.PERFORMANCE or shot.lock_mouth
+    if approved_frame1_video and shot.type.shows_singer and non_singing_locked:
+        lines.append(
+            "Vocal delivery: Non-singing performance (frames 2 -> N delta only) — inherit each "
+            "performer's baseline mouth posture from the approved Frame 1; penalize spec_match "
+            "or mark direction_beats.mouth_state='reversed' ONLY for new singing or talking "
+            "articulation (jaw opening or lip flapping introduced across frames 2 -> N), NOT "
+            "for a static open or parted mouth already present in Frame 1."
+        )
+    elif shot.type.shows_singer and len(manifest.characters) > 1:
         singing = manifest.singing_characters(shot)
         visible = manifest.visible_characters(shot)
-        if shot.type is ShotType.LIPSYNC and len(singing) >= 2:
+        if shot.type is ShotType.LIPSYNC and not shot.lock_mouth and len(singing) >= 2:
             names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
             lead = f"BOTH {names}" if len(singing) == 2 else names
             lines.append(
                 f"Vocal delivery: Simultaneous duet — {lead} are singing TOGETHER; "
                 "all singing faces must be clearly visible with unobstructed singing mouths."
             )
-        elif shot.type is ShotType.LIPSYNC and len(singing) == 1 and len(visible) > 1:
+        elif (
+            shot.type is ShotType.LIPSYNC
+            and not shot.lock_mouth
+            and len(singing) == 1
+            and len(visible) > 1
+        ):
             solo_id, solo_char, _ = singing[0]
             solo_label = solo_char.name or solo_id or "lead"
             listener_list = [
@@ -1766,15 +1833,23 @@ def _build_shot_dynamic_spec(
             listeners = join_names(listener_list)
             be_verb = "are" if len(listener_list) > 1 else "is"
             mouth_noun = "mouths" if len(listener_list) > 1 else "mouth"
-            lines.append(
-                f"Vocal delivery: Solo in two-shot — ONLY {solo_label} is singing; "
-                f"{listeners} {be_verb} listening with {mouth_noun} closed."
-            )
-        elif shot.type is ShotType.LIPSYNC and len(singing) == 1:
+            if approved_frame1_video:
+                lines.append(
+                    f"Vocal delivery: Solo in two-shot — ONLY {solo_label} is singing; "
+                    f"{listeners} {be_verb} listening (inherit {listeners}'s baseline mouth "
+                    "posture from the approved Frame 1; penalize ONLY new singing or talking "
+                    f"articulation on {listeners} across frames 2 -> N)."
+                )
+            else:
+                lines.append(
+                    f"Vocal delivery: Solo in two-shot — ONLY {solo_label} is singing; "
+                    f"{listeners} {be_verb} listening with {mouth_noun} closed."
+                )
+        elif shot.type is ShotType.LIPSYNC and not shot.lock_mouth and len(singing) == 1:
             solo_id, solo_char, _ = singing[0]
             solo_label = solo_char.name or solo_id or "lead"
             lines.append(f"Vocal delivery: Solo — ONLY {solo_label} is singing.")
-        elif shot.type is ShotType.LIPSYNC:
+        elif shot.type is ShotType.LIPSYNC and not shot.lock_mouth:
             lines.append(
                 "Vocal delivery: Active singing/lip-sync shot — normal open-mouth vocal "
                 "articulation is expected."
@@ -2345,16 +2420,16 @@ class VisionJudge:
         *,
         show_singer: bool,
         blind_observer: bool,
-    ) -> bool:
-        """Append Prop / Set / secondary-Character reference blocks; return True if a Set attached.
+    ) -> Path | None:
+        """Append Prop / Set / secondary-Character reference blocks; return attached Set path.
 
         Deduplicates repeated ``Set:`` entries so a set plate is never double-sent at
         ``detail="high"``, and skips missing or unreadable set-plate files cleanly instead of
         crashing evaluation or leaving ``has_set_plate=True`` untruthfully.
         """
-        attached_set_plate = False
+        attached_set_plate: Path | None = None
         if not extra_references:
-            return False
+            return None
         for label, ref_path in extra_references:
             safe_label = _sanitize_ref_label(label)
             if label.startswith("Prop:"):
@@ -2363,7 +2438,7 @@ class VisionJudge:
                     image_block(ref_path, cacheable=True),
                 ]
             elif label.startswith("Set:"):
-                if attached_set_plate:
+                if attached_set_plate is not None:
                     continue
                 set_name = _sanitize_ref_label(label.removeprefix("Set:")) or "set"
                 try:
@@ -2387,7 +2462,7 @@ class VisionJudge:
                     text_block(prompt_text, cacheable=True),
                     plate_block,
                 ]
-                attached_set_plate = True
+                attached_set_plate = ref_path
             elif show_singer:
                 char_label = _sanitize_ref_label(label.removeprefix("Character:")) or "performer"
                 content += [
@@ -2551,7 +2626,7 @@ class VisionJudge:
                 ),
                 image_block(reference_image, cacheable=True),
             ]
-        has_set_plate = self._append_extra_reference_blocks(
+        attached_set_plate = self._append_extra_reference_blocks(
             content,
             extra_references,
             show_singer=show_singer,
@@ -2563,7 +2638,8 @@ class VisionJudge:
             supports_camera_motion=effective_cam_motion,
             compiled=compiled,
             kind=kind,
-            has_set_plate=has_set_plate,
+            has_set_plate=attached_set_plate is not None,
+            attached_set_plate_path=attached_set_plate,
         )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
@@ -2620,7 +2696,7 @@ class VisionJudge:
                 ),
                 image_block(reference_image, cacheable=True),
             ]
-        has_set_plate = self._append_extra_reference_blocks(
+        attached_set_plate = self._append_extra_reference_blocks(
             obs_content,
             extra_references,
             show_singer=shot.type.shows_singer,
@@ -2666,7 +2742,8 @@ class VisionJudge:
             supports_camera_motion=supports_camera_motion,
             compiled=compiled,
             kind=AssetKind.VIDEO if is_video else AssetKind.STILL,
-            has_set_plate=has_set_plate,
+            has_set_plate=attached_set_plate is not None,
+            attached_set_plate_path=attached_set_plate,
         )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"

@@ -280,6 +280,22 @@ class MotionFactsReply(BaseModel):
             "prop manipulation prone to video generation failure."
         ),
     )
+    liquid_or_multi_stage: bool | None = Field(
+        default=None,
+        description="true if motion_action uses active liquid physics or multi-stage sequences.",
+    )
+    static_prop_moves: bool | None = Field(
+        default=None,
+        description="true if a resting hero prop moves in a locked-off B-roll shot.",
+    )
+    doorway_parallax: bool | None = Field(
+        default=None,
+        description="true if camera pushes/tracks through a narrow doorway or archway.",
+    )
+    mood_mismatch: bool | None = Field(
+        default=None,
+        description="true if shot mood/expression contradicts the section's declared tone.",
+    )
 
     @field_validator(
         "people_visible",
@@ -288,6 +304,10 @@ class MotionFactsReply(BaseModel):
         "rhythmic_gesture",
         "speaks",
         "complex_prop_or_timing",
+        "liquid_or_multi_stage",
+        "static_prop_moves",
+        "doorway_parallax",
+        "mood_mismatch",
         mode="before",
     )
     @classmethod

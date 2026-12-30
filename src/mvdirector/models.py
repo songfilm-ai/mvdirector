@@ -18,6 +18,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
@@ -371,9 +372,33 @@ class VideoStyle(str, Enum):
 # --------------------------------------------------------------------------- analysis
 
 
+def _reject_bool_number(value: Any, info: ValidationInfo) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{info.field_name} must be a number, not a boolean.")
+    return value
+
+
+def _reject_non_bool(value: Any, info: ValidationInfo) -> Any:
+    if not isinstance(value, bool):
+        raise ValueError(f"{info.field_name} must be a boolean.")
+    return value
+
+
+def _strip_nonempty_str(value: str, info: ValidationInfo) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{info.field_name} must not be blank.")
+    return cleaned
+
+
 class TimeSpan(StrictModel):
     start: float
     end: float
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
 
     @property
     def duration(self) -> float:
@@ -734,25 +759,6 @@ class BroadcastAudioQA(StrictModel):
     splice_clicks: list[float] = Field(default_factory=list)
 
 
-def _reject_bool_number(value: Any, info: ValidationInfo) -> Any:
-    if isinstance(value, bool):
-        raise ValueError(f"{info.field_name} must be a number, not a boolean.")
-    return value
-
-
-def _reject_non_bool(value: Any, info: ValidationInfo) -> Any:
-    if not isinstance(value, bool):
-        raise ValueError(f"{info.field_name} must be a boolean.")
-    return value
-
-
-def _strip_nonempty_str(value: str, info: ValidationInfo) -> str:
-    cleaned = value.strip()
-    if not cleaned:
-        raise ValueError(f"{info.field_name} must not be blank.")
-    return cleaned
-
-
 class DspProfile(StrictModel):
     """Stage 1 Module A track-level spectral, psychoacoustic, dynamic, and spatial DSP metrics."""
 
@@ -933,6 +939,7 @@ class BlindGutProfile(StrictModel):
 
 
 StemAutopsyStem = Literal["vocals", "drums", "bass", "harmony_fx"]
+CANONICAL_STEMS: tuple[StemAutopsyStem, ...] = ("vocals", "drums", "bass", "harmony_fx")
 StemAutopsyLayer = Literal[
     "performance_and_framing",
     "edit_cadence",
@@ -1075,11 +1082,50 @@ class StemAutopsyReport(StrictModel):
     )
     events: list[StemAutopsyEvent] = Field(default_factory=list)
     fatigue_override_zones: list[FatigueZone] = Field(default_factory=list)
+    stem_active_spans: dict[StemAutopsyStem, list[TimeSpan]] = Field(
+        default_factory=dict,
+        description=(
+            "Per-canonical-stem active time spans in seconds computed from bleed-suppressed "
+            "clean_stems envelopes. Empty dict indicates a legacy/unmeasured report; present "
+            "canonical keys with empty lists indicate measured silent stems."
+        ),
+    )
 
     @field_validator("bpm", "target_fps", "pre_beat_anticipation_frames", mode="before")
     @classmethod
     def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_number(value, info)
+
+    @field_validator("stem_active_spans", mode="before")
+    @classmethod
+    def _check_active_spans_shape(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                "stem_active_spans must be a mapping of canonical stem to TimeSpan list."
+            )
+        for key, spans in value.items():
+            if not isinstance(spans, (list, tuple)):
+                raise ValueError(f"stem_active_spans[{key!r}] must be a list of TimeSpan objects.")
+        return value
+
+    @field_validator("stem_active_spans")
+    @classmethod
+    def _check_active_spans_bounds(
+        cls, value: dict[StemAutopsyStem, list[TimeSpan]]
+    ) -> dict[StemAutopsyStem, list[TimeSpan]]:
+        for stem, spans in value.items():
+            for sp in spans:
+                if (
+                    not math.isfinite(sp.start)
+                    or not math.isfinite(sp.end)
+                    or sp.start < 0.0
+                    or sp.end <= sp.start
+                ):
+                    raise ValueError(
+                        f"stem_active_spans[{stem!r}] contains invalid span "
+                        f"({sp.start}, {sp.end}): require finite start >= 0.0 and end > start."
+                    )
+        return value
 
     @field_validator("stem_routing_summary", mode="before")
     @classmethod
@@ -1343,6 +1389,222 @@ class Analysis(StrictModel):
         return version
 
 
+def stem_role_to_canonical(role: StemRole) -> StemAutopsyStem:
+    """Map a multi-stem pack ``StemRole`` to one of the 4 canonical stems."""
+    if role in ("lead_vocals", "backing_vocals", "vocals"):
+        return "vocals"
+    if role in ("drums", "percussion"):
+        return "drums"
+    if role == "bass":
+        return "bass"
+    return "harmony_fx"
+
+
+@dataclass(frozen=True)
+class StemPresence:
+    """Unified stem instrumentation presence for either track-wide or [start, end] shot scope."""
+
+    known: bool
+    present_stems: tuple[StemAutopsyStem, ...]
+    absent_stems: tuple[StemAutopsyStem, ...]
+    present_labels: tuple[str, ...] = ()
+
+    def is_present(self, stem: StemAutopsyStem) -> bool:
+        return self.known and stem in self.present_stems
+
+    def is_absent(self, stem: StemAutopsyStem) -> bool:
+        return self.known and stem in self.absent_stems
+
+    @property
+    def is_silent_band(self) -> bool:
+        """True when all accompaniment stems (drums, bass, harmony_fx) are measured absent."""
+        return (
+            self.known
+            and "drums" in self.absent_stems
+            and "bass" in self.absent_stems
+            and "harmony_fx" in self.absent_stems
+        )
+
+    @property
+    def is_vocal_only(self) -> bool:
+        """True when vocals are active and all band stems are measured absent."""
+        return self.is_present("vocals") and self.is_silent_band
+
+
+def _spans_active_in_interval(
+    spans: Sequence[TimeSpan],
+    start: float,
+    end: float,
+    *,
+    min_fraction: float,
+    min_overlap_seconds: float,
+) -> bool:
+    dur = end - start
+    if dur <= 0.0 or not spans:
+        return False
+    clipped = [
+        (max(start, sp.start), min(end, sp.end))
+        for sp in spans
+        if min(end, sp.end) > max(start, sp.start)
+    ]
+    if not clipped:
+        return False
+    clipped.sort()
+    overlap = 0.0
+    cur_s, cur_e = clipped[0]
+    for s, e in clipped[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            overlap += cur_e - cur_s
+            cur_s, cur_e = s, e
+    overlap += cur_e - cur_s
+    return overlap > 0.0 and (
+        (overlap / dur + 1e-9 >= min_fraction) or (overlap + 1e-9 >= min_overlap_seconds)
+    )
+
+
+def _spans_active_track_wide(spans: Sequence[TimeSpan]) -> bool:
+    return sum(sp.duration for sp in spans) > 0.0
+
+
+def _tracks_active(
+    tracks: Sequence[StemTrackInfo],
+    *,
+    start: float | None,
+    end: float | None,
+    min_fraction: float,
+    min_overlap_seconds: float,
+) -> bool:
+    if start is not None and end is not None:
+        all_spans = [sp for t in tracks for sp in t.active_spans]
+        return _spans_active_in_interval(
+            all_spans,
+            start,
+            end,
+            min_fraction=min_fraction,
+            min_overlap_seconds=min_overlap_seconds,
+        )
+    return any(_spans_active_track_wide(t.active_spans) or t.active_fraction > 0.01 for t in tracks)
+
+
+def resolve_stem_presence(
+    analysis: Analysis | None,
+    *,
+    start: float | None = None,
+    end: float | None = None,
+    min_fraction: float = 0.20,
+    min_overlap_seconds: float = 0.75,
+) -> StemPresence:
+    """Resolve canonical stem presence for track-wide or ``[start, end]`` shot scope."""
+    if (start is None) != (end is None):
+        raise ValueError("start and end must both be provided or both omitted.")
+    if analysis is None:
+        return StemPresence(known=False, present_stems=(), absent_stems=(), present_labels=())
+    if (
+        start is not None
+        and end is not None
+        and (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not (math.isfinite(start) and math.isfinite(end) and start >= 0.0 and end > start)
+        )
+    ):
+        return StemPresence(known=False, present_stems=(), absent_stems=(), present_labels=())
+
+    pack = analysis.stems if (analysis.stems is not None and bool(analysis.stems.stems)) else None
+    autopsy_spans = (
+        analysis.stem_autopsy.stem_active_spans
+        if (analysis.stem_autopsy is not None and bool(analysis.stem_autopsy.stem_active_spans))
+        else None
+    )
+
+    bucket_tracks: dict[StemAutopsyStem, list[StemTrackInfo]] = {c: [] for c in CANONICAL_STEMS}
+    instrumental_tracks: list[StemTrackInfo] = []
+    pack_is_complete_explicit = False
+    if pack is not None:
+        has_instrumental_catchall = any(t.role == "instrumental" for t in pack.stems)
+        has_explicit_instruments = any(
+            stem_role_to_canonical(t.role) != "vocals" and t.role != "instrumental"
+            for t in pack.stems
+        )
+        pack_is_complete_explicit = (not has_instrumental_catchall) and has_explicit_instruments
+        for track in pack.stems:
+            if track.role == "instrumental":
+                instrumental_tracks.append(track)
+            else:
+                bucket_tracks[stem_role_to_canonical(track.role)].append(track)
+
+    status: dict[StemAutopsyStem, bool | None] = {}
+    for c in CANONICAL_STEMS:
+        if bucket_tracks[c]:
+            status[c] = _tracks_active(
+                bucket_tracks[c],
+                start=start,
+                end=end,
+                min_fraction=min_fraction,
+                min_overlap_seconds=min_overlap_seconds,
+            )
+        elif pack_is_complete_explicit:
+            status[c] = False
+        elif autopsy_spans is not None and c in autopsy_spans:
+            spans = autopsy_spans[c]
+            if start is not None and end is not None:
+                status[c] = _spans_active_in_interval(
+                    spans,
+                    start,
+                    end,
+                    min_fraction=min_fraction,
+                    min_overlap_seconds=min_overlap_seconds,
+                )
+            else:
+                status[c] = _spans_active_track_wide(spans)
+        elif c == "harmony_fx" and instrumental_tracks:
+            status[c] = _tracks_active(
+                instrumental_tracks,
+                start=start,
+                end=end,
+                min_fraction=min_fraction,
+                min_overlap_seconds=min_overlap_seconds,
+            )
+        else:
+            status[c] = None
+
+    present_stems = tuple(c for c in CANONICAL_STEMS if status[c] is True)
+    absent_stems = tuple(c for c in CANONICAL_STEMS if status[c] is False)
+    known = bool(present_stems or absent_stems)
+
+    present_labels: tuple[str, ...]
+    if pack is not None:
+        active_pack_hits: list[tuple[float, str]] = []
+        for track in pack.stems:
+            if track.role in ("lead_vocals", "vocals"):
+                continue
+            if _tracks_active(
+                [track],
+                start=start,
+                end=end,
+                min_fraction=min_fraction,
+                min_overlap_seconds=min_overlap_seconds,
+            ):
+                active_pack_hits.append((track.energy_share, track.name))
+        if active_pack_hits:
+            active_pack_hits.sort(key=lambda item: item[0], reverse=True)
+            present_labels = tuple(name for _, name in active_pack_hits)
+        else:
+            present_labels = tuple(c for c in present_stems if c != "vocals")
+    else:
+        present_labels = tuple(c for c in present_stems if c != "vocals")
+
+    return StemPresence(
+        known=known,
+        present_stems=present_stems,
+        absent_stems=absent_stems,
+        present_labels=present_labels,
+    )
+
+
 # --------------------------------------------------------------------------------- qc
 
 
@@ -1416,6 +1678,14 @@ class Framing(str, Enum):
     MEDIUM_CLOSE = "medium_close"
     MEDIUM = "medium"
     WIDE = "wide"
+
+
+class PropPlacement(str, Enum):
+    """Physical placement state of a visible hero prop for cross-shot continuity."""
+
+    CARRIED = "carried"
+    MOUNTED = "mounted"
+    RESTING = "resting"
 
 
 class CameraMove(str, Enum):
@@ -1646,6 +1916,10 @@ class MotionFacts(StrictModel):
             "manipulation prone to video generation failure."
         ),
     )
+    liquid_or_multi_stage: bool | None = None
+    static_prop_moves: bool | None = None
+    doorway_parallax: bool | None = None
+    mood_mismatch: bool | None = None
 
     @field_validator(
         "people_visible",
@@ -1654,6 +1928,10 @@ class MotionFacts(StrictModel):
         "rhythmic_gesture",
         "speaks",
         "complex_prop_or_timing",
+        "liquid_or_multi_stage",
+        "static_prop_moves",
+        "doorway_parallax",
+        "mood_mismatch",
         mode="before",
     )
     @classmethod
@@ -2388,6 +2666,18 @@ def sanitize_retry_override_for_kind(
     return override
 
 
+_EXHAUSTED_MINOR_SPEC_MIN_SCORE = 0.35
+_EXHAUSTED_VITALITY_CHECKS = frozenset({
+    "upper_face_vitality", "upper_face_motion", "brow_vitality", "eye_brow_vitality",
+    "face_vitality", "vitality", "blink_rate", "eyeline_coherence", "silence_mouth_closure",
+})  # fmt: skip
+_EXHAUSTED_VITALITY_ALERT_KEYS = ("advisory_alert", "upper_face_frozen", "frozen_upper_face")
+_EXHAUSTED_ARTIFACT_CHECKS = frozenset({
+    "vision_artifacts", "hand_anatomy_crop", "anatomy_bone_stability",
+    "anatomy_hand_stability", "anatomy_teeth_collapse", "optical_flow_warp_error",
+})  # fmt: skip
+
+
 class AssetState(StrictModel):
     status: AssetStatus = AssetStatus.PENDING
     attempts: list[Attempt] = Field(default_factory=list)
@@ -2624,6 +2914,12 @@ class AssetState(StrictModel):
     def best_attempt(self, *, beat_motion_bonus: float = 0.0) -> Attempt | None:
         """Highest-scoring non-regressed attempt with a file; hard failures rank last.
 
+        Clean passing takes always rank highest. On exhausted shots (no passing take),
+        lip-sync accuracy, facial vitality, and artifact cleanliness take precedence over
+        minor verified ``vision_spec`` nitpicks while keeping fatal hard failures (corrupted,
+        static, wrong-duration, fatal identity/artifact/lip-sync, or unverified vision)
+        penalized at the bottom.
+
         When ``beat_motion_bonus > 0``, adds a bounded tie-break bonus from positive advisory
         ``beat_motion`` z-scores (without ever allowing a hard failure to outrank a passing take).
         """
@@ -2637,21 +2933,87 @@ class AssetState(StrictModel):
             else 0.0
         )
 
-        def _rank(attempt: Attempt) -> tuple[bool, bool, float]:
+        def _is_minor_vision_spec(c: CheckResult) -> bool:
+            return (
+                c.name == "vision_spec"
+                and c.status is CheckStatus.FAILED
+                and c.metrics.get("vision_unverified", 0.0) < 0.5
+                and c.score is not None
+                and math.isfinite(c.score)
+                and c.score >= _EXHAUSTED_MINOR_SPEC_MIN_SCORE
+            )
+
+        def _vitality_flagged(c: CheckResult) -> bool:
+            if c.status is CheckStatus.SKIPPED:
+                return False
+            keys = (
+                _EXHAUSTED_VITALITY_ALERT_KEYS
+                if c.name in _EXHAUSTED_VITALITY_CHECKS
+                else ("upper_face_frozen", "frozen_upper_face")
+            )
+            return (c.name in _EXHAUSTED_VITALITY_CHECKS and c.status is CheckStatus.FAILED) or any(
+                c.metrics.get(k, 0.0) >= 0.5 for k in keys
+            )
+
+        def _exhausted_priority_score(qc: QCReport) -> float:
+            buckets: dict[str, list[float]] = {"lipsync": [], "vitality": [], "artifacts": []}
+            for c in qc.checks:
+                if c.status is CheckStatus.SKIPPED or c.score is None or not math.isfinite(c.score):
+                    continue
+                key = (
+                    "lipsync"
+                    if c.name == "lipsync"
+                    else "vitality"
+                    if c.name in _EXHAUSTED_VITALITY_CHECKS
+                    else "artifacts"
+                    if c.name in _EXHAUSTED_ARTIFACT_CHECKS
+                    else ""
+                )
+                if key:
+                    buckets[key].append(float(c.score))
+            weights = (("lipsync", 0.40), ("vitality", 0.30), ("artifacts", 0.30))
+            total_w = sum(w for k, w in weights if buckets[k])
+            if total_w <= 0.0:
+                return qc.score
+            return (
+                0.70 * (sum(w * min(buckets[k]) for k, w in weights if buckets[k]) / total_w)
+                + 0.30 * qc.score
+            )
+
+        def _rank(attempt: Attempt) -> tuple[bool, bool, bool, bool, bool, bool, float, bool]:
             qc = attempt.qc
             assert qc is not None
             bonus = 0.0
             if max_bonus > 0.0:
                 bm = next((c for c in qc.checks if c.name == "beat_motion"), None)
-                if bm is not None:
-                    z_val = bm.metrics.get("z_score", 0.0)
-                    if math.isfinite(z_val) and z_val > 0.0:
-                        bonus = min(max_bonus, z_val * (max_bonus / 3.0))
-            vision_fast_failed = any(
+                z_val = bm.metrics.get("z_score", 0.0) if bm is not None else 0.0
+                if math.isfinite(z_val) and z_val > 0.0:
+                    bonus = min(max_bonus, z_val * (max_bonus / 3.0))
+            vision_ok = not any(
                 c.name == "vision_fast_failed" and c.status is CheckStatus.SKIPPED
                 for c in qc.checks
             )
-            return (not qc.has_hard_failure, not vision_fast_failed, qc.score + bonus)
+            if qc.passed and not qc.has_hard_failure:
+                return (True, True, vision_ok, True, True, True, qc.score + bonus, True)
+            has_fatal = any(c.hard and not _is_minor_vision_spec(c) for c in qc.failed_checks)
+            lipsync_ok = not any(
+                c.name == "lipsync" and c.status is CheckStatus.FAILED for c in qc.checks
+            )
+            artifacts_ok = not any(
+                c.name in _EXHAUSTED_ARTIFACT_CHECKS and c.status is CheckStatus.FAILED
+                for c in qc.checks
+            )
+            vitality_ok = not any(_vitality_flagged(c) for c in qc.checks)
+            return (
+                False,
+                not has_fatal,
+                vision_ok,
+                lipsync_ok,
+                artifacts_ok,
+                vitality_ok,
+                _exhausted_priority_score(qc) + bonus,
+                not qc.has_hard_failure,
+            )
 
         return max(usable, key=_rank)
 
@@ -2890,6 +3252,13 @@ class Shot(StrictModel):
     prop_states: dict[str, str] = Field(
         default_factory=dict,
         description="Hero prop id -> PropDesign.states id shown in this shot.",
+    )
+    prop_placements: dict[str, PropPlacement] = Field(
+        default_factory=dict,
+        description=(
+            "Hero prop id -> physical placement ('carried', 'mounted', or 'resting') "
+            "tracked across consecutive shots in the same setting."
+        ),
     )
     _held_prop_regressions: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
     lyrics: str = ""
@@ -3462,6 +3831,8 @@ class Shot(StrictModel):
             data.pop("anchor_asset_ids", None)
         if not data.get("prop_states"):
             data.pop("prop_states", None)
+        if not data.get("prop_placements"):
+            data.pop("prop_placements", None)
         if not data.get("prompt_audit_findings"):
             data.pop("prompt_audit_findings", None)
         for key in (
@@ -3708,6 +4079,7 @@ PANEL_NAMES = ("front", "profile", "three_quarter", "face")
 COLUMNS_PANEL_NAMES = ("face", "profile", "front", "back")
 HEADLESS_3PANEL_NAMES = ("front", "side", "back")
 PLATE_ANGLE_NAMES = ("wide", "reverse", "side", "detail")
+PlatePanelSource = Literal["original", "ai_generated"]
 BASE_STATE = "base"  # reference key used when a character has no wardrobe states
 
 
@@ -3966,10 +4338,48 @@ class SetDesign(StrictModel):
         default_factory=dict,
         description="Cropped set plate panels keyed by angle (wide, reverse, side, detail).",
     )
+    panel_sources: dict[str, PlatePanelSource] = Field(
+        default_factory=dict,
+        description=(
+            "Per-angle provenance keyed by plate angle (wide, reverse, side, detail) "
+            "with values 'original' (creator-uploaded photo) or 'ai_generated'."
+        ),
+    )
     spot_path: str | None = Field(
         default=None,
         description="Optional project-relative spatial/relighting spot plate path.",
     )
+
+    @field_validator("panel_sources", mode="before")
+    @classmethod
+    def _validate_panel_sources(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("panel_sources must be a mapping of angle name to provenance.")
+        out: dict[str, str] = {}
+        for raw_key, raw_val in value.items():
+            if not isinstance(raw_key, str):
+                raise ValueError(
+                    f"panel_sources key must be a string, got {type(raw_key).__name__}"
+                )
+            key = raw_key.strip().lower()
+            if key not in PLATE_ANGLE_NAMES:
+                allowed = ", ".join(PLATE_ANGLE_NAMES)
+                raise ValueError(f"Unknown plate angle {raw_key!r}; expected one of: {allowed}.")
+            if not isinstance(raw_val, str):
+                raise ValueError(
+                    f"panel_sources value for '{key}' must be a string, "
+                    f"got {type(raw_val).__name__}"
+                )
+            val = raw_val.strip().lower()
+            if val not in ("original", "ai_generated"):
+                raise ValueError(
+                    f"Invalid panel_sources value {raw_val!r} for '{key}'; "
+                    "expected 'original' or 'ai_generated'."
+                )
+            out[key] = val
+        return out
 
     @field_validator("scale_bounds", mode="before")
     @classmethod
@@ -3984,6 +4394,8 @@ class SetDesign(StrictModel):
             data.pop("weather", None)
         if not data.get("scale_bounds"):
             data.pop("scale_bounds", None)
+        if not data.get("panel_sources"):
+            data.pop("panel_sources", None)
         return data
 
     @field_validator("spot_path")
@@ -4020,6 +4432,21 @@ class SetDesign(StrictModel):
         if "wide" in self.panels:
             return self.panels["wide"]
         return next(iter(self.panels.values()), None)
+
+    def has_user_photo_plate(self, angle: str | None = None) -> bool:
+        """Return True when the requested angle (or set plate overall) is a creator photo."""
+        if angle:
+            norm = angle.strip().lower()
+            source = self.panel_sources.get(norm)
+            if source == "original":
+                return True
+            if source == "ai_generated":
+                return bool(self.plate_is_user_photo)
+        if self.plate_is_user_photo:
+            return True
+        if not self.plate:
+            return any(src == "original" for src in self.panel_sources.values())
+        return False
 
 
 class PropState(StrictModel):

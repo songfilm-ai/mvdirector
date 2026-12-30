@@ -233,6 +233,27 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     TEST_DURATIONS_PATH.write_text(json.dumps(payload, indent=0) + "\n", encoding="utf-8")
 
 
+_TEST_MEDIA_RUN_TIMEOUT_SECONDS = 60.0
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _bound_test_media_run_timeout() -> Iterator[None]:
+    """Cap unbounded ``media.run()`` calls during tests so a wedged tool fails fast."""
+    from mvdirector import media
+
+    real_run = media.run
+
+    def _bounded_run(
+        cmd: list[str], *, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        effective_timeout = _TEST_MEDIA_RUN_TIMEOUT_SECONDS if timeout is None else timeout
+        return real_run(cmd, timeout=effective_timeout)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(media, "run", _bounded_run)
+        yield
+
+
 @pytest.fixture
 def skip_stem_and_gut_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Send ``analyze_project`` down its logged "skipped" paths for blind gut and stem autopsy.
@@ -441,6 +462,7 @@ def sample_mp4(tmp_path_factory: pytest.TempPathFactory) -> bytes:
             str(tmp_out),
         ],
         check=True,
+        timeout=_TEST_MEDIA_RUN_TIMEOUT_SECONDS,
     )
     if tmp_out != shared_path:
         try:

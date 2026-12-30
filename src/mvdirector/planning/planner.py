@@ -71,6 +71,7 @@ from mvdirector.models import (
     MouthStateMode,
     PaletteMode,
     PropDesign,
+    PropPlacement,
     PropState,
     SectionBeat,
     SetDesign,
@@ -80,6 +81,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     SongInterpretation,
+    StemAutopsyStem,
     TimeSpan,
     VideoRole,
     VideoStyle,
@@ -93,6 +95,7 @@ from mvdirector.models import (
     coerce_enum_value,
     current_motion_facts,
     normalize_exclusions,
+    resolve_stem_presence,
     sanitize_prompt_text,
     section_listed,
     shot_prose_fingerprint,
@@ -102,9 +105,16 @@ from mvdirector.models import (
 from mvdirector.planning import coverage as coverage_mod
 from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import MotionFactsReply, PromptLabels
-from mvdirector.planning.prompt_lint import _garment_tokens
+from mvdirector.planning.prompt_lint import (
+    _AMBIENT_SINGING_SUBJECTS,
+    _HUMAN_SINGING_SUBJECTS,
+    _garment_tokens,
+)
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
-from mvdirector.planning.prop_continuity import apply_prop_state_progression
+from mvdirector.planning.prop_continuity import (
+    apply_prop_placement_continuity,
+    apply_prop_state_progression,
+)
 from mvdirector.planning.resolver import (
     _CAM_ADJ,
     _EXTERIOR_SET_RE,
@@ -818,6 +828,7 @@ class ShotCreative(_Reply):
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
     prop_states: dict[str, str] = Field(default_factory=dict)
+    prop_placements: dict[str, PropPlacement] = Field(default_factory=dict)
     character: str | None = None
     characters: list[str] = Field(default_factory=list)
     is_flashback: bool = False
@@ -864,6 +875,24 @@ class ShotCreative(_Reply):
                 if ks and vs:
                     cleaned[ks] = vs
         return cleaned
+
+    @field_validator("prop_placements", mode="before")
+    @classmethod
+    def _coerce_prop_placements(cls, value: object) -> dict[str, PropPlacement]:
+        if not isinstance(value, dict):
+            return {}
+        out: dict[str, PropPlacement] = {}
+        for k, v in value.items():
+            if not (isinstance(k, str) and (ks := k.strip())):
+                continue
+            if isinstance(v, PropPlacement):
+                out[ks] = v
+            elif isinstance(v, str):
+                try:
+                    out[ks] = PropPlacement(v.strip().casefold())
+                except ValueError:
+                    continue
+        return out
 
     @field_validator("is_flashback", "background_crowd_receding", "mirror_staging", mode="before")
     @classmethod
@@ -1683,7 +1712,18 @@ def direct_manifest_shots(
         snap_sections = has_multiple_section_singers(analysis, lyrics_text) or len(solo_voices) >= 2
     else:
         snap_sections = config.video.snap_sections == "always"
-    manifest.shots = _timed_shots(config, analysis, snap_sections=snap_sections)
+    section_target_asl = (
+        {
+            b.section.strip(): float(b.target_asl_sec)
+            for b in manifest.visual_bible.interpretation.section_beats
+            if b.section.strip() and b.target_asl_sec is not None
+        }
+        if manifest.visual_bible.interpretation is not None
+        else {}
+    )
+    manifest.shots = _timed_shots(
+        config, analysis, snap_sections=snap_sections, section_target_asl=section_target_asl or None
+    )
     _retime_shots_for_section_asl(
         manifest,
         config,
@@ -1700,7 +1740,7 @@ def direct_manifest_shots(
     )
     polyphonic_demoted = 0
     polyphonic_guard_active: bool | None = None
-    if video_style is VideoStyle.LIPSYNC:
+    if video_style is VideoStyle.LIPSYNC and config.planning.suppress_polyphonic_lipsync:
         polyphonic_demoted, polyphonic_guard_active = _demote_polyphonic_solo_lipsync(
             manifest.shots,
             analysis,
@@ -1709,6 +1749,8 @@ def direct_manifest_shots(
             lyrics_text=lyrics_text,
             solo_vocals=solo_vocals,
         )
+    elif video_style is VideoStyle.LIPSYNC:
+        polyphonic_guard_active = False
     if (
         video_style is VideoStyle.LIPSYNC
         and config.planning.cap_sustained_lipsync
@@ -2021,6 +2063,9 @@ def _write_bible(
         )
         if analysis.stems and analysis.stems.summary:
             parts.append(f"ARRANGEMENT & INSTRUMENTATION:\n{analysis.stems.summary}")
+        track_presence = resolve_stem_presence(analysis)
+        if stem_constraints := prompts.format_track_stem_constraints(track_presence):
+            parts.append(stem_constraints)
         cue_summary = format_cues_summary(analysis.cues)
         if cue_summary:
             parts.append(f"STRUCTURAL CUES:\n{cue_summary}")
@@ -2307,7 +2352,11 @@ def _shot_handles(
 
 
 def _timed_shots(
-    config: ProjectConfig, analysis: Analysis, *, snap_sections: bool = False
+    config: ProjectConfig,
+    analysis: Analysis,
+    *,
+    snap_sections: bool = False,
+    section_target_asl: Mapping[str, float] | None = None,
 ) -> list[Shot]:
     video, video_style, shots = config.video, config.planning.video_style, []
     segments = segment(
@@ -2316,6 +2365,7 @@ def _timed_shots(
         snap_sections=snap_sections,
         pacing_plugin=config.plugins.pacing,
         genre_override=config.music.genre,
+        section_target_asl=section_target_asl,
     )
     for index, seg in enumerate(segments):
         shot_id = f"s{index + 1:03d}"
@@ -7931,27 +7981,22 @@ def _direct_shots(
     )
     broll_limit_dur = (max_broll_cfg * total_plan_dur) if max_broll_cfg is not None else None
     no_empty_cutaways = broll_limit_dur is not None and broll_limit_dur <= 0.0
-    poly_spans = (
-        _polyphonic_vocal_spans(analysis, lyrics_text)
-        if config.planning.video_style is VideoStyle.LIPSYNC
-        else []
-    )
+    suppress_polyphony = bool(getattr(config.planning, "suppress_polyphonic_lipsync", True))
+    is_ls_poly = config.planning.video_style is VideoStyle.LIPSYNC and suppress_polyphony
+    poly_spans = _polyphonic_vocal_spans(analysis, lyrics_text) if is_ls_poly else []
     enforce_polyphony = (
-        polyphonic_guard_active
-        if (
-            config.planning.video_style is VideoStyle.LIPSYNC
-            and poly_spans
-            and polyphonic_guard_active is not None
-        )
+        False
+        if not (is_ls_poly and poly_spans)
         else (
-            _should_enforce_polyphonic_demotion(
+            polyphonic_guard_active
+            if polyphonic_guard_active is not None
+            else _should_enforce_polyphonic_demotion(
                 manifest.shots, analysis, poly_spans, lyrics_text=lyrics_text
             )
-            if config.planning.video_style is VideoStyle.LIPSYNC and poly_spans
-            else False
         )
     )
     polyphonic_backstop_demoted = 0
+    broll_fallback_counter = 0
     size = config.llm.shots_per_request if llm else max(1, len(manifest.shots))
     creative_by_id: dict[str, ShotCreative] = {}
     unavailable_exc: LLMUnavailableError | None = None
@@ -8046,7 +8091,10 @@ def _direct_shots(
                 has_other_lipsync=any(
                     s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
                 ),
+                broll_fallback_variant=broll_fallback_counter,
             )
+            if shot.type is ShotType.BROLL:
+                broll_fallback_counter += 1
             shot_flashback = _is_flashback_shot(shot, item, manifest.visual_bible)
             shot.is_flashback = shot_flashback
             if shot_flashback:
@@ -8509,6 +8557,18 @@ def _direct_shots(
             len(prop_stats.tightened_to_detail),
             ", ".join(prop_stats.tightened_to_detail) or "-",
         )
+    placement_stats = apply_prop_placement_continuity(manifest)
+    if (
+        placement_stats.placements_inherited
+        or placement_stats.broll_normalized
+        or placement_stats.blips_stabilized
+    ):
+        log.info(
+            "Hero prop placement: %d inherited, %d b-roll normalized, %d blip(s) stabilized.",
+            len(placement_stats.placements_inherited),
+            len(placement_stats.broll_normalized),
+            len(placement_stats.blips_stabilized),
+        )
     vocalist_notes = validate_manifest_vocalists(
         manifest,
         analysis=analysis,
@@ -8539,7 +8599,506 @@ def _direct_shots(
         log.info("Camera 180-degree axis auto-repaired: %s", repair_note)
     for warning in check_axis_continuity(manifest.shots):
         log.warning("Camera 180-degree axis: %s", warning)
+    shots_by_id = {s.id: s for s in manifest.shots}
+    for warning in check_stem_instrument_staging(manifest, analysis):
+        log.warning("Stem instrument staging: %s", warning)
+        warn_shot_id = warning.split(":", 1)[0].strip()
+        shot_obj = shots_by_id.get(warn_shot_id)
+        emit_prompt_event(
+            prompt_event_sink,
+            PromptQualityEvent(
+                stage="plan_lint",
+                modality="both",
+                shot_id=sanitize_enum_token(warn_shot_id) or "manifest",
+                shot_type=shot_obj.type.value if shot_obj is not None else "",
+                rule_or_check="absent_stem_instrument_staging",
+                severity="warning",
+                action_taken="reported",
+            ),
+        )
     return polyphonic_backstop_demoted
+
+
+def _word_set(words: str) -> frozenset[str]:
+    return frozenset(words.split())
+
+
+def _pair_set(pairs: str) -> frozenset[tuple[str, str]]:
+    return frozenset((p.split()[0], p.split()[1]) for p in pairs.split(","))
+
+
+_STEM_CLAUSE_SPLIT_TRANS = str.maketrans({ch: "\n" for ch in ".,;:!?\n\r—–"})
+_STEM_TOKEN_CLEAN_TRANS = str.maketrans({ch: " " for ch in "()[]{}\"'“”‘’/\\|"})
+_STEM_SUBCLAUSE_BREAKS = _word_set(
+    "but while when where as then until before after because since though although"
+)
+_STEM_NEGATION_WORDS = _word_set("no not never without zero absent neither nor")
+_STEM_INERT_ADJECTIVES = _word_set(
+    "unplayed untouched silent silently unused idle abandoned empty muted"
+)
+_STEM_INERT_MODIFIER_BRIDGE = _word_set(
+    "a an the old worn dusty broken vintage acoustic electric wooden grand upright "
+    "drum full backing live brass french"
+)
+_STEM_STATIVE_COPULA = _word_set(
+    "is are was were sit sits sitting stand stands standing lean leans leaning "
+    "lie lies lying hang hangs hanging rest rests resting remain remains remaining"
+)
+_INANIMATE_PLAY_SUBJECTS = _word_set(
+    "sunlight light moonlight firelight candlelight starlight shadow shadows dust "
+    "reflection reflections breeze wind rain water wave waves"
+)
+_SPATIAL_PLAY_PREPS = _word_set(
+    "across over along around upon against through beneath above beside behind"
+)
+_PLAY_VERBS = _word_set("play plays playing played")
+_INSTRUMENT_BRIDGE_WORDS = _word_set(
+    "on at the a an his her their some heavy fast loud steady crisp deep warm old "
+    "worn vintage grand upright acoustic electric lead rhythm fretless double synth "
+    "classical wooden"
+)
+_DRUM_PERFORMER_UNIGRAMS = _word_set("drummer drummers percussionist percussionists")
+_DRUM_PERFORMER_BIGRAMS = _pair_set("drum player,drum players,percussion player,percussion players")
+_DRUM_ACTION_VERBS = _PLAY_VERBS | _word_set(
+    "beat beats beating strike strikes striking struck hit hits hitting pound pounds "
+    "pounding pounded hammer hammers hammering hammered bang bangs banging banged "
+    "drum drums drummed"
+)
+_DRUM_TARGET_UNIGRAMS = _word_set(
+    "drum drums drumkit snare kick tom toms cymbal cymbals hi-hat hihat percussion "
+    "timpani bongo bongos conga congas tambourine"
+)
+_DRUM_TARGET_BIGRAMS = _pair_set("drum kit,snare drum,kick drum,percussion rig")
+_DRUMMING_NON_MUSICAL_PREFIX = _word_set(
+    "rain raindrop raindrops heart finger fingers fingertip fingertips water hail "
+    "wind thunder pulse"
+)
+_STICK_TOKENS = _word_set("stick sticks drumstick drumsticks mallet mallets")
+_STICK_STRIKE_VERBS = _word_set(
+    "strike strikes striking hit hits hitting pound pounds pounding beat beats "
+    "beating tap taps tapping flash flashes flashing"
+)
+_STICK_TARGET_NOUNS = _DRUM_TARGET_UNIGRAMS | _word_set("kit skin skins head heads")
+_BASS_PERFORMER_UNIGRAMS = _word_set("bassist bassists")
+_BASS_PERFORMER_BIGRAMS = _pair_set("bass player,bass players,bass guitarist,bass guitarists")
+_BASS_ACTION_VERBS = _PLAY_VERBS | _word_set(
+    "pluck plucks plucking plucked slap slaps slapping slapped strum strums strumming "
+    "strummed thumb thumbs thumbing thumbed pick picks picking picked groove grooves grooving"
+)
+_BASS_COMPOUND_MODIFIERS = _word_set("electric acoustic upright double synth fretless")
+_HARMONY_PERFORMER_UNIGRAMS = _word_set(
+    "guitarist guitarists pianist pianists keyboardist keyboardists organist organists "
+    "violinist violinists cellist cellists violist violists fiddler fiddlers harpist "
+    "harpists saxophonist saxophonists trumpeter trumpeters trombonist trombonists "
+    "flutist flutists flautist flautists accordionist accordionists banjoist banjoists "
+    "orchestra orchestras"
+)
+_HARMONY_PERFORMER_BIGRAMS = _pair_set(
+    "ukulele player,ukulele players,synth player,synth players,string quartet,string quartets"
+)
+_HARMONY_ACTION_VERBS = _PLAY_VERBS | _word_set(
+    "strum strums strumming strummed pluck plucks plucking plucked bow bows bowing "
+    "bowed fingerpick fingerpicks fingerpicking fingerpicked shred shreds shredding "
+    "shredded arpeggiate arpeggiates arpeggiating arpeggiated"
+)
+_HARMONY_TARGET_UNIGRAMS = _word_set(
+    "guitar guitars piano pianos keyboard keyboards synthesizer synthesizers organ "
+    "organs violin violins cello cellos viola violas harp harps banjo banjos ukulele "
+    "ukuleles mandolin mandolins saxophone saxophones sax trumpet trumpets trombone "
+    "trombones flute flutes clarinet clarinets accordion accordions"
+)
+_BAND_ACTION_VERBS = _word_set(
+    "play plays playing perform performs performing jam jams jamming groove grooves grooving"
+)
+_VOCAL_PERFORMER_NOUNS = _word_set("vocalist vocalists singer singers")
+_VOCAL_SING_VERBS = _word_set("sing sings singing sang")
+_VOCAL_HUMAN_TARGETS = _word_set(
+    "mic microphone camera lens crowd audience lyric lyrics chorus choruses verse "
+    "verses bar bars rhyme rhymes refrain refrains vocals hook hooks line lines"
+)
+_SING_AUX_SKIP = _word_set("is are was were still softly gently quietly loudly faintly")
+_SING_ARTICLE_SKIP = _word_set("a an the")
+_ALL_ACTIVE_VERBS = (
+    _DRUM_ACTION_VERBS
+    | _BASS_ACTION_VERBS
+    | _HARMONY_ACTION_VERBS
+    | _BAND_ACTION_VERBS
+    | _VOCAL_SING_VERBS
+    | _word_set("drumming belts belting croons crooning raps rapping")
+)
+
+
+def _clause_has_negation(tokens: Sequence[str]) -> bool:
+    for idx, tok in enumerate(tokens):
+        if tok in _STEM_NEGATION_WORDS:
+            return True
+        if idx + 1 < len(tokens) and tok in {"free", "devoid"} and tokens[idx + 1] == "of":
+            return True
+    return False
+
+
+def _split_staging_subclauses(text: str) -> list[tuple[list[str], bool]]:
+    """Split prose into ``(tokens, inherited_or_negation)`` sub-clauses without regex."""
+    subclauses: list[tuple[list[str], bool]] = []
+    for clause_part in text.translate(_STEM_CLAUSE_SPLIT_TRANS).split("\n"):
+        tokens = [
+            t
+            for raw in clause_part.translate(_STEM_TOKEN_CLEAN_TRANS).lower().split()
+            if (t := raw.strip("-'"))
+        ]
+        if not tokens:
+            continue
+        cur: list[str] = []
+        pending_or_neg = False
+        for idx, tok in enumerate(tokens):
+            if tok in _STEM_SUBCLAUSE_BREAKS or (
+                tok == "and" and cur and _clause_has_negation(cur)
+            ):
+                if cur:
+                    subclauses.append((cur, pending_or_neg))
+                    cur, pending_or_neg = [], False
+            elif tok == "or" and cur and _clause_has_negation(cur):
+                rest = tokens[idx + 1 :]
+                end = next(
+                    (
+                        j
+                        for j, r in enumerate(rest)
+                        if r in _STEM_SUBCLAUSE_BREAKS or r in {"and", "or"}
+                    ),
+                    len(rest),
+                )
+                subclauses.append((cur, pending_or_neg))
+                cur, pending_or_neg = [], not any(r in _ALL_ACTIVE_VERBS for r in rest[:end])
+            else:
+                cur.append(tok)
+        if cur:
+            subclauses.append((cur, pending_or_neg))
+    return subclauses
+
+
+def _is_negated_or_inert(
+    tokens: Sequence[str], start_idx: int, end_idx: int, inh_neg: bool = False
+) -> bool:
+    """True when a matched span is negated or modified by an inert adjective."""
+    if inh_neg or any(
+        tok in _STEM_NEGATION_WORDS for tok in tokens[max(0, start_idx - 4) : start_idx]
+    ):
+        return True
+    of_lo = max(0, start_idx - 5)
+    for j in range(of_lo, max(of_lo, start_idx - 1)):
+        if tokens[j] in {"free", "devoid"} and j + 1 < start_idx and tokens[j + 1] == "of":
+            return True
+    for j in range(start_idx - 1, max(-1, start_idx - 4), -1):
+        if tokens[j] in _STEM_INERT_ADJECTIVES:
+            return True
+        if tokens[j] not in _STEM_INERT_MODIFIER_BRIDGE:
+            break
+    for j in range(end_idx, min(len(tokens), end_idx + 4)):
+        if tokens[j] in _STEM_INERT_ADJECTIVES:
+            return True
+        if tokens[j] not in _STEM_STATIVE_COPULA:
+            break
+    return False
+
+
+def _is_inanimate_play_verb(tokens: Sequence[str], verb_idx: int) -> bool:
+    if tokens[verb_idx] not in _PLAY_VERBS:
+        return False
+    for j in range(verb_idx - 1, max(-1, verb_idx - 4), -1):
+        if tokens[j] in _INANIMATE_PLAY_SUBJECTS:
+            return True
+        if not (tokens[j] in _STEM_STATIVE_COPULA or tokens[j].endswith("ly")):
+            break
+    return False
+
+
+def _find_performer_hit(
+    tokens: Sequence[str],
+    unigrams: frozenset[str],
+    bigrams: frozenset[tuple[str, str]],
+    inh_neg: bool,
+) -> str | None:
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok in unigrams and not _is_negated_or_inert(tokens, i, i + 1, inh_neg):
+            return tok
+        if (
+            i + 1 < n
+            and (tok, tokens[i + 1]) in bigrams
+            and not _is_negated_or_inert(tokens, i, i + 2, inh_neg)
+        ):
+            return f"{tok} {tokens[i + 1]}"
+    return None
+
+
+def _find_action_target(
+    tokens: Sequence[str],
+    verb_idx: int,
+    *,
+    unigrams: frozenset[str] = frozenset(),
+    bigrams: frozenset[tuple[str, str]] = frozenset(),
+    extra_fn: Callable[[int, str], int | None] | None = None,
+    inh_neg: bool,
+) -> str | None:
+    n, verb = len(tokens), tokens[verb_idx]
+    for j in range(verb_idx + 1, min(n, verb_idx + 6)):
+        nxt = tokens[j]
+        if verb in _PLAY_VERBS and nxt in _SPATIAL_PLAY_PREPS:
+            break
+        if extra_fn is not None:
+            end_idx = extra_fn(j, nxt)
+            if end_idx == -1:
+                break
+            if end_idx is not None and not _is_negated_or_inert(tokens, verb_idx, end_idx, inh_neg):
+                return " ".join(tokens[verb_idx:end_idx])
+        if (
+            j + 1 < n
+            and (nxt, tokens[j + 1]) in bigrams
+            and not _is_negated_or_inert(tokens, verb_idx, j + 2, inh_neg)
+        ):
+            return " ".join(tokens[verb_idx : j + 2])
+        if nxt in unigrams and not _is_negated_or_inert(tokens, verb_idx, j + 1, inh_neg):
+            return " ".join(tokens[verb_idx : j + 1])
+        if nxt not in _INSTRUMENT_BRIDGE_WORDS:
+            break
+    return None
+
+
+def _find_drum_staging(tokens: Sequence[str], inh_neg: bool) -> str | None:
+    if hit := _find_performer_hit(
+        tokens, _DRUM_PERFORMER_UNIGRAMS, _DRUM_PERFORMER_BIGRAMS, inh_neg
+    ):
+        return hit
+    n = len(tokens)
+    fingers = _word_set("finger fingers fingertip fingertips")
+    for i, tok in enumerate(tokens):
+        if tok == "drumming":
+            nxt, nxt2 = (tokens[i + 1] if i + 1 < n else ""), (tokens[i + 2] if i + 2 < n else "")
+            if (
+                (i > 0 and tokens[i - 1] in _DRUMMING_NON_MUSICAL_PREFIX)
+                or nxt in fingers
+                or (nxt in _word_set("his her their the") and nxt2 in fingers)
+            ):
+                continue
+            if not _is_negated_or_inert(tokens, i, i + 1, inh_neg):
+                return "drumming"
+        if (
+            tok in {"behind", "at"}
+            and i + 2 < n
+            and tokens[i + 1] in _word_set("the a an his her their")
+        ):
+            if tokens[i + 2] == "drums" and not _is_negated_or_inert(tokens, i, i + 3, inh_neg):
+                return " ".join(tokens[i : i + 3])
+            if (
+                i + 3 < n
+                and (tokens[i + 2], tokens[i + 3]) in _pair_set("drum kit,percussion rig")
+                and not _is_negated_or_inert(tokens, i, i + 4, inh_neg)
+            ):
+                return " ".join(tokens[i : i + 4])
+        if tok in _STICK_TOKENS:
+            for j in range(i + 1, min(n, i + 3)):
+                if tokens[j] in _STICK_STRIKE_VERBS:
+                    for k in range(j + 1, min(n, j + 5)):
+                        if tokens[k] in _STICK_TARGET_NOUNS and not _is_negated_or_inert(
+                            tokens, i, k + 1, inh_neg
+                        ):
+                            return " ".join(tokens[i : k + 1])
+                    break
+        if (
+            tok in _DRUM_ACTION_VERBS
+            and not _is_inanimate_play_verb(tokens, i)
+            and (
+                hit := _find_action_target(
+                    tokens,
+                    i,
+                    unigrams=_DRUM_TARGET_UNIGRAMS,
+                    bigrams=_DRUM_TARGET_BIGRAMS,
+                    inh_neg=inh_neg,
+                )
+            )
+        ):
+            return hit
+    return None
+
+
+def _find_bass_staging(tokens: Sequence[str], inh_neg: bool) -> str | None:
+    if hit := _find_performer_hit(
+        tokens, _BASS_PERFORMER_UNIGRAMS, _BASS_PERFORMER_BIGRAMS, inh_neg
+    ):
+        return hit
+    n = len(tokens)
+
+    def _bass_match(j: int, nxt: str) -> int | None:
+        if j + 1 < n and (
+            (nxt in _BASS_COMPOUND_MODIFIERS and tokens[j + 1] == "bass")
+            or (nxt, tokens[j + 1]) == ("bass", "guitar")
+        ):
+            return j + 2
+        if (
+            nxt == "bass"
+            and not (j > 0 and tokens[j - 1] == "sea")
+            and not (j + 1 < n and tokens[j + 1] == "voice")
+        ):
+            return j + 1
+        return None
+
+    for i, tok in enumerate(tokens):
+        if (
+            tok in _BASS_ACTION_VERBS
+            and not _is_inanimate_play_verb(tokens, i)
+            and (hit := _find_action_target(tokens, i, extra_fn=_bass_match, inh_neg=inh_neg))
+        ):
+            return hit
+    return None
+
+
+def _find_harmony_fx_staging(tokens: Sequence[str], inh_neg: bool) -> str | None:
+    if hit := _find_performer_hit(
+        tokens, _HARMONY_PERFORMER_UNIGRAMS, _HARMONY_PERFORMER_BIGRAMS, inh_neg
+    ):
+        return hit
+    n = len(tokens)
+
+    def _synth_guard(j: int, nxt: str) -> int | None:
+        if nxt == "synth":
+            return -1 if (j + 1 < n and tokens[j + 1] == "bass") else j + 1
+        return None
+
+    for i, tok in enumerate(tokens):
+        if (
+            tok in _HARMONY_ACTION_VERBS
+            and not _is_inanimate_play_verb(tokens, i)
+            and (
+                hit := _find_action_target(
+                    tokens,
+                    i,
+                    unigrams=_HARMONY_TARGET_UNIGRAMS,
+                    bigrams=_pair_set("french horn,brass horn"),
+                    extra_fn=_synth_guard,
+                    inh_neg=inh_neg,
+                )
+            )
+        ):
+            return hit
+    return None
+
+
+def _find_silent_band_staging(tokens: Sequence[str], inh_neg: bool) -> str | None:
+    band_bigrams = _pair_set("full band,backing band,live band,rhythm section,musicians playing")
+    for i, tok in enumerate(tokens):
+        if (
+            i + 1 < len(tokens)
+            and (
+                (tok, tokens[i + 1]) in band_bigrams
+                or (tok == "band" and tokens[i + 1] in _BAND_ACTION_VERBS)
+            )
+            and not _is_negated_or_inert(tokens, i, i + 2, inh_neg)
+        ):
+            return f"{tok} {tokens[i + 1]}"
+    return None
+
+
+def _is_ambient_sing_token(tokens: Sequence[str], sing_idx: int) -> bool:
+    """True when ``sing/sings/singing`` has an immediate ambient subject."""
+    if any(tok in _VOCAL_HUMAN_TARGETS for tok in tokens[sing_idx + 1 : sing_idx + 6]):
+        return False
+    idx = sing_idx - 1
+    while idx >= 0 and tokens[idx] in _SING_AUX_SKIP:
+        idx -= 1
+    for step in range(2):
+        pos = idx - step
+        if pos < 0 or tokens[pos] in _SING_ARTICLE_SKIP or tokens[pos] in _HUMAN_SINGING_SUBJECTS:
+            break
+        if tokens[pos] in _AMBIENT_SINGING_SUBJECTS:
+            return True
+    return False
+
+
+def _find_vocal_staging(tokens: Sequence[str], inh_neg: bool) -> str | None:
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok in (_VOCAL_PERFORMER_NOUNS | {"croons", "crooning"}) and not _is_negated_or_inert(
+            tokens, i, i + 1, inh_neg
+        ):
+            return tok
+        if (
+            i + 1 < n
+            and (
+                (tok in {"belts", "belt", "belting"} and tokens[i + 1] == "out")
+                or (tok in {"raps", "rapping"} and tokens[i + 1] in {"into", "to", "on", "at"})
+            )
+            and not _is_negated_or_inert(tokens, i, i + 2, inh_neg)
+        ):
+            return f"{tok} {tokens[i + 1]}"
+        if (
+            tok in _VOCAL_SING_VERBS
+            and not _is_negated_or_inert(tokens, i, i + 1, inh_neg)
+            and not _is_ambient_sing_token(tokens, i)
+        ):
+            return tok
+    return None
+
+
+def check_stem_instrument_staging(
+    manifest: Manifest,
+    analysis: Analysis | None,
+) -> list[str]:
+    """Flag shots whose visual staging performs instruments absent from resolved stem presence."""
+    if analysis is None:
+        return []
+    warnings: list[str] = []
+    stem_finders: tuple[
+        tuple[StemAutopsyStem, Callable[[Sequence[str], bool], str | None]], ...
+    ] = (
+        ("drums", _find_drum_staging),
+        ("bass", _find_bass_staging),
+        ("harmony_fx", _find_harmony_fx_staging),
+    )
+    for shot in manifest.shots:
+        presence = resolve_stem_presence(analysis, start=shot.start, end=shot.end)
+        if not presence.known or not presence.absent_stems:
+            continue
+        spec = getattr(shot, "spec", None)
+        still_prose = (getattr(spec, "still_scene", "") or "") if spec is not None else ""
+        motion_prose = (getattr(spec, "motion_action", "") or "") if spec is not None else ""
+        if not still_prose and not motion_prose:
+            still_prose, motion_prose = shot.still_prompt or "", shot.motion_prompt or ""
+        raw_prose = " ".join(part for part in (still_prose, motion_prose) if part).strip()
+        subclauses = _split_staging_subclauses(raw_prose) if raw_prose else []
+
+        bad_stems: list[StemAutopsyStem] = []
+        details: list[str] = []
+        for stem, finder in stem_finders:
+            if presence.is_absent(stem):
+                for toks, inh_neg in subclauses:
+                    if hit := finder(toks, inh_neg):
+                        bad_stems.append(stem)
+                        details.append(repr(hit))
+                        break
+        if presence.is_silent_band:
+            for toks, inh_neg in subclauses:
+                if hit := _find_silent_band_staging(toks, inh_neg):
+                    for s in ("drums", "bass", "harmony_fx"):
+                        if s not in bad_stems:
+                            bad_stems.append(s)
+                    details.append(repr(hit))
+                    break
+        if presence.is_absent("vocals"):
+            if shot.type is ShotType.LIPSYNC and not (shot.lyrics or "").strip():
+                bad_stems.append("vocals")
+                details.append("lipsync shot without lyrics")
+            else:
+                for toks, inh_neg in subclauses:
+                    if hit := _find_vocal_staging(toks, inh_neg):
+                        bad_stems.append("vocals")
+                        details.append(repr(hit))
+                        break
+        if bad_stems:
+            warnings.append(
+                f"{shot.id}: absent stem(s) [{', '.join(bad_stems)}] staged via "
+                + ", ".join(details)
+            )
+    return warnings
 
 
 def _motion_summary(motion_prompt: str, max_chars: int = 96) -> str:
@@ -9107,6 +9666,9 @@ def _ask_for_batch(
             if len(s.character_wardrobes) > 1:
                 cw = ",".join(f"{cid}={st}" for cid, st in s.character_wardrobes.items())
                 bits.append(f"character_wardrobes={{{cw}}}")
+            if s.prop_placements:
+                pp = ",".join(f"{pid}={pl.value}" for pid, pl in s.prop_placements.items())
+                bits.append(f"prop_placements={{{pp}}}")
             if s.camera_angle:
                 bits.append(f"camera_angle={s.camera_angle!r}")
             if s.camera_side:
@@ -9129,6 +9691,19 @@ def _ask_for_batch(
         )
     if current_wardrobe:
         lines.append(f"CURRENT WARDROBE STATE: {current_wardrobe}")
+    if previous:
+        last_set = (previous[-1].setting or "").strip().casefold()
+        if last_set:
+            active_pp: dict[str, PropPlacement] = {}
+            for prev_s in previous:
+                if not prev_s.is_flashback and prev_s.type is not ShotType.BROLL:
+                    if (prev_s.setting or "").strip().casefold() == last_set:
+                        active_pp.update(prev_s.prop_placements)
+                    else:
+                        active_pp.clear()
+            if active_pp:
+                summary = ", ".join(f"{pid}={pl.value}" for pid, pl in active_pp.items())
+                lines.append(f"ACTIVE PROP PLACEMENTS (set '{previous[-1].setting}'): {summary}")
     if cast_wardrobes and len(manifest.characters) > 1:
         active_states = ", ".join(
             f"{cid}={tracker.current}" for cid, tracker in cast_wardrobes.items() if tracker.current
@@ -9149,6 +9724,7 @@ def _ask_for_batch(
     )
     has_fast_lipsync = False
     has_section_set_constraints = False
+    batch_absent_stems: set[StemAutopsyStem] = set()
     for s in batch:
         pace = pace_label(s.intensity, tempo_bpm=shot_tempo, genre=shot_genre)
         pace_note = f"pace={pace}" + (
@@ -9196,6 +9772,13 @@ def _ask_for_batch(
             active_stems = active_stems_in_span(analysis.stems, s.start, s.end)
             if active_stems:
                 stem_hint = f" stems=[{', '.join(active_stems)}]"
+        shot_presence = resolve_stem_presence(analysis, start=s.start, end=s.end)
+        if shot_presence.known:
+            present_str = ", ".join(shot_presence.present_stems) or "none"
+            stem_hint += f" present_stems=[{present_str}]"
+            if shot_presence.absent_stems:
+                stem_hint += f" absent_stems=[{', '.join(shot_presence.absent_stems)}]"
+                batch_absent_stems.update(shot_presence.absent_stems)
         opening_flag = "opening=true " if s.is_opening_at(opening_seconds) else ""
         scene_hint = ""
         if s.id in scene_positions:
@@ -9325,6 +9908,8 @@ def _ask_for_batch(
             "write timestamped multi-angle beats (e.g. '0-2s: overhead... 2-4s: low angle...') "
             "with hard cuts between distinct angles."
         )
+    if grounding_rules := prompts.format_instrument_grounding_rules(batch_absent_stems):
+        lines.append(grounding_rules)
     if video_style is VideoStyle.VISUAL:
         shots_system = prompts.VISUAL_SHOTS_SYSTEM
     elif video_style is VideoStyle.NARRATIVE:
@@ -9364,6 +9949,7 @@ def _apply_rule_based_with_set(
     raw_props: Sequence[str] = (),
     raw_framing: Framing | None = None,
     characters: dict[str, Character] | None = None,
+    broll_variant: int | None = None,
 ) -> None:
     """Apply rule-based direction while keeping a valid set (and b-roll props) from the bible."""
     shot.composited_surface = None
@@ -9375,6 +9961,7 @@ def _apply_rule_based_with_set(
             raw_props=raw_props,
             preferred_framing=raw_framing,
             characters=characters,
+            variant=broll_variant,
         )
         return
     shot.setting = _resolve_set(bible, raw_setting, shot.id)
@@ -10482,12 +11069,13 @@ def _apply_creative(
     allow_broll_conversion: bool = True,
     characters: dict[str, Character] | None = None,
     has_other_lipsync: bool = True,
+    broll_fallback_variant: int | None = None,
 ) -> None:
     """Copy the model's choices onto a shot, enforcing the rules it must not break."""
     if creative is None:
         if not shot.setting and bible.settings:
             shot.setting = bible.settings[0].name
-        _apply_rule_based(shot)
+        _apply_rule_based(shot, bible=bible, broll_variant=broll_fallback_variant)
         return
     if shot.type is ShotType.BROLL and creative.type is not ShotType.BROLL:
         log.warning(
@@ -10502,6 +11090,7 @@ def _apply_creative(
             raw_props=creative.props,
             raw_framing=creative.framing,
             characters=characters,
+            broll_variant=broll_fallback_variant,
         )
         return
     if shot.type is ShotType.BROLL and _broll_mentions_people(
@@ -10518,6 +11107,7 @@ def _apply_creative(
             raw_props=creative.props,
             raw_framing=creative.framing,
             characters=characters,
+            broll_variant=broll_fallback_variant,
         )
         return
     if shot.type is ShotType.BROLL:
@@ -10537,6 +11127,7 @@ def _apply_creative(
                 raw_props=creative.props,
                 raw_framing=creative.framing,
                 characters=characters,
+                broll_variant=broll_fallback_variant,
             )
             return
     if shot.type is ShotType.PERFORMANCE and creative.type is not ShotType.LIPSYNC:
@@ -10612,6 +11203,9 @@ def _apply_creative(
     )
     shot.props = _resolve_props(bible, creative.props, shot.id)
     shot.prop_states = _resolve_prop_states(bible, creative.prop_states, shot.props, shot.id)
+    shot.prop_placements = _resolve_prop_placements(
+        bible, creative.prop_placements, shot.props, is_broll=(shot.type is ShotType.BROLL)
+    )
     shot.camera_angle = creative.camera_angle.value if creative.camera_angle is not None else ""
     shot.camera_side = creative.camera_side
     shot.look_direction = creative.look_direction
@@ -10783,6 +11377,22 @@ def _resolve_prop_states(
             continue
         resolved[prop.id] = prop.states[idx].id
     return resolved
+
+
+def _resolve_prop_placements(
+    bible: VisualBible,
+    raw: Mapping[str, PropPlacement],
+    prop_ids: list[str],
+    *,
+    is_broll: bool = False,
+) -> dict[str, PropPlacement]:
+    if is_broll:
+        return dict.fromkeys(prop_ids, PropPlacement.RESTING)
+    return {
+        prop.id: placement
+        for raw_prop, placement in raw.items()
+        if (prop := bible.find_prop(raw_prop)) is not None and prop.id in prop_ids
+    }
 
 
 def _resolve_props(bible: VisualBible, raw_props: list[str], shot_id: str) -> list[str]:
@@ -10977,17 +11587,49 @@ def _section_allows_anonymous_collective(
     return False
 
 
+_BROLL_FALLBACK_VANTAGES: tuple[str, ...] = (
+    "an atmospheric architectural detail",
+    "weathered surface textures and directional light beams",
+    "quiet corner geometry with soft foreground depth",
+    "layered environmental silhouettes and open negative space",
+)
+_BROLL_ALT_MOTION_LEADS: dict[str, tuple[str, ...]] = {
+    "calm": ("Ambient light settles across fine textures", "Soft haze and reflections breathe"),
+    "moderate": ("Directional light glides over clean lines", "Ambient air and subtle tones shift"),
+    "high": ("High-contrast light sweeps and haze race", "Rhythmic light and sharp shadow travel"),
+}  # fmt: skip
+_BROLL_PACE_MOVE_ROTATION: dict[str, tuple[CameraMove, ...]] = {
+    "calm": (CameraMove.STATIC, CameraMove.SLOW_PUSH_IN, CameraMove.SLOW_PULL_BACK),
+    "moderate": (CameraMove.SLOW_PUSH_IN, CameraMove.PAN_RIGHT, CameraMove.SLOW_PULL_BACK),
+    "high": (CameraMove.SLOW_PUSH_IN, CameraMove.TRACK_LATERAL, CameraMove.SLOW_PULL_BACK),
+}
+_BROLL_FRAMING_ROTATION: tuple[Framing, ...] = (Framing.MEDIUM, Framing.WIDE, Framing.CLOSE_UP)
+
+
 def _build_cutaway_motion(
     pace: str,
     *,
     prop_ref: str | None,
     section_mood: str,
     collective_atmosphere: bool = False,
+    variant: int = 0,
 ) -> str:
     """Grounded b-roll motion matching pace, focal prop, section mood, and crowd atmosphere."""
-    if prop_ref is None and not section_mood and not collective_atmosphere:
+    idx = max(0, int(variant))
+    if prop_ref is None and not section_mood and not collective_atmosphere and idx == 0:
         return _BROLL_PACE_MOTION[pace]
     mood_tail = f", evoking {section_mood}" if section_mood else ""
+    if idx % 3 != 0:
+        alt_leads = _BROLL_ALT_MOTION_LEADS.get(pace, _BROLL_ALT_MOTION_LEADS["moderate"])
+        if collective_atmosphere:
+            space = "distant anonymous silhouettes in the background, no recognizable faces"
+            loc = (
+                f"around {prop_ref} amid {space}" if prop_ref else f"across the scene with {space}"
+            )
+        else:
+            space = "the uninhabited space" if pace == "calm" else "the empty, uninhabited space"
+            loc = f"around {prop_ref} in {space}" if prop_ref else f"across {space}"
+        return f"{alt_leads[(idx - 1) % len(alt_leads)]} {loc}{mood_tail}."
     if collective_atmosphere:
         if pace == "calm":
             loc = (
@@ -11052,6 +11694,7 @@ def apply_rule_based_cutaway(
     characters: dict[str, Character] | None = None,
     allow_bible_prop_lookup: bool = False,
     avoid_prop_ids: Sequence[str] | None = None,
+    variant: int | None = None,
 ) -> None:
     """Populate a face-free ``BROLL`` cutaway grounded in ``bible`` sets, props, and mood.
 
@@ -11126,9 +11769,15 @@ def apply_rule_based_cutaway(
         space_phrase = f"inside the uninhabited {setting_bare}, empty architectural space"
         ambient_space_phrase = f"inside the uninhabited {setting_bare}, empty space"
 
-    cutaway_move = CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN
+    variant_idx = 0 if variant is None else max(0, int(variant))
+    move_ring = _BROLL_PACE_MOVE_ROTATION.get(pace, (CameraMove.STATIC,))
+    if variant is None or variant == 0 or (prop is not None and pace == "calm"):
+        cutaway_move = CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN
+    else:
+        cutaway_move = move_ring[variant_idx % len(move_ring)]
 
     if prop is not None:
+        shot.prop_placements = {prop.id: PropPlacement.RESTING}
         cutaway_framing: Framing = (
             preferred_framing
             if preferred_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
@@ -11147,6 +11796,7 @@ def apply_rule_based_cutaway(
             prop_ref=prop_ref,
             section_mood=section_mood,
             collective_atmosphere=collective_atmosphere,
+            variant=variant_idx,
         )
         update_shot_spec(
             shot,
@@ -11162,45 +11812,61 @@ def apply_rule_based_cutaway(
         )
         return
 
-    cutaway_framing = _default_framing(shot)
-    dressing: list[str] = []
-    if scene is not None and scene.set_dressing:
-        for item in scene.set_dressing:
-            safe_item = _sanitize_cutaway_fragment(item, characters, max_chars=55)
-            if safe_item:
-                dressing.append(_lowercase_lead(safe_item))
-            if len(dressing) >= 2:
-                break
-    motif = ""
-    if not dressing and bible is not None and bible.interpretation is not None:
-        for raw_motif in bible.interpretation.visual_motifs:
-            safe_motif = _sanitize_cutaway_fragment(raw_motif, characters, max_chars=75)
-            if safe_motif:
-                motif = _lowercase_lead(safe_motif)
-                break
-    scene_desc = ""
-    if not dressing and not motif and scene is not None and scene.description:
-        safe_desc = _sanitize_cutaway_fragment(scene.description, characters, max_chars=88)
-        if safe_desc:
-            scene_desc = _lowercase_lead(safe_desc)
-
-    if dressing:
-        subject = " and ".join(dressing)
-        scene_body = f"{subject} {ambient_space_phrase}, {mood_clause}."
-    elif motif:
-        scene_body = f"{motif} {ambient_space_phrase}, {mood_clause}."
-    elif scene_desc:
-        scene_body = (
-            f"an atmospheric architectural detail {ambient_space_phrase}, "
-            f"featuring {scene_desc}, {mood_clause}."
-        )
+    shot.prop_placements = {}
+    if preferred_framing is not None:
+        cutaway_framing = preferred_framing
+    elif variant_idx == 0:
+        cutaway_framing = _default_framing(shot)
     else:
-        scene_body = f"an atmospheric architectural detail {ambient_space_phrase}, {mood_clause}."
+        cutaway_framing = _BROLL_FRAMING_ROTATION[variant_idx % len(_BROLL_FRAMING_ROTATION)]
+    all_dressing = [
+        _lowercase_lead(s)
+        for item in (scene.set_dressing if scene is not None else ())
+        if (s := _sanitize_cutaway_fragment(item, characters, max_chars=55))
+    ]
+    all_motifs = [
+        _lowercase_lead(s)
+        for raw_m in (
+            bible.interpretation.visual_motifs
+            if bible is not None and bible.interpretation is not None
+            else ()
+        )
+        if (s := _sanitize_cutaway_fragment(raw_m, characters, max_chars=75))
+    ]
+    scene_desc = (
+        _lowercase_lead(s)
+        if scene is not None
+        and scene.description
+        and (s := _sanitize_cutaway_fragment(scene.description, characters, max_chars=88))
+        else ""
+    )
+    vantage = _BROLL_FALLBACK_VANTAGES[variant_idx % len(_BROLL_FALLBACK_VANTAGES)]
+    if all_dressing:
+        i0 = variant_idx % len(all_dressing)
+        if len(all_dressing) >= 2:
+            i1 = (i0 + 1) % len(all_dressing)
+            sub = (
+                f"{all_dressing[i0]} and {all_dressing[i1]}"
+                if variant_idx % 2 == 0
+                else all_dressing[i0]
+            )
+        else:
+            sub = all_dressing[0] if variant_idx == 0 else f"{vantage} beside {all_dressing[0]}"
+        scene_body = f"{sub} {ambient_space_phrase}, {mood_clause}."
+    elif all_motifs:
+        m = all_motifs[variant_idx % len(all_motifs)]
+        pre = "" if variant_idx < len(all_motifs) else f"{vantage} highlighting "
+        scene_body = f"{pre}{m} {ambient_space_phrase}, {mood_clause}."
+    elif scene_desc:
+        scene_body = f"{vantage} {ambient_space_phrase}, featuring {scene_desc}, {mood_clause}."
+    else:
+        scene_body = f"{vantage} {ambient_space_phrase}, {mood_clause}."
     motion_raw = _build_cutaway_motion(
         pace,
         prop_ref=None,
         section_mood=section_mood,
         collective_atmosphere=collective_atmosphere,
+        variant=variant_idx,
     )
     update_shot_spec(
         shot,
@@ -11221,10 +11887,13 @@ def _apply_rule_based(
     *,
     bible: VisualBible | None = None,
     preferred_framing: Framing | None = None,
+    broll_variant: int | None = None,
 ) -> None:
     shot.composited_surface = None
     if shot.type is ShotType.BROLL:
-        apply_rule_based_cutaway(shot, bible=bible, preferred_framing=preferred_framing)
+        apply_rule_based_cutaway(
+            shot, bible=bible, preferred_framing=preferred_framing, variant=broll_variant
+        )
         return
 
     pace = pace_label(shot.intensity)
@@ -12107,11 +12776,16 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
             motion_hints.append(motion_hint)
 
     # 1. Step 5 Isolated Stem Autopsy events
+    shot_presence = resolve_stem_presence(analysis, start=shot.start, end=shot.end)
+    drums_absent = shot_presence.is_absent("drums")
     if analysis.stem_autopsy is not None:
         for evt in analysis.stem_autopsy.events:
             ev_s = min(evt.visual_trigger_sec, evt.audio_start_sec)
             ev_e = max(evt.audio_end_sec, evt.audio_start_sec + 0.05)
             if min(shot.end, ev_e) <= max(shot.start, ev_s):
+                continue
+            etype = evt.type
+            if drums_absent and etype in ("drum_fill_transition", "percussive_swell"):
                 continue
             if evt.editorial_lock:
                 editorial_lock = True
@@ -12122,7 +12796,6 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                 and abs(shot.start - evt.audio_start_sec) <= 0.6
             ):
                 has_anticipation_cue = True
-            etype = evt.type
             if etype == "harmonic_pivot_cue":
                 _add("harmonic_pivot_cue: color-temperature shift and lighting pivot")
             elif etype == "harmonic_riser_sweep":
