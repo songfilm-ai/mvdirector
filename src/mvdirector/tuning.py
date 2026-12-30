@@ -59,10 +59,31 @@ _NEGATIVE_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Positive language-context framing for nationality words that also name instruments
+# (e.g., "French horn", "English horn", "English concertina", "French accordion") without
+# maintaining an instrument exclusion dictionary.
+_LANG_POST_HEAD = (
+    r"(?:(?:[ \t]+(?:male|female|lead|solo|soft|warm|breathy|smooth|whispered|clean|spoken|sung))?"
+    r"[ \t-]+(?:language|speaking|lyrics?|vocals?|vocalist|singer|singing|voice|rap|rapping|"
+    r"chanson|pop|ballad|verses?|chorus(?:es)?|bridge|hook|lines?|duet|choir|chant)\b)"
+)
+_LANG_STANDALONE_AFTER = (
+    r"(?=$|[,.;:()\[\]/\n\r\u2013\u2014]|[ \t]+(?:[,.;:()\[\]/\u2013\u2014-]|"
+    r"(?:and|or|&|with|then|into|to|over|for|during|throughout|only)\b))"
+)
+
+
+def _contextual_language_pattern(word: str, *, aliases: tuple[str, ...] = ()) -> re.Pattern[str]:
+    parts = [rf"\b{word}(?:{_LANG_POST_HEAD}|{_LANG_STANDALONE_AFTER})"]
+    for alias in aliases:
+        parts.append(rf"\b{alias}\b")
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
 # Explicit language mentions in positive style prompts or section headers -> ISO-639-1 codes.
 _STYLE_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("en", re.compile(r"\benglish(?!\s+horns?\b)\b", re.IGNORECASE)),
-    ("fr", re.compile(r"\b(?:french(?!\s+horns?\b)|français|francais)\b", re.IGNORECASE)),
+    ("en", _contextual_language_pattern("english")),
+    ("fr", _contextual_language_pattern("french", aliases=("français", "francais"))),
     ("es", re.compile(r"\b(?:spanish|español|espanol|spanglish)\b", re.IGNORECASE)),
     ("ko", re.compile(r"\b(?:korean|hangul)\b", re.IGNORECASE)),
     (
@@ -391,24 +412,18 @@ _GROUP_CUE_RE = re.compile(
     r"full female group|full male group)\b",
     re.IGNORECASE,
 )
-_INSTRUMENTAL_ENSEMBLE_SECTION_RE = re.compile(
-    r"\b(?:string|jazz|brass|wind|woodwind|chamber|acoustic|piano|guitar|"
-    r"horn|percussion|rhythm|orchestral|instrumental)\s+(?:ensemble|trio|quartet)\b",
+# Vocal group cues in section headers match explicit choir/choral mentions OR standalone
+# speaker-slot tags (e.g. "[Chorus: Ensemble]", "[Bridge: Trio]", "[Vocal Quartet]"),
+# avoiding any instrument-prefix blacklist for headers like "[Cello Quartet]" or "[Synth Trio]".
+_VOCAL_GROUP_SECTION_TAG_RE = re.compile(
+    r"(?:^\s*(?:(?:chorus|verse|pre[- ]?chorus|post[- ]?chorus|bridge|outro|intro|hook|"
+    r"refrain|finale|coda|interlude)\s*\d*\s*[:\-–—]\s*)?"
+    r"(?:(?:full|all|vocal|singing|a\s+cappella)\s+)?"
+    r"(?:ensemble|trio|quartet|group)\s*$|\bchoir\b|\bchoral\b)",
     re.IGNORECASE,
 )
-_GROUP_SECTION_CUE_RE = re.compile(r"\b(?:ensemble|choir|trio|quartet|group)\b", re.IGNORECASE)
 _DUET_CUE_RE = re.compile(
-    r"\b(?:duet|male and female|female and male|call[- ]and[- ]response|two vocalists)\b",
-    re.IGNORECASE,
-)
-_EXPLICIT_SOLO_VOCAL_RE = re.compile(
-    r"\bsolo\s+(?:(?:male|female|tenor|baritone|bass|alto|soprano|mezzo(?:-soprano)?|contralto)\s+){0,2}"
-    r"(?:lead\s+)?(?:vocal(?:ist|s)?|singer)\b",
-    re.IGNORECASE,
-)
-_BACKING_CALL_RESPONSE_RE = re.compile(
-    r"\bcall[- ]and[- ]response\s+"
-    r"(?:backing|background|crowd|ad[\s-]?libs?|harmon(?:y|ies)|echo(?:es)?)\b",
+    r"\b(?:duet|male\s*(?:and|&|/)\s*female|female\s*(?:and|&|/)\s*male|two\s+vocalists)\b",
     re.IGNORECASE,
 )
 _RAP_CUE_RE = re.compile(
@@ -869,19 +884,28 @@ _GUIDANCE_SECTION_RE = re.compile(
 # Capability flag for callers that cache analysis: True when the musical portion of ``style.md``
 # (``musical_style_text``) is the only part of it that analysis reads.
 ANALYSIS_IGNORES_DIRECTOR_GUIDANCE = True
-# Voice-range words also name instruments ("tenor sax", "baritone guitar"); not vocal cues.
-_NOT_AN_INSTRUMENT = (
-    r"(?![\s-]*(?:sax(?:ophone)?s?|guitars?|ukuleles?|ukes?|banjos?|horns?|trombones?|"
-    r"recorders?|clarinets?|flutes?|drums?|violins?)\b)"
+# Positive vocal-head and clause-boundary framing for voice-range terms (no instrument list).
+_VOCAL_HEAD_TAIL = (
+    r"(?:(?:[ \t-]+(?:lead|solo|male|female|backing|background|range|register)){0,2}"
+    r"[ \t-]+(?:vocal(?:ist|s)?|sing(?:er|ers|ing)?|voice(?:s|d)?|croon(?:er|ing)?|"
+    r"harmon(?:y|ies)|rap(?:per|ping)?|belt(?:ing)?|aria)\b)"
+)
+_REGISTER_STANDALONE_AFTER = (
+    r"(?=$|[,.;:()\[\]/\n\r\u2013\u2014]|[ \t]+(?:[,.;:()\[\]/\u2013\u2014-]|"
+    r"(?:and|or|&|with|over|in|on|from|for|to|of|through|during)\b))"
 )
 _EXPLICIT_MALE_VOCAL_RE = re.compile(
-    r"\b(?:male\s+(?:lead\s+)?vocals?|male\s+singer|bass\s+vocal|"
-    rf"(?:baritone|tenor)\b{_NOT_AN_INSTRUMENT})",
+    r"\bmale(?:[ \t]+[A-Za-z-]+){0,2}[ \t]+(?:vocal(?:ist|s)?|sing(?:er|ers|ing)?|voice(?:s|d)?)\b"
+    rf"|\bbass{_VOCAL_HEAD_TAIL}"
+    rf"|\b(?:baritone|tenor)(?:{_VOCAL_HEAD_TAIL}|{_REGISTER_STANDALONE_AFTER})",
     re.IGNORECASE,
 )
 _EXPLICIT_FEMALE_VOCAL_RE = re.compile(
-    r"\b(?:female\s+(?:lead\s+)?vocals?|female\s+singer|alto\s+vocal|"
-    rf"(?:soprano|mezzo|contralto)\b{_NOT_AN_INSTRUMENT})",
+    r"\bfemale(?:[ \t]+[A-Za-z-]+){0,2}[ \t]+"
+    r"(?:vocal(?:ist|s)?|sing(?:er|ers|ing)?|voice(?:s|d)?)\b"
+    rf"|\balto{_VOCAL_HEAD_TAIL}"
+    rf"|\b(?:soprano|mezzo(?:-soprano)?|contralto)"
+    rf"(?:{_VOCAL_HEAD_TAIL}|{_REGISTER_STANDALONE_AFTER})",
     re.IGNORECASE,
 )
 
@@ -929,13 +953,12 @@ def _detect_vocal_mode(
         if vocal_cov < 0.05 and len(analysis.lyric_lines) == 0:
             return "instrumental", f"near-zero vocal activity ({vocal_cov * 100:.0f}% coverage)"
 
-    vocal_tags_text = _INSTRUMENTAL_ENSEMBLE_SECTION_RE.sub(
-        "",
-        " | ".join(
-            t for t in section_tags if not re.match(r"^\s*instrumental\b", t, re.IGNORECASE)
-        ),
-    )
-    if _GROUP_CUE_RE.search(combined_cues) or _GROUP_SECTION_CUE_RE.search(vocal_tags_text):
+    non_inst_tags = [
+        t for t in section_tags if not re.match(r"^\s*instrumental\b", t, re.IGNORECASE)
+    ]
+    if _GROUP_CUE_RE.search(combined_cues) or any(
+        _VOCAL_GROUP_SECTION_TAG_RE.search(tag) for tag in non_inst_tags
+    ):
         return "group", "group/choir/chant vocals indicated in style or section cues"
 
     named_singers: set[str] = set()
@@ -959,27 +982,9 @@ def _detect_vocal_mode(
         return "group", f"{len(named_singers)} distinct singers named in section tags"
     has_male = bool(_EXPLICIT_MALE_VOCAL_RE.search(music_style))
     has_female = bool(_EXPLICIT_FEMALE_VOCAL_RE.search(music_style))
-    duet_match = _DUET_CUE_RE.search(combined_cues)
-    # "call-and-response ad-libs" inside an explicitly solo style brief, or
-    # "call-and-response backing/background/crowd vocals" alongside a single-gender lead vocal,
-    # is not a two-singer duet unless both genders or 2+ named singers appear.
-    single_gender_backing_cr = (has_male ^ has_female) and bool(
-        _BACKING_CALL_RESPONSE_RE.search(music_style)
-    )
-    is_solo_call_response = (
-        duet_match is not None
-        and "call" in duet_match.group(0).lower()
-        and (bool(_EXPLICIT_SOLO_VOCAL_RE.search(music_style)) or single_gender_backing_cr)
-        and not (has_male and has_female)
-        and not _DUET_CUE_RE.search(
-            _DUET_CUE_RE.sub(
-                lambda m: "" if "call" in m.group(0).lower() else m.group(0),
-                combined_cues,
-            )
-        )
-    )
     if (
-        (duet_match is not None and not is_solo_call_response)
+        _DUET_CUE_RE.search(combined_cues)
+        or (has_male and has_female)
         or len(named_singers) == 2
         or has_ensemble_tag
     ):
