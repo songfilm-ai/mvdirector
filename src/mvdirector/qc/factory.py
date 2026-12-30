@@ -64,6 +64,7 @@ class QualityGates:
             self.mouth_tracker,
             self.hand_detector,
             self.image,
+            self.video,
             self.remote_local_qc,
             self.local_fallback,
         ):

@@ -15,6 +15,7 @@ PyTorch is imported lazily only when ``StableSyncNetScorer`` loads the neural mo
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import hashlib
 import logging
@@ -867,13 +868,34 @@ class StableSyncNetScorer:
                 raise RuntimeError("StableSyncNetScorer has been closed")
         frames_25 = resample_frames_to_25fps(frames, fps)
         if not frames_25:
-            return {"n_visual_windows": 0, "tracks": [], "encoded": []}
+            return {"n_visual_windows": 0, "tracks": [], "encoded": [], "track_boxes": []}
         tracks = extract_face_tracks(frames_25, self._faces, max_faces=max_faces)
         if not tracks:
-            return {"n_visual_windows": 0, "tracks": [], "encoded": []}
+            return {"n_visual_windows": 0, "tracks": [], "encoded": [], "track_boxes": []}
+        frame_h, frame_w = int(frames_25[0].shape[0]), int(frames_25[0].shape[1])
+        track_boxes: list[
+            tuple[tuple[float, float, float, float] | None, float | None, float | None]
+        ] = []
+        for _, boxes in tracks:
+            if boxes and frame_w > 0 and frame_h > 0:
+                x1 = float(np.clip(float(np.median([b[0] for b in boxes])) / frame_w, 0.0, 1.0))
+                y1 = float(np.clip(float(np.median([b[1] for b in boxes])) / frame_h, 0.0, 1.0))
+                x2 = float(np.clip(float(np.median([b[2] for b in boxes])) / frame_w, x1, 1.0))
+                y2 = float(np.clip(float(np.median([b[3] for b in boxes])) / frame_h, y1, 1.0))
+                bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+                if bw > 0.0 and bh > 0.0:
+                    fbox = (round(x1, 4), round(y1, 4), round(bw, 4), round(bh, 4))
+                    track_boxes.append((fbox, round(x1 + 0.5 * bw, 4), round(bh, 4)))
+                    continue
+            track_boxes.append((None, None, None))
         n_visual_windows = len(frames_25) - SYNCNET_NUM_FRAMES + 1
         if n_visual_windows <= 0:
-            return {"n_visual_windows": n_visual_windows, "tracks": tracks, "encoded": []}
+            return {
+                "n_visual_windows": n_visual_windows,
+                "tracks": tracks,
+                "encoded": [],
+                "track_boxes": track_boxes,
+            }
         window_stride = (
             2
             if self._encoder is None
@@ -908,6 +930,7 @@ class StableSyncNetScorer:
             "window_stride": window_stride,
             "window_indices": window_indices,
             "tracks": tracks,
+            "track_boxes": track_boxes,
             "encoded": encoded,
             "custom_encoder": self._encoder is not None,
         }
@@ -938,6 +961,9 @@ class StableSyncNetScorer:
         tracks = prepared_visual["tracks"]
         if not tracks:
             return []
+        track_boxes: list[
+            tuple[tuple[float, float, float, float] | None, float | None, float | None]
+        ] = prepared_visual.get("track_boxes") or [(None, None, None)] * len(tracks)
 
         n_visual_windows = int(prepared_visual["n_visual_windows"])
         if n_visual_windows <= 0:
@@ -948,8 +974,11 @@ class StableSyncNetScorer:
                     face_presence=p,
                     eval_fps=SYNCNET_FPS,
                     confidence=0.0,
+                    face_box=tb[0],
+                    face_center_x=tb[1],
+                    face_height_fraction=tb[2],
                 )
-                for p, _ in tracks
+                for (p, _), tb in zip(tracks, track_boxes)
             ]
 
         window_stride = max(1, int(prepared_visual.get("window_stride", 1)))
@@ -995,8 +1024,11 @@ class StableSyncNetScorer:
                         face_presence=p,
                         eval_fps=SYNCNET_FPS,
                         confidence=0.0,
+                        face_box=tb[0],
+                        face_center_x=tb[1],
+                        face_height_fraction=tb[2],
                     )
-                    for p, _ in tracks
+                    for (p, _), tb in zip(tracks, track_boxes)
                 ]
             audio_windows = np.stack(audio_list, axis=0).astype(np.float32)
             if not uses_custom_encoder:
@@ -1009,23 +1041,24 @@ class StableSyncNetScorer:
         max_lag_steps = max(1, round(max_lag_frames / window_stride))
 
         measurements: list[SyncMeasurement] = []
-        for presence, payload in prepared_visual["encoded"]:
+        for idx, (presence, payload) in enumerate(prepared_visual["encoded"]):
             if cached_audio_embeds is not None:
-                v_embeds = payload
-                a_embeds = cached_audio_embeds
+                v_embeds, a_embeds = payload, cached_audio_embeds
             else:
                 assert audio_windows is not None
                 v_embeds, a_embeds = self._encode_batches(payload, audio_windows)
             m = score_embedding_sequences(v_embeds, a_embeds, max_lag_steps, presence)
-            if window_stride > 1 and m.lag_frames != 0:
-                m = SyncMeasurement(
-                    correlation=m.correlation,
-                    lag_frames=m.lag_frames * window_stride,
-                    face_presence=m.face_presence,
-                    eval_fps=m.eval_fps,
-                    confidence=m.confidence,
+            fbox, fcx, fheight = track_boxes[idx] if idx < len(track_boxes) else (None, None, None)
+            lag_frames = m.lag_frames * window_stride if window_stride > 1 else m.lag_frames
+            measurements.append(
+                dataclasses.replace(
+                    m,
+                    lag_frames=lag_frames,
+                    face_box=fbox,
+                    face_center_x=fcx,
+                    face_height_fraction=fheight,
                 )
-            measurements.append(m)
+            )
         return measurements
 
     def score(
