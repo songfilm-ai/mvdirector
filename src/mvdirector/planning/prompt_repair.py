@@ -385,6 +385,8 @@ def _apply_stationary_lipsync_constraint(
     spec_updates: dict[str, Any] = {}
     if spec.camera_move is not CameraMove.STATIC:
         spec_updates["camera_move"] = CameraMove.STATIC
+    if spec.subject_locomotion == "traveling":
+        spec_updates["subject_locomotion"] = "in_place"
     if (
         spec.motion_action
         and not prompts.motion_facts_bypass_travel_guard(
