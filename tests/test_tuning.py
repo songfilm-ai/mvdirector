@@ -1637,3 +1637,20 @@ def test_track_profile_harsh_or_whispered_syncs_extreme_vocals_invariant() -> No
     assert TrackProfile(harsh_vocals=True).extreme_vocals is True
     assert TrackProfile(whispered_vocals=True).extreme_vocals is True
     assert TrackProfile().extreme_vocals is False
+
+
+def test_style_clause_split_is_linear_on_long_whitespace_runs() -> None:
+    """``\\s+X\\s+`` split patterns backtracked quadratically on pasted whitespace (minutes)."""
+    import time
+
+    from mvdirector import tuning as _t
+
+    style = ("growling synth " + " " * 40_000 + "bass with " + " " * 40_000 + "clean vocals, ") * 2
+    t0 = time.perf_counter()
+    clauses = _t._split_style_clauses(style)
+    assert time.perf_counter() - t0 < 2.0
+    assert "growling synth bass" in clauses
+    harsh, whisper, _fx = _t._detect_text_vocal_delivery(
+        style, [f"Intro {' ' * 40_000}- whispered"]
+    )
+    assert (harsh, whisper) == (False, True)

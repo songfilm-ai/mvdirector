@@ -1272,6 +1272,15 @@ def _measure_acoustic_vocal_delivery(
     return True, is_harsh, is_whisper, is_combined, reason
 
 
+def _collapse_whitespace(text: str) -> str:
+    """Collapse whitespace runs to single spaces per line, keeping newlines, in linear time.
+
+    The clause/coordinator split patterns use ``\\s+X\\s+`` alternations, which backtrack
+    quadratically over long whitespace runs (a pasted ``style.md`` with 50k spaces took minutes).
+    """
+    return "\n".join(" ".join(line.split()) for line in text.split("\n"))
+
+
 def _split_style_clauses(text: str) -> list[str]:
     """Split style prose into subject-scoped clauses without breaking coordinated vocal modifiers.
 
@@ -1281,7 +1290,7 @@ def _split_style_clauses(text: str) -> list[str]:
     vocals`` and ``growling synth bass / clean female vocals`` split cleanly).
     """
     clauses: list[str] = []
-    for chunk in _STYLE_CLAUSE_SPLIT_RE.split(text):
+    for chunk in _STYLE_CLAUSE_SPLIT_RE.split(_collapse_whitespace(text)):
         stripped = chunk.strip()
         if not stripped:
             continue
@@ -1327,7 +1336,7 @@ def _detect_text_vocal_delivery(
             fx_processed = True
 
     for raw_tag in section_tags:
-        tag = raw_tag.strip()
+        tag = _collapse_whitespace(raw_tag).strip()
         if not tag or _INSTRUMENTAL_TAG_PREFIX_RE.match(tag):
             continue
         if _SOLO_TAG_WORD_RE.search(tag) and not _VOCAL_HEAD_RE.search(tag):
