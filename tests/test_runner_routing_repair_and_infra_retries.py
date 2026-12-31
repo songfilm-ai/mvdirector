@@ -43,6 +43,7 @@ from mvdirector.models import (
     Character,
     CheckResult,
     CheckStatus,
+    DefectTag,
     Framing,
     Manifest,
     PropDesign,
@@ -628,17 +629,21 @@ def test_repair_still_dedups_hints_strips_prefixes_and_avoids_negative_issue_pol
 
 
 @pytest.mark.parametrize(
-    ("check_name", "detail", "fix_hint"),
+    ("check_name", "detail", "fix_hint", "defect_tags", "repair_scope"),
     [
         # 1. Cutout / stiff front-facing pose
         (
             "vision_spec",
             "Subject looks like a pasted cutout in a stiff front-facing pose.",
             "Integrate figure naturally in mid-action.",
+            [DefectTag.POSE_MISMATCH],
+            None,
         ),
         (
             "vision_spec",
             "Character copied the reference sheet pose rather than walking.",
+            None,
+            [DefectTag.POSE_MISMATCH],
             None,
         ),
         # 2. Wrong framing distance / camera elevation
@@ -646,15 +651,21 @@ def test_repair_still_dedups_hints_strips_prefixes_and_avoids_negative_issue_pol
             "vision_spec",
             "Wrong camera elevation: eye-level instead of high overhead view.",
             None,
+            [DefectTag.CAMERA_ANGLE],
+            None,
         ),
         (
             "vision_spec",
             "Close-up shot instead of wide establishing shot.",
             None,
+            [DefectTag.FRAMING],
+            None,
         ),
         (
             "vision_spec",
             "Subject's feet are cut off at the bottom edge of the full-body frame.",
+            None,
+            [DefectTag.FRAMING],
             None,
         ),
         # 3. Silhouette lighting polarity inversion
@@ -662,10 +673,14 @@ def test_repair_still_dedups_hints_strips_prefixes_and_avoids_negative_issue_pol
             "vision_spec",
             "Character's face is brightly lit instead of dark silhouette.",
             None,
+            [DefectTag.SILHOUETTE_POLARITY],
+            None,
         ),
         (
             "vision_spec",
             "Silhouette is front-lit with visible facial features.",
+            None,
+            [DefectTag.SILHOUETTE_POLARITY],
             None,
         ),
         # 4. Duplicate / missing character (even under vision_artifacts / vision_character)
@@ -673,22 +688,32 @@ def test_repair_still_dedups_hints_strips_prefixes_and_avoids_negative_issue_pol
             "vision_artifacts",
             "Duplicate character appears standing behind the performer.",
             None,
+            [DefectTag.SUBJECT_COUNT],
+            None,
         ),
         (
             "vision_character",
             "Lead singer is missing from the frame.",
             None,
+            [DefectTag.SUBJECT_COUNT],
+            None,
         ),
-        # 5. Structural fix_hint directive
+        # 5. Structural repair_scope directive
         (
             "vision_spec",
             "Staging mismatch.",
             "Pull the camera back to a wide shot.",
+            [],
+            "structural_regenerate",
         ),
     ],
 )
 def test_structural_failures_route_to_rewrite_prompt_not_in_place_repair(
-    check_name: str, detail: str, fix_hint: str | None
+    check_name: str,
+    detail: str,
+    fix_hint: str | None,
+    defect_tags: list[DefectTag],
+    repair_scope: Any,
 ) -> None:
     policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=99, llm=None)
     shot = Shot(
@@ -721,6 +746,8 @@ def test_structural_failures_route_to_rewrite_prompt_not_in_place_repair(
                         score=0.45,
                         detail=detail,
                         fix_hint=fix_hint,
+                        defect_tags=defect_tags,
+                        repair_scope=repair_scope,
                     )
                 ],
             ),

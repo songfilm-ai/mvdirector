@@ -24,6 +24,7 @@ from mvdirector.models import (
     Character,
     CheckResult,
     CheckStatus,
+    DefectTag,
     Framing,
     Manifest,
     QCReport,
@@ -769,7 +770,7 @@ def test_structural_defect_skips_in_place_repair_and_rewrite_preserves_prop_scal
     )
     assert policy.can_repair_still(localized_state) is True
 
-    # Fallback structural keyword guard also blocks repair when defect_scope wasn't emitted.
+    # Structured defect_tags also block repair even when defect_scope wasn't emitted.
     angle_state = AssetState(
         attempts=[
             Attempt(
@@ -791,6 +792,7 @@ def test_structural_defect_skips_in_place_repair_and_rewrite_preserves_prop_scal
                                 "Framing is a direct front-facing view rather than the specified "
                                 "side three-quarter angle."
                             ),
+                            defect_tags=[DefectTag.SPATIAL_ORIENTATION],
                         )
                     ],
                 ),
@@ -1107,12 +1109,24 @@ def test_preflight_stopwords_ignore_rim_and_pulse_and_wide_skips_reference_face(
     sil_refs = runner._still_reference_paths(shot, plate=None)
     assert [role for _, role, _ in sil_refs] == ["reference_image"]
 
-    # Expanded structural repair checks block reversed facing and wardrobe state mismatches.
+    # Structured repair_scope and defect_tags block reversed facing, wardrobe, and missing prop.
     policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=1, llm=None)
-    for detail in (
-        "Character is framed directly from behind instead of front-facing.",
-        "Wardrobe state mismatch: bomber jacket worn instead of tank top.",
-        "The hero prop wind-up toy soldier is missing from the conveyor belt.",
+    for detail, tags, scope in (
+        (
+            "Character is framed directly from behind instead of front-facing.",
+            [DefectTag.SPATIAL_ORIENTATION],
+            None,
+        ),
+        (
+            "Wardrobe state mismatch: bomber jacket worn instead of tank top.",
+            [DefectTag.WARDROBE_MISMATCH],
+            None,
+        ),
+        (
+            "The hero prop wind-up toy soldier is missing from the conveyor belt.",
+            [],
+            "structural_regenerate",
+        ),
     ):
         st = AssetState(
             attempts=[
@@ -1132,6 +1146,8 @@ def test_preflight_stopwords_ignore_rim_and_pulse_and_wide_skips_reference_face(
                                 hard=True,
                                 score=0.55,
                                 detail=detail,
+                                defect_tags=tags,
+                                repair_scope=scope,
                             )
                         ],
                     ),

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mvdirector.errors import ConfigError, LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
@@ -31,6 +31,7 @@ from mvdirector.models import (
     CameraAnglePreset,
     Character,
     ContinuityMode,
+    DefectTag,
     FaceVisibilityMode,
     Framing,
     Manifest,
@@ -348,6 +349,36 @@ network mark (such as a music-TV or streaming-service bug) or AI-generator corne
 in the frame that the specification does NOT request, naming each mark briefly (empty if none).
 Overlay text and faux lettering are judged elsewhere; list only identifiable marks."""
 
+_DEFECT_TAG_DEFINITIONS: dict[DefectTag, str] = {
+    DefectTag.CAMERA_ANGLE: "wrong static camera elevation/angle (e.g. eye-level vs overhead/low)",
+    DefectTag.FRAMING: "wrong static shot distance/crop/headroom (e.g. close-up vs wide, cut feet)",
+    DefectTag.SPATIAL_ORIENTATION: "wrong facing/eyeline/entrance direction or left-right flip",
+    DefectTag.SILHOUETTE_POLARITY: "front-lit subject when dark backlit silhouette was requested",
+    DefectTag.STUDIO_BACKDROP: "plain blank studio backdrop replacing the requested environment",
+    DefectTag.WARDROBE_MISMATCH: "wrong costume state, outfit, or missing signature garment",
+    DefectTag.SUBJECT_COUNT: "missing, duplicated, cloned, or extra unrequested people/characters",
+    DefectTag.BACKGROUND_DRIFT: "unrequested moving object/person/scenery shift in background",
+    DefectTag.PROP_DUPLICATION: "unrequested extra copy of a singular hero/focal prop",
+    DefectTag.PROP_GEOMETRY_SCALE: "malformed, wrong-category, or implausibly scaled hero prop",
+    DefectTag.PLATE_MISMATCH: "location/set plate layout or architecture contradicts the action",
+    DefectTag.CAMERA_DRIFT: "unintended mid-clip camera zoom-in, pan, or scale drift in video",
+    DefectTag.ANATOMY_HAND: "localized hand/finger/limb/face/teeth rendering glitch (in-paintable)",
+    DefectTag.POSE_MISMATCH: "stiff reference cutout or wrong full-body pose/action (must restage)",
+    DefectTag.LIPSYNC_TRACKING: "mouth/jaw fails to track singing audio or moves on silent shot",
+    DefectTag.TEXT_ARTIFACT: "unwanted overlaid text, faux lettering, logo, or watermark",
+    DefectTag.OPTICAL_REFLECTION: "impossible or mismatched mirror/glass reflection physics",
+    DefectTag.DURATION_MOTION: (
+        "mid-clip temporal morphing, flicker, ghosting, frozen motion, or pacing (frames 2->N)"
+    ),
+}
+
+_DEFECT_TAGS_NOTE = (
+    " Whenever 'issues' is non-empty, populate 'defect_tags' with every applicable tag from this "
+    "closed enum (empty list when 'issues' is empty): "
+    + "; ".join(f"{tag.value} ({_DEFECT_TAG_DEFINITIONS[tag]})" for tag in DefectTag)
+    + "."
+)
+
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
 shown {subject}. First fill 'observed_summary' with a 1-2 sentence factual inventory of what is
@@ -503,6 +534,7 @@ lighting/silhouette mode, plain studio backdrop replacing the scene environment,
 adding/relocating a missing or grossly misplaced focal object/furniture (null when 'issues' is
 empty). """
     + _TRADEMARK_BLEED_NOTE
+    + _DEFECT_TAGS_NOTE
     + """{frame1_note}"""
 )
 
@@ -663,6 +695,7 @@ camera angle, framing/headroom, subject scale, overall lighting/silhouette mode,
 backdrop replacing the scene environment, or pose/prop
 placement must change, or null when 'issues' is empty. """
     + _TRADEMARK_BLEED_NOTE
+    + _DEFECT_TAGS_NOTE
     + """{frame1_note}"""
 )
 
@@ -941,6 +974,7 @@ class VisionVerdict(BaseModel):
     issues: list[str] = Field(default_factory=list)
     fix: str = ""
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
+    defect_tags: list[DefectTag] = Field(default_factory=list)
     frame1_defect: bool = Field(default=False)
     grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
@@ -1026,16 +1060,55 @@ class VisionVerdict(BaseModel):
             return ""
         return str(value).strip()
 
+    @model_validator(mode="before")
+    @classmethod
+    def _bridge_canonical_fields(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        out = dict(data)
+        if "defect_scope" not in out and "repair_scope" in out:
+            out["defect_scope"] = out["repair_scope"]
+        if "frame1_defect" not in out and "present_in_frame1" in out:
+            out["frame1_defect"] = out["present_in_frame1"]
+        return out
+
     @field_validator("defect_scope", mode="before")
     @classmethod
     def _normalize_defect_scope(cls, value: Any) -> Any:
         if value is None:
             return None
         if isinstance(value, str):
-            norm = value.strip().lower()
-            if norm in ("localized", "structural"):
-                return norm
+            norm = value.strip().lower().replace("-", "_").replace(" ", "_")
+            if norm in ("localized", "localized_inpaint"):
+                return "localized"
+            if norm in ("structural", "structural_regenerate"):
+                return "structural"
         return None
+
+    @field_validator("defect_tags", mode="before")
+    @classmethod
+    def _coerce_defect_tags(cls, value: Any) -> list[DefectTag]:
+        if isinstance(value, (str, DefectTag)):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        valid: list[DefectTag] = []
+        for item in value:
+            if len(valid) >= 8:
+                break
+            if isinstance(item, DefectTag):
+                tag = item
+            elif isinstance(item, str):
+                raw = item.strip().lower().replace(" ", "_").replace("-", "_")
+                try:
+                    tag = DefectTag(raw)
+                except ValueError:
+                    continue
+            else:
+                continue
+            if tag not in valid:
+                valid.append(tag)
+        return valid
 
     @field_validator("frame1_defect", "grade_only_mismatch", mode="before")
     @classmethod

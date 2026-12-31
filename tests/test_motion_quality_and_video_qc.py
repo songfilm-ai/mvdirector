@@ -559,6 +559,7 @@ def test_find_frame1_defect_check_catches_glare_hotspot_and_skips_temporal_contr
         status=CheckStatus.FAILED,
         hard=True,
         detail="Blinding glare hotspot in Frame 1 blows out the upper skylight.",
+        present_in_frame1=True,
     )
     assert _find_frame1_defect_check([glare_fail]) is glare_fail
 
@@ -567,6 +568,7 @@ def test_find_frame1_defect_check_catches_glare_hotspot_and_skips_temporal_contr
         status=CheckStatus.FAILED,
         hard=True,
         detail="Unrequested neon glare not glowing in Frame 1 erupts in Frame 3.",
+        present_in_frame1=False,
     )
     assert _find_frame1_defect_check([temporal_only]) is None
 
@@ -627,7 +629,6 @@ def test_continuity_handles_malformed_grayscale_rgba_float_and_stress_clips() ->
 def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
     import time
 
-    from mvdirector.generation.runner import _FRAME1_DEFECT_CLAUSE_RE
     from mvdirector.qc.video import (
         _LEGACY_BRIGHTENING_RE,
         _LEGACY_DARKENING_RE,
@@ -643,7 +644,6 @@ def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
         _LEGACY_BRIGHTENING_RE,
         _LEGACY_OPEN_MOUTH_RE,
         _LEGACY_OSCILLATION_RE,
-        _FRAME1_DEFECT_CLAUSE_RE,
     ):
         pat.search(hostile)
     assert time.perf_counter() - t0 < 0.25

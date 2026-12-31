@@ -63,6 +63,7 @@ from mvdirector.llm.base import CallTelemetry, collect_call_telemetry
 from mvdirector.models import (
     BASE_STATE,
     MAX_SIMULTANEOUS_MEMBERS,
+    TEMPORAL_DEFECT_TAGS,
     WIDE_ENSEMBLE_MIN_MEMBERS,
     WIDE_ENSEMBLE_STILL_SIZE,
     Analysis,
@@ -76,6 +77,7 @@ from mvdirector.models import (
     CheckStatus,
     ContinuityMode,
     ConversionLockReason,
+    DefectTag,
     Framing,
     ImageRole,
     Manifest,
@@ -148,6 +150,7 @@ from mvdirector.retry import (
     classify_video_lipsync_failure,
     detect_model_limit,
     evaluate_flf2v_static_pin,
+    is_advisory_check,
     is_camera_or_framing_drift_failure,
     is_complex_timing_or_prop_motion,
     is_escalation_chain_exhausted,
@@ -681,53 +684,14 @@ def _normalize_error_for_dedup(msg: str) -> str:
     return " ".join(cleaned.split())
 
 
-_PROP_CONFLICT_OR_DUP_RE = re.compile(
-    r"\b(?:"
-    r"(?:unrequested\s+)?duplicat(?:ion|ed)\s+of\s+(?:the\s+)?(?:singular\s+)?"
-    r"(?:hero|focal)\s+prop"
-    r"|duplicat(?:ed|ing)\s+(?:singular\s+)?(?:hero|focal)\s+prop"
-    r"|(?:second|two|extra|duplicate|duplicated|additional)\s+"
-    r"(?:[a-z]+(?:-[a-z]+)?\s+){0,4}"
-    r"(?:appear(?:s|ed)?|visible|present|instead\s+of\s+(?:a\s+|one\s+)?single|"
-    r"violating\s+the\s+(?:explicit\s+)?(?:exclusion|single))"
-    r"|(?:intact|upright|whole|unbroken)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,4}"
-    r"(?:occupies|appears?|is\s+(?:present|visible)|instead\s+of|contradicting|violating)"
-    r"|violating\s+the\s+(?:explicit\s+exclusion|requirement\s+for\s+(?:only|an?\s+empty))"
-    r")\b",
-    re.IGNORECASE,
-)
-_GENERIC_SINGULAR_PROP_FAILURE_RE = re.compile(
-    r"\b(?:singular\s+(?:hero|focal)\s+prop|single[-\s]+(?:prop|instance)\s+requirement)\b",
-    re.IGNORECASE,
-)
-_FRAME1_TEMPORAL_CONTRAST_RE = re.compile(
-    r"\b(?:"
-    r"between\s+frames?\s*1\b"
-    r"|after\s+frames?\s*1\b"
-    r"|from\s+frames?\s*1\s+to\b"
-    r"|(?:not|never|wasn't|was\s+not|absent)\s+"
-    r"(?:present\s+|visible\s+|glowing\s+|there\s+)?in\s+frames?\s*1\b"
-    r"|intact\s+in\s+frames?\s*1\b"
-    r"|contradicting\s+[^.;\n]{0,60}\bin\s+frames?\s*1\b"
-    r"|in\s+frames?\s*1\b[^.;\n]{0,45}\b(?:vanish(?:es|ed|ing)?|disappear(?:s|ed|ing)?|"
-    r"morph(?:s|ed|ing)?|shift(?:s|ed|ing)?|turn(?:s|ed|ing)?|crop(?:s|ped|ping)?|"
-    r"cut(?:s|ting)?|los(?:e|es|ing)|blur(?:s|red|ring)?)"
-    r")\b",
-    re.IGNORECASE,
-)
-_FRAME1_DEFECT_CLAUSE_RE = re.compile(
-    r"\b(?:"
-    r"(?:already\s+)?(?:visible|present|appears?|shown|baked)\s+(?:at|on|in)\s+"
-    r"(?:[^.;\n]{0,45}\b)?frames?\s*1\b"
-    r"|(?:extra|forbidden|unrequested|duplicate|duplicated|missing|malformed|wrong|spurious|"
-    r"blinding|blown[-\s]?out|overexposed|glare|hotspot|unstable|broken)\b"
-    r"[^.;\n]{0,60}\b(?:in|of|on)\s+frames?\s*1\b"
-    r"|(?:extra|forbidden|unrequested|duplicate|duplicated|visible|present|appears?|malformed|"
-    r"blinding|blown[-\s]?out|overexposed|glare|hotspot)\b"
-    r"[^.;\n]{0,60}\bframes?\s*1\s*(?:and|&|-|to)\s*2\b"
-    r")\b",
-    re.IGNORECASE,
-)
+_VISION_CHECK_NAMES = frozenset({"vision_spec", "vision_artifacts", "vision_character"})
+
+
+def _check_is_frame1_defect(check: CheckResult) -> bool:
+    """True when Vision QC explicitly marked this failure as baked into Frame 1."""
+    if check.present_in_frame1 is not None:
+        return check.present_in_frame1
+    return check.metrics.get("frame1_defect", 0.0) >= 0.5
 
 
 def _find_frame1_defect_check(failed_checks: Sequence[CheckResult]) -> CheckResult | None:
@@ -735,32 +699,9 @@ def _find_frame1_defect_check(failed_checks: Sequence[CheckResult]) -> CheckResu
     for check in failed_checks:
         if is_vision_unverified_check(check):
             continue
-        if (
-            check.hard
-            and check.name in ("vision_spec", "vision_artifacts", "vision_character")
-            and check.metrics.get("frame1_defect", 0.0) >= 0.5
-        ):
+        if check.hard and check.name in _VISION_CHECK_NAMES and _check_is_frame1_defect(check):
             return check
-    for check in failed_checks:
-        if is_vision_unverified_check(check):
-            continue
-        if not check.hard or check.name not in ("vision_spec", "vision_artifacts"):
-            continue
-        detail = (check.detail or "").strip()
-        if not detail:
-            continue
-        for clause in re.split(r"[.;\n]+", detail):
-            cleaned = clause.strip()
-            if not cleaned:
-                continue
-            if _FRAME1_TEMPORAL_CONTRAST_RE.search(cleaned):
-                continue
-            if _FRAME1_DEFECT_CLAUSE_RE.search(cleaned):
-                return check
     return None
-
-
-_VISION_CHECK_NAMES = frozenset({"vision_spec", "vision_artifacts", "vision_character"})
 
 
 def _is_approved_frame1_only_failure(shot: Shot, kind: AssetKind, attempt: Attempt) -> bool:
@@ -768,7 +709,7 @@ def _is_approved_frame1_only_failure(shot: Shot, kind: AssetKind, attempt: Attem
 
     Retrying a video model with new seeds, prompt rewrites, or profile escalations cannot erase
     static traits locked into an already-approved starting still. Rejects mixed failures that
-    also carry temporal contrast defects, direction-beat misses/reversals, or mechanical failures.
+    also carry non-Frame-1 vision issues, direction-beat misses/reversals, or mechanical failures.
     """
     if (
         kind is not AssetKind.VIDEO
@@ -790,22 +731,11 @@ def _is_approved_frame1_only_failure(shot: Shot, kind: AssetKind, attempt: Attem
             or check.metrics.get("beats_reversed", 0.0) >= 0.5
         ):
             return False
-        for clause in re.split(r"[.;\n]+", (check.detail or "").strip()):
-            cleaned = clause.strip()
-            if cleaned and _FRAME1_TEMPORAL_CONTRAST_RE.search(cleaned):
-                return False
-    has_explicit_flag = any(check.metrics.get("frame1_defect", 0.0) >= 0.5 for check in failed_hard)
-    if has_explicit_flag:
-        return True
-    # Without an explicit frame1_defect flag, require every non-empty detail clause across
-    # failed hard checks to match a static Frame-1 defect (never drop mixed temporal issues).
-    clauses = [
-        clause.strip()
-        for check in failed_hard
-        for clause in re.split(r"[.;\n]+", (check.detail or "").strip())
-        if clause.strip()
-    ]
-    return bool(clauses) and all(_FRAME1_DEFECT_CLAUSE_RE.search(c) is not None for c in clauses)
+        if not _check_is_frame1_defect(check):
+            return False
+        if any(tag in TEMPORAL_DEFECT_TAGS for tag in check.defect_tags):
+            return False
+    return True
 
 
 @dataclass
@@ -3009,25 +2939,21 @@ class ShotRunner:
             hits = 0
             for attempt in prior:
                 assert attempt.qc is not None
-                failed_details = [
-                    c.detail
+                prop_dup_checks = [
+                    c
                     for c in attempt.qc.failed_checks
-                    if c.name in ("vision_spec", "vision_artifacts")
-                    and not is_vision_unverified_check(c)
-                    and c.detail
+                    if not is_vision_unverified_check(c)
+                    and not is_advisory_check(c)
+                    and DefectTag.PROP_DUPLICATION in c.defect_tags
                 ]
-                if not failed_details:
+                if not prop_dup_checks:
                     continue
-                joined = "; ".join(failed_details)
-                if not _PROP_CONFLICT_OR_DUP_RE.search(joined):
-                    continue
-                mentions_prop = any(
+                joined = "; ".join(c.detail for c in prop_dup_checks if c.detail)
+                mentions_prop = bool(joined) and any(
                     re.search(rf"\b{re.escape(term)}(?:e?s)?\b", joined, re.IGNORECASE)
                     for term in match_terms
                 )
-                if mentions_prop or (
-                    single_prop and bool(_GENERIC_SINGULAR_PROP_FAILURE_RE.search(joined))
-                ):
+                if mentions_prop or single_prop:
                     hits += 1
             if hits >= 2:
                 suppressed.add(prop.id)

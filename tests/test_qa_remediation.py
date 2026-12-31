@@ -32,6 +32,7 @@ from mvdirector.models import (
     Character,
     CheckResult,
     CheckStatus,
+    DefectTag,
     Framing,
     Manifest,
     QCReport,
@@ -1057,48 +1058,58 @@ def test_video_only_generate_recovers_shots_wedged_in_pending_still_restart(
 
 
 @pytest.mark.parametrize(
-    ("failed_check", "detail", "fix_hint", "expected_category"),
+    ("failed_check", "detail", "fix_hint", "defect_tags", "expected_category"),
     [
         (
             "vision_spec",
             "Camera stayed at eye-level instead of the requested bird's-eye top-down angle.",
             "Lower angle is wrong; render true overhead zenith view.",
+            [DefectTag.CAMERA_ANGLE],
             "extreme_camera_angle",
         ),
         (
             "vision_artifacts",
             "Random garbled text and smeared watermark letters printed on wall sign.",
             "Remove unwanted text from background wall.",
+            [DefectTag.TEXT_ARTIFACT],
             "unwanted_micro_text",
         ),
         (
             "vision_spec",
             "Subject has back turned facing away from doorway instead of entering toward camera.",
             "Flip subject facing direction toward the doorway.",
+            [DefectTag.SPATIAL_ORIENTATION],
             "spatial_orientation",
         ),
         (
             "vision_artifacts",
             "Oversized pocket timepiece floating at gigantic implausible prop scale near corner.",
             "Scale focal prop down to natural handheld size.",
+            [DefectTag.PROP_GEOMETRY_SCALE],
             "fine_prop_geometry_scale",
         ),
         (
             "vision_artifacts",
             "Mirror reflection pose mismatches foreground arm position.",
             "Align reflection pose with foreground subject.",
+            [DefectTag.OPTICAL_REFLECTION],
             "optical_reflection",
         ),
         (
             "vision_spec",
             "Shows 4 people instead of exact two characters; extra background clone present.",
             "Keep cast parity strictly to the 2 characters.",
+            [DefectTag.SUBJECT_COUNT],
             "multi_constraint_count",
         ),
     ],
 )
 def test_classify_model_limit_failure_covers_all_categories_and_skips_transient(
-    failed_check: str, detail: str, fix_hint: str, expected_category: str
+    failed_check: str,
+    detail: str,
+    fix_hint: str,
+    defect_tags: list[DefectTag],
+    expected_category: str,
 ) -> None:
     from mvdirector.retry import classify_model_limit_failure
 
@@ -1113,6 +1124,7 @@ def test_classify_model_limit_failure_covers_all_categories_and_skips_transient(
                 hard=True,
                 detail=detail,
                 fix_hint=fix_hint,
+                defect_tags=defect_tags,
             )
         ],
     )
@@ -1218,6 +1230,7 @@ def test_shot_runner_stops_after_two_model_limit_failures_without_workarounds(
                             "Camera stayed at eye-level instead of true top-down bird's-eye angle."
                         ),
                         fix_hint="Render from overhead zenith camera elevation.",
+                        defect_tags=[DefectTag.CAMERA_ANGLE],
                     )
                 ],
             )

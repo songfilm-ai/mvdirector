@@ -24,6 +24,7 @@ from mvdirector.models import (
     CheckResult,
     CheckStatus,
     ContinuityMode,
+    DefectTag,
     Framing,
     Manifest,
     PropDesign,
@@ -492,6 +493,7 @@ def test_runner_auto_unbinds_prop_ref_after_repeated_duplication_or_conflict(
                     "Unrequested duplication of the singular hero prop: a second brass lantern "
                     "appears at the far edge of the bench."
                 ),
+                defect_tags=[DefectTag.PROP_DUPLICATION],
             )
         ],
     )
@@ -551,6 +553,7 @@ def test_retry_blocks_in_place_repair_on_plain_studio_background_failure() -> No
                             "Plain off-white studio background instead of the rainy train platform "
                             "at dusk."
                         ),
+                        defect_tags=[DefectTag.STUDIO_BACKDROP],
                     )
                 ],
             ),
@@ -601,7 +604,12 @@ def test_vision_verdict_and_vision_checks_record_frame1_defect_only_for_video(
 
 
 def test_find_frame1_defect_check_distinguishes_frame1_vs_temporal_contrast() -> None:
-    def _fail(detail: str, metrics: dict[str, float] | None = None) -> list[CheckResult]:
+    def _fail(
+        detail: str,
+        metrics: dict[str, float] | None = None,
+        *,
+        present_in_frame1: bool | None = None,
+    ) -> list[CheckResult]:
         return [
             CheckResult(
                 name="vision_spec",
@@ -610,28 +618,41 @@ def test_find_frame1_defect_check_distinguishes_frame1_vs_temporal_contrast() ->
                 score=0.25,
                 detail=detail,
                 metrics=metrics or {},
+                present_in_frame1=present_in_frame1,
             )
         ]
 
-    # Positive cases: structured metric or clear Frame-1 defect statements.
+    # Positive cases: structured present_in_frame1 flag or legacy frame1_defect metric.
     assert _find_frame1_defect_check(_fail("Generic failure", {"frame1_defect": 1.0})) is not None
     assert (
         _find_frame1_defect_check(
             _fail(
                 "Extra empty crystal cup visible at the right edge of Frame 1, violating the "
-                "explicit exclusion.; Severe motion blur in Frame 2."
+                "explicit exclusion.; Severe motion blur in Frame 2.",
+                present_in_frame1=True,
             )
         )
         is not None
     )
     assert (
         _find_frame1_defect_check(
-            _fail("Forbidden duplicate prop is visible on the table in Frames 1 and 2.")
+            _fail(
+                "Forbidden duplicate prop is visible on the table in Frames 1 and 2.",
+                present_in_frame1=True,
+            )
         )
         is not None
     )
 
-    # Negative boundaries: temporal contrasts referencing Frame 1 as the *good* baseline.
+    # Explicit present_in_frame1=False overrides legacy metric or prose wording.
+    assert (
+        _find_frame1_defect_check(
+            _fail("Defect in Frame 1.", {"frame1_defect": 1.0}, present_in_frame1=False)
+        )
+        is None
+    )
+
+    # Negative boundaries: temporal contrasts referencing Frame 1 without present_in_frame1=True.
     for temporal_detail in (
         "The muted horn placed on the piano lid in frame 1 vanishes in frames 2 and 3.",
         "Abrupt scene cut or severe temporal discontinuity after frame 1, losing the room.",

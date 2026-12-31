@@ -760,6 +760,44 @@
           },
           "title": "Metrics",
           "type": "object"
+        },
+        "repair_scope": {
+          "anyOf": [
+            {
+              "enum": [
+                "localized_inpaint",
+                "structural_regenerate"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Structured retry routing scope: localized_inpaint vs structural_regenerate.",
+          "title": "Repair Scope"
+        },
+        "defect_tags": {
+          "description": "Closed defect taxonomy emitted by Vision QC or deterministic checks.",
+          "items": {
+            "$ref": "#/$defs/DefectTag"
+          },
+          "title": "Defect Tags",
+          "type": "array"
+        },
+        "present_in_frame1": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True when a video failure is already baked into Frame 1 (starting still).",
+          "title": "Present In Frame1"
         }
       },
       "required": [
@@ -786,6 +824,31 @@
         "continue"
       ],
       "title": "ContinuityMode",
+      "type": "string"
+    },
+    "DefectTag": {
+      "description": "Closed defect taxonomy emitted by Vision QC and deterministic checks.",
+      "enum": [
+        "camera_angle",
+        "framing",
+        "spatial_orientation",
+        "silhouette_polarity",
+        "studio_backdrop",
+        "wardrobe_mismatch",
+        "subject_count",
+        "background_drift",
+        "prop_duplication",
+        "prop_geometry_scale",
+        "plate_mismatch",
+        "camera_drift",
+        "anatomy_hand",
+        "pose_mismatch",
+        "lipsync_tracking",
+        "text_artifact",
+        "optical_reflection",
+        "duration_motion"
+      ],
+      "title": "DefectTag",
       "type": "string"
     },
     "DraftGridSheet": {

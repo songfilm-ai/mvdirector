@@ -27,6 +27,7 @@ from mvdirector.models import (
     Character,
     CheckResult,
     CheckStatus,
+    DefectTag,
     FaceVisibilityMode,
     Framing,
     Manifest,
@@ -364,6 +365,7 @@ def test_compiled_attempt_frame1_somber_gate_and_prop_unbind_consistency(
                 hard=True,
                 score=0.35,
                 detail="Duplication of singular hero prop: second Leather Ledger appears.",
+                defect_tags=[DefectTag.PROP_DUPLICATION],
             )
         ],
     )

@@ -38,6 +38,7 @@ from mvdirector.models import (
     CameraMove,
     CheckResult,
     CheckStatus,
+    DefectTag,
     Framing,
     Manifest,
     MotionFacts,
@@ -255,14 +256,25 @@ def test_static_pin_per_song_cap_and_retry_override_modality() -> None:
 
 def test_camera_drift_detector_distinguishes_drift_from_missed_move() -> None:
     def _qc(
-        detail: str, metrics: dict[str, float] | None = None, *, name: str = "vision_spec"
+        detail: str,
+        metrics: dict[str, float] | None = None,
+        *,
+        name: str = "vision_spec",
+        defect_tags: list[DefectTag] | None = None,
     ) -> QCReport:
         chk = CheckResult(
-            name=name, status=CheckStatus.FAILED, hard=True, detail=detail, metrics=metrics or {}
+            name=name,
+            status=CheckStatus.FAILED,
+            hard=True,
+            detail=detail,
+            metrics=metrics or {},
+            defect_tags=defect_tags or [],
         )
         return QCReport(passed=False, score=0.35, checks=[chk])
 
-    assert is_camera_or_framing_drift_failure(_qc("Unintended camera zoom-in and framing drift."))
+    assert is_camera_or_framing_drift_failure(
+        _qc("Unintended camera zoom-in and framing drift.", defect_tags=[DefectTag.CAMERA_DRIFT])
+    )
     assert is_camera_or_framing_drift_failure(_qc("drift", name="camera_stability"))
     assert is_camera_or_framing_drift_failure(_qc("drift", name="framing_drift"))
     assert not is_camera_or_framing_drift_failure(
@@ -271,7 +283,9 @@ def test_camera_drift_detector_distinguishes_drift_from_missed_move() -> None:
     assert not is_camera_or_framing_drift_failure(
         _qc("Camera stayed static despite pan instruction.")
     )
-    assert not is_camera_or_framing_drift_failure(_qc("camera drift", {"vision_unverified": 1.0}))
+    assert not is_camera_or_framing_drift_failure(
+        _qc("camera drift", {"vision_unverified": 1.0}, defect_tags=[DefectTag.CAMERA_DRIFT])
+    )
 
 
 def test_runner_e2e_flf2v_static_pin_on_drift_and_guardrails(
@@ -338,6 +352,7 @@ def test_runner_e2e_flf2v_static_pin_on_drift_and_guardrails(
                     status=CheckStatus.FAILED,
                     hard=True,
                     detail="Unintended camera drift.",
+                    defect_tags=[DefectTag.CAMERA_DRIFT],
                 )
                 return QCReport(passed=False, score=0.35, checks=[chk])
             return QCReport(passed=True, score=0.95)

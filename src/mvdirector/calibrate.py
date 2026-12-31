@@ -73,6 +73,8 @@ _IGNORED_METRICS = {
     "beats_missed",
     "beats_reversed",
     "structural_defect",
+    "conditioning_defect",
+    "background_drift",
     "frame1_defect",
     "cross_shot_outliers",
     "hand_crops_checked",

@@ -1676,6 +1676,65 @@ class CheckStatus(str, Enum):
     SKIPPED = "skipped"
 
 
+class DefectTag(str, Enum):
+    """Closed defect taxonomy emitted by Vision QC and deterministic checks."""
+
+    CAMERA_ANGLE = "camera_angle"
+    FRAMING = "framing"
+    SPATIAL_ORIENTATION = "spatial_orientation"
+    SILHOUETTE_POLARITY = "silhouette_polarity"
+    STUDIO_BACKDROP = "studio_backdrop"
+    WARDROBE_MISMATCH = "wardrobe_mismatch"
+    SUBJECT_COUNT = "subject_count"
+    BACKGROUND_DRIFT = "background_drift"
+    PROP_DUPLICATION = "prop_duplication"
+    PROP_GEOMETRY_SCALE = "prop_geometry_scale"
+    PLATE_MISMATCH = "plate_mismatch"
+    CAMERA_DRIFT = "camera_drift"
+    ANATOMY_HAND = "anatomy_hand"
+    POSE_MISMATCH = "pose_mismatch"
+    LIPSYNC_TRACKING = "lipsync_tracking"
+    TEXT_ARTIFACT = "text_artifact"
+    OPTICAL_REFLECTION = "optical_reflection"
+    DURATION_MOTION = "duration_motion"
+
+
+RepairScope = Literal["localized_inpaint", "structural_regenerate"]
+
+STRUCTURAL_DEFECT_TAGS: frozenset[DefectTag] = frozenset(
+    {
+        DefectTag.CAMERA_ANGLE,
+        DefectTag.FRAMING,
+        DefectTag.SPATIAL_ORIENTATION,
+        DefectTag.SILHOUETTE_POLARITY,
+        DefectTag.STUDIO_BACKDROP,
+        DefectTag.WARDROBE_MISMATCH,
+        DefectTag.SUBJECT_COUNT,
+        DefectTag.PLATE_MISMATCH,
+        DefectTag.OPTICAL_REFLECTION,
+        DefectTag.POSE_MISMATCH,
+    }
+)
+
+CONDITIONING_DEFECT_TAGS: frozenset[DefectTag] = frozenset(
+    {
+        DefectTag.PROP_DUPLICATION,
+        DefectTag.PLATE_MISMATCH,
+        DefectTag.CAMERA_DRIFT,
+        DefectTag.BACKGROUND_DRIFT,
+    }
+)
+
+TEMPORAL_DEFECT_TAGS: frozenset[DefectTag] = frozenset(
+    {
+        DefectTag.BACKGROUND_DRIFT,
+        DefectTag.CAMERA_DRIFT,
+        DefectTag.LIPSYNC_TRACKING,
+        DefectTag.DURATION_MOTION,
+    }
+)
+
+
 class CheckResult(StrictModel):
     name: str
     status: CheckStatus
@@ -1689,6 +1748,18 @@ class CheckResult(StrictModel):
         default=None, description="Advice fed into the next attempt's prompt."
     )
     metrics: dict[str, float] = Field(default_factory=dict)
+    repair_scope: RepairScope | None = Field(
+        default=None,
+        description="Structured retry routing scope: localized_inpaint vs structural_regenerate.",
+    )
+    defect_tags: list[DefectTag] = Field(
+        default_factory=list,
+        description="Closed defect taxonomy emitted by Vision QC or deterministic checks.",
+    )
+    present_in_frame1: bool | None = Field(
+        default=None,
+        description="True when a video failure is already baked into Frame 1 (starting still).",
+    )
 
 
 class QCReport(StrictModel):
