@@ -338,6 +338,20 @@ def test_profile_temporal_max_coverage_take_sec_hydrates_and_caps_takes(tmp_path
     assert len(cov_override) == 2
     assert all(s.duration <= 4.0 + 1e-6 for s in cov_override)
 
+    # Partial ProfileEntryConfig.temporal (e.g. native_fps set, cap unset) still hydrates cap.
+    from mvdirector.config import ProfileEntryConfig
+
+    cfg_partial = ProjectConfig(title="Partial Temporal Hydration")
+    cfg_partial.comfy.workflows["i2v"] = "generic_video.bindings.json"
+    cfg_partial.profiles["i2v"] = ProfileEntryConfig(
+        workflow="generic_video.bindings.json",
+        temporal=TemporalSpec(native_fps=16),
+    )
+    hydrated_partial = hydrate_workflow_profile_capabilities(cfg_partial, tmp_path)
+    assert hydrated_partial.profiles["i2v"].temporal is not None
+    assert hydrated_partial.profiles["i2v"].temporal.native_fps == 16
+    assert _resolve_profile_coverage_take_cap(hydrated_partial) == pytest.approx(3.25)
+
 
 def test_coverage_take_handles_stay_within_take_cap_on_hard_cuts_and_keep_dissolve_handles() -> (
     None

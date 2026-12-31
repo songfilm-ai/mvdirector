@@ -20,7 +20,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Literal
 
-from mvdirector.comfy.profiles import ProfileMetadata, ResolvedProfile
+from mvdirector.comfy.profiles import ProfileMetadata, ResolvedProfile, _merge_submodel
 from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
 from mvdirector.config import (
     PolicyConfig,
@@ -261,14 +261,23 @@ def hydrate_workflow_profile_capabilities(
     changed = False
 
     for pid, entry in list(updated_profiles.items()):
-        if entry.capabilities is not None and entry.temporal is not None:
+        caps_missing = entry.capabilities is None
+        temporal_needs_hydrate = (
+            entry.temporal is None or "max_coverage_take_sec" not in entry.temporal.model_fields_set
+        )
+        if not caps_missing and not temporal_needs_hydrate:
             continue
         caps, temporal = _load_binding_profile_fields(entry.workflow)
         updates: dict[str, Any] = {}
-        if entry.capabilities is None and caps is not None:
+        if caps_missing and caps is not None:
             updates["capabilities"] = caps
-        if entry.temporal is None and temporal is not None:
-            updates["temporal"] = temporal
+        if temporal is not None:
+            if entry.temporal is None:
+                updates["temporal"] = temporal
+            else:
+                merged_temporal = _merge_submodel(temporal, entry.temporal)
+                if merged_temporal != entry.temporal:
+                    updates["temporal"] = merged_temporal
         if updates:
             updated_profiles[pid] = entry.model_copy(update=updates)
             changed = True

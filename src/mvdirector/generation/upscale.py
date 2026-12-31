@@ -760,19 +760,35 @@ def upscale_videos(
         if used_window is not None and used_window.segments:
             try:
                 for seg in used_window.segments:
-                    seg_src = media.with_window(
-                        source,
-                        project.path(_TRIM_CACHE_DIR),
-                        seg.start_frame,
-                        seg.frames,
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ComfyCancelledError("Upscale cancelled.")
+                    seg_dur = seg.frames / used_window.source_fps
+                    seg_chunks = (
+                        min(seg.frames, math.ceil(seg_dur / max_chunk_seconds))
+                        if (max_chunk_seconds is not None and seg_dur > max_chunk_seconds)
+                        else 1
                     )
-                    segmented_inputs.append(
-                        (
-                            seg_src,
-                            seg.start_frame / used_window.source_fps,
-                            seg.frames / used_window.source_fps,
+                    base_f, rem_f = divmod(seg.frames, seg_chunks)
+                    frame_off = 0
+                    for sub_i in range(seg_chunks):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise ComfyCancelledError("Upscale cancelled.")
+                        sub_frames = base_f + (1 if sub_i < rem_f else 0)
+                        sub_start_frame = seg.start_frame + frame_off
+                        seg_src = media.with_window(
+                            source,
+                            project.path(_TRIM_CACHE_DIR),
+                            sub_start_frame,
+                            sub_frames,
                         )
-                    )
+                        segmented_inputs.append(
+                            (
+                                seg_src,
+                                sub_start_frame / used_window.source_fps,
+                                sub_frames / used_window.source_fps,
+                            )
+                        )
+                        frame_off += sub_frames
             except MediaToolError as exc:
                 log.warning(
                     "%s: could not trim %d disjoint upscale segment(s) (%s); upscaling full clip",
@@ -841,59 +857,27 @@ def upscale_videos(
                 tmp = Path(tmp_dir)
                 chunk_specs: list[tuple[int, Path, Path, Path | None]] = []
                 if segmented_inputs:
-                    spec_idx = 0
-                    for seg_src, seg_audio_start, seg_dur in segmented_inputs:
+                    for spec_idx, (seg_src, seg_audio_start, seg_dur) in enumerate(
+                        segmented_inputs
+                    ):
                         if cancel_event is not None and cancel_event.is_set():
                             raise ComfyCancelledError("Upscale cancelled.")
                         if abort.is_set():
                             return
-                        seg_chunks = (
-                            math.ceil(seg_dur / max_chunk_seconds)
-                            if (max_chunk_seconds is not None and seg_dur > max_chunk_seconds)
-                            else 1
-                        )
-                        if seg_chunks <= 1:
-                            chunk_out = tmp / f"chunk_{spec_idx:03d}_out.mp4"
-                            chunk_audio: Path | None = None
-                            if (
-                                audio_slice_path is not None
-                                and audio_slice_dur > seg_audio_start + 0.05
-                            ):
-                                chunk_audio = tmp / f"chunk_{spec_idx:03d}_audio.wav"
-                                media.slice_audio(
-                                    audio_slice_path,
-                                    chunk_audio,
-                                    seg_audio_start,
-                                    min(audio_slice_dur, seg_audio_start + seg_dur),
-                                )
-                            chunk_specs.append((spec_idx, seg_src, chunk_out, chunk_audio))
-                            spec_idx += 1
-                        else:
-                            sub_dur = seg_dur / seg_chunks
-                            for sub_i in range(seg_chunks):
-                                if cancel_event is not None and cancel_event.is_set():
-                                    raise ComfyCancelledError("Upscale cancelled.")
-                                if abort.is_set():
-                                    return
-                                sub_start = sub_i * sub_dur
-                                chunk_in = tmp / f"chunk_{spec_idx:03d}_in.mp4"
-                                chunk_out = tmp / f"chunk_{spec_idx:03d}_out.mp4"
-                                _split_chunk(seg_src, chunk_in, sub_start, sub_dur, src_fps)
-                                chunk_audio = None
-                                aud_start = seg_audio_start + sub_start
-                                if (
-                                    audio_slice_path is not None
-                                    and audio_slice_dur > aud_start + 0.05
-                                ):
-                                    chunk_audio = tmp / f"chunk_{spec_idx:03d}_audio.wav"
-                                    media.slice_audio(
-                                        audio_slice_path,
-                                        chunk_audio,
-                                        aud_start,
-                                        min(audio_slice_dur, aud_start + sub_dur),
-                                    )
-                                chunk_specs.append((spec_idx, chunk_in, chunk_out, chunk_audio))
-                                spec_idx += 1
+                        chunk_out = tmp / f"chunk_{spec_idx:03d}_out.mp4"
+                        chunk_audio: Path | None = None
+                        if (
+                            audio_slice_path is not None
+                            and audio_slice_dur > seg_audio_start + 0.05
+                        ):
+                            chunk_audio = tmp / f"chunk_{spec_idx:03d}_audio.wav"
+                            media.slice_audio(
+                                audio_slice_path,
+                                chunk_audio,
+                                seg_audio_start,
+                                min(audio_slice_dur, seg_audio_start + seg_dur),
+                            )
+                        chunk_specs.append((spec_idx, seg_src, chunk_out, chunk_audio))
                     n_chunks = len(chunk_specs)
                 else:
                     assert chunk_info is not None and max_chunk_seconds is not None
@@ -996,8 +980,12 @@ def upscale_videos(
 
                 out_info = _probe_info(upscaled_chunks[0]) if upscaled_chunks else None
                 concat_fps = (
-                    out_info.fps
-                    if (out_info is not None and out_info.fps is not None and out_info.fps > 0)
+                    float(out_info.fps)
+                    if (
+                        out_info is not None
+                        and out_info.fps is not None
+                        and _is_sane_fps(out_info.fps)
+                    )
                     else float(job.source_fps)
                 )
                 _concat_upscaled_chunks(

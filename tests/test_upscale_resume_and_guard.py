@@ -2347,3 +2347,164 @@ def test_qa_cross_fps_16fps_disjoint_segments_and_200_shot_coverage_stress(
             assert len(s.coverage_cut_times) <= 32
         elif s.type is ShotType.LIPSYNC:
             assert s.coverage_group is None
+
+
+@needs_ffmpeg
+def test_chunked_disjoint_segments_conserve_exact_frame_count_and_insane_fps_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chunking a long disjoint segment preserves exact frame counts (zero dest_frame drift)."""
+    import numpy as np
+
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.models import (
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        VisualBible,
+    )
+    from mvdirector.project import Project
+
+    root = tmp_path / "proj_chunked_disjoint"
+    cfg = ProjectConfig(
+        title="Chunked Disjoint Segment",
+        video=VideoConfig(width=128, height=128, fps=24, transition="cut"),
+    )
+    cfg.upscale.trim_handles = True
+    cfg.upscale.trim_margin_frames = 0
+    cfg.upscale.max_chunk_seconds = 1.5
+    proj = Project(root, cfg)
+    (root / "workflows").mkdir(parents=True, exist_ok=True)
+    write_upscale_workflow(proj)
+    cfg.comfy.workflows["upscale"] = "upscale.bindings.json"
+    tpl = load_templates(proj, ["upscale"])["upscale"]
+
+    # 16fps 200f clip; seg0 = 97f (6.0625s -> 5 chunks under 1.5s), gap = 47f, seg1 = 24f.
+    # Timestamp-based _split_chunk previously drifted +2f on seg0 and shifted seg1 out of sync.
+    vid_rel = "assets/videos/s001_v01.mp4"
+    raw_src = proj.path(vid_rel)
+    _make_encoded_counter_clip(raw_src, fps=16, num_frames=200, base_rgb=(60, 140, 210))
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=12.5,
+        num_frames=200,
+        type=ShotType.BROLL,
+        section="Chorus",
+        setting="Stage",
+        intensity=0.85,
+        audio_slice=AudioSlice(path="assets/audio/s001.wav", start=0.0, end=12.5, head_handle=0.0),
+        video=AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            attempts_allowed=2,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="s001",
+                    path=vid_rel,
+                    qc=QCReport(passed=True, score=0.9),
+                )
+            ],
+        ),
+        review=Review(decision=ReviewDecision.APPROVED),
+    )
+    manifest = Manifest(
+        title="Chunked Disjoint Segment",
+        duration=12.5,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=[shot],
+    )
+    proj.save_manifest(manifest)
+
+    # Spans on 16fps clip: [0..97) (~144 timeline frames @ 24fps) and [144..168) (9.0s, 36f).
+    disjoint_win = assemble._window_from_frame_spans(
+        [(0.0, False, 144), (9.0, False, 36)],
+        fps=24,
+        source_fps=16.0,
+        clip_frames=200,
+        margin_frames=0,
+        allow_disjoint=True,
+    )
+    assert disjoint_win is not None and len(disjoint_win.segments) == 2
+    assert disjoint_win.segments[0].frames == 97
+
+    uploaded_counts: list[int] = []
+    last_uploaded: list[Path] = []
+
+    class _ChunkEchoClient(_SerialStubClient):
+        def upload(self, path: Path) -> str:
+            p = Path(path)
+            last_uploaded.append(p)
+            uploaded_counts.append(media.probe(p).nb_frames or 0)
+            return super().upload(p)
+
+        def run(self, graph: dict[str, Any], output: Any, destination: Path) -> Path:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(last_uploaded[-1].read_bytes())
+            return destination
+
+    monkeypatch.setattr(upscale, "plan_upscale_windows", lambda *a, **kw: {"s001": disjoint_win})
+    # Also verify an insane probed chunk FPS (> _MAX_SANE_FPS) falls back cleanly to job.source_fps.
+    real_probe_info = upscale._probe_info
+
+    def _corrupt_chunk_probe(path: Path) -> media.MediaInfo | None:
+        info = real_probe_info(path)
+        if info is not None and path.name.startswith("chunk_") and path.name.endswith("_out.mp4"):
+            return media.MediaInfo(
+                duration=info.duration,
+                width=info.width,
+                height=info.height,
+                fps=1000.0,
+                has_audio=info.has_audio,
+                nb_frames=info.nb_frames,
+            )
+        return info
+
+    monkeypatch.setattr(upscale, "_probe_info", _corrupt_chunk_probe)
+    upscale.upscale_videos(
+        proj,
+        manifest,
+        _ChunkEchoClient(_Probe(), b""),  # type: ignore[arg-type]
+        tpl,
+        width=128,
+        height=128,
+        max_concurrency=1,
+    )
+
+    assert len(uploaded_counts) > 2
+    assert sum(uploaded_counts) == disjoint_win.frames
+    up_path = proj.path(manifest.shots[0].video.upscaled_path)
+    assert media.probe(up_path).nb_frames == disjoint_win.frames
+
+    # Segment 1 must remain frame-exact (zero shift from chunked segment 0).
+    raw_p1 = assemble.ClipPlan(
+        shot_id="s001_seg1", frames=36, source=raw_src, is_video=True, head_handle=9.0
+    )
+    up_p1 = assemble._apply_upscaled_window_to_plan(
+        raw_p1, up_path, disjoint_win, assemble.Fraction(24, 1)
+    )
+    assert up_p1.source == up_path
+    r_out = root / "raw_seg1.mp4"
+    u_out = root / "up_seg1.mp4"
+    media.run(assemble.clip_command(raw_p1, r_out, 128, 128, 24))
+    media.run(assemble.clip_command(up_p1, u_out, 128, 128, 24))
+    f_raw = _decode_rgb_frames(r_out)
+    f_up = _decode_rgb_frames(u_out)
+    assert len(f_raw) == len(f_up) == 36
+    mad = float(np.abs(f_raw.astype(np.int16) - f_up.astype(np.int16)).mean(axis=(1, 2, 3)).max())
+    assert mad < 2.5, f"Chunked disjoint segment 1 drifted out of sync: max_mad={mad:.2f}"
