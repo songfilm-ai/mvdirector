@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.18.0] - 2026-12-31
+
+Minor release: multi-take coverage takes get model-aware length caps and stay on one visual setup per group, and coverage takes are always sliced to their used frames before video super-resolution (SF-110).
+
+### Added
+
+- **`TemporalSpec.max_coverage_take_sec`** (#318, SF-110): an optional, model-agnostic profile field. The router hydrates it with the rest of `temporal`, and the planner uses it as the coverage take cap when `video.multi_take_max_seconds` is unset.
+- **`UpscaleWindow.segments` / `UpscaleSegment`** (#318): disjoint source-frame slices packed into one upscaled clip. Segments are validated as ordered, non-overlapping and packed; `schemas/manifest.schema.json` is updated.
+
+### Changed
+
+- **Coverage planning** (#318):
+  - Handles are budgeted inside the take cap on hard-cut sides, while non-cut entry and exit transitions keep full handles. Takes never exceed the cap or overflow fixed-duration tiers.
+  - Long rapid bursts are split asymmetrically, and `coverage_cut_times` stay readable (at least 0.75 s apart, at most 32).
+  - Every take in a `coverage_group` shares one `visual_setup` and `setting`, in planning and in assembly intercutting.
+- **Slice before VSR** (#318): coverage takes and intercut shots are always sliced to their used frame ranges before upscaling, even with `upscale.trim_handles: false`.
+  - Each slice is upscaled separately, so temporal VSR never crosses a jump seam.
+  - A take with zero used frames makes no VSR calls.
+  - Upscaled chunks rejoin through a frame-exact FFmpeg `concat` filter (`format=yuv420p,setsar=1,setpts=N/(fps*TB)`) instead of the concat demuxer, and the frame rate is range-checked.
+  - Segmented upscales drop source audio; assembly muxes the mix.
+
+### Fixed
+
+- **Concat seams** (#318): the concat-demuxer path could duplicate a frame at a seam when 16 fps sources were upscaled to 24 fps.
+- **Synthetic companion setups** (#318): split companion shots outside any `coverage_group` (such as `s002_pc`) again get a resolved `visual_setup` instead of an empty one.
+
+### Compatibility
+
+- `video.multi_take_coverage` stays opt-in (default `false`), so projects that don't enable it plan and assemble as before.
+- The new fields are optional: older manifests and profiles load unchanged, and an empty `segments` list means a single contiguous window.
+
 ## [2.17.0] - 2026-12-31
 
 Minor release: vocal delivery is now measured from audio, and Vision QC reports a typed defect taxonomy instead of prose that downstream code re-parsed with regexes (SF-113, SF-114).
