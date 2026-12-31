@@ -1936,10 +1936,12 @@ def direct_manifest_shots(
         )
     if config.video.multi_take_coverage:
         before_cov = len(manifest.shots)
+        profile_take_cap = _resolve_profile_coverage_take_cap(config)
         manifest.shots = coverage_mod.apply_multi_take_coverage(
             manifest.shots,
             config.video,
             analysis=analysis,
+            profile_take_cap=profile_take_cap,
         )
         if len(manifest.shots) != before_cov:
             log.info(
@@ -4085,6 +4087,26 @@ def _infer_character_wardrobe_from_prompt(
         if hit:
             matched_states.append(w.id)
     return matched_states[0] if len(matched_states) == 1 else None
+
+
+def _resolve_profile_coverage_take_cap(config: ProjectConfig) -> float | None:
+    """Resolve optional ``temporal.max_coverage_take_sec`` from the active non-lipsync profile."""
+    if not config.profiles:
+        return None
+    candidates: list[str] = ["i2v", "broll_video"]
+    raw_i2v = str((config.comfy.workflows or {}).get("i2v") or "").strip()
+    if raw_i2v:
+        stem = raw_i2v.removesuffix(".bindings.json").removesuffix(".json")
+        if stem and stem not in candidates:
+            candidates.insert(0, stem)
+    for key in candidates:
+        entry = config.profiles.get(key)
+        if entry is None or entry.temporal is None:
+            continue
+        cap = entry.temporal.max_coverage_take_sec
+        if cap is not None and not isinstance(cap, bool) and math.isfinite(cap) and cap > 0.0:
+            return float(cap)
+    return None
 
 
 def resolve_planned_video_capabilities(
@@ -13449,21 +13471,32 @@ def _apply_doc2_guards(
         if shot.id not in directed_synthetic:
             shot.visual_setup = _resolve_initial_setup(shot, creative, bible, duration)
 
-    # Inherit resolved visual_setup from the parent sibling for split coverage-group companions
-    # (in _direct_shots, creative.visual_setup is applied here rather than inside _apply_creative).
-    if directed_synthetic:
-        group_setup: dict[str, str] = {}
-        for s in manifest.shots:
-            grp = (s.coverage_group or "").strip()
-            if grp and s.id not in directed_synthetic and s.visual_setup.strip():
-                group_setup[grp] = s.visual_setup.strip()
-        for s in manifest.shots:
-            if s.id in directed_synthetic:
-                grp = (s.coverage_group or "").strip()
-                if grp and grp in group_setup:
-                    s.visual_setup = group_setup[grp]
-                elif not s.visual_setup.strip():
-                    s.visual_setup = _resolve_initial_setup(s, None, bible, duration)
+    # Keep all takes in the same coverage_group locked to one shared visual setup & setting
+    # so assembly intercutting never splits A/B/C coverage takes across mismatched locations.
+    group_anchor_setup: dict[str, str] = {}
+    group_anchor_setting: dict[str, str] = {}
+    for s in manifest.shots:
+        grp = (s.coverage_group or "").strip()
+        if not grp:
+            continue
+        if (
+            grp not in group_anchor_setup
+            and s.id not in directed_synthetic
+            and s.visual_setup.strip()
+        ):
+            group_anchor_setup[grp] = s.visual_setup.strip()
+        if grp not in group_anchor_setting and s.id not in directed_synthetic and s.setting.strip():
+            group_anchor_setting[grp] = s.setting.strip()
+    for s in manifest.shots:
+        grp = (s.coverage_group or "").strip()
+        if not grp:
+            continue
+        if grp in group_anchor_setup:
+            s.visual_setup = group_anchor_setup[grp]
+        elif s.id in directed_synthetic and not s.visual_setup.strip():
+            s.visual_setup = _resolve_initial_setup(s, None, bible, duration)
+        if grp in group_anchor_setting:
+            s.setting = group_anchor_setting[grp]
 
     # 2. Setup A-E <= 45s early-burn rationing guard
     promote_tail: Shot | None = None

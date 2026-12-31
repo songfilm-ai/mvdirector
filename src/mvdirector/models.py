@@ -2660,11 +2660,28 @@ class Attempt(StrictModel):
         return data
 
 
+class UpscaleSegment(StrictModel):
+    """One contiguous source-frame slice packed into a pre-sliced upscaled clip."""
+
+    start_frame: int = Field(ge=0, description="Zero-based first source frame kept.")
+    frames: int = Field(ge=1, description="Number of consecutive source frames kept.")
+    dest_frame: int = Field(
+        ge=0, description="Zero-based first frame offset inside the upscaled clip."
+    )
+
+    @field_validator("start_frame", "frames", "dest_frame", mode="before")
+    @classmethod
+    def _reject_bool_segment_number(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("UpscaleSegment numeric fields do not accept booleans.")
+        return value
+
+
 class UpscaleWindow(StrictModel):
     """Source-frame window trimmed from a clip before upscaling."""
 
     start_frame: int = Field(ge=0, description="Zero-based first source frame kept.")
-    frames: int = Field(ge=1, description="Number of consecutive source frames kept.")
+    frames: int = Field(ge=1, description="Number of source frames kept in the upscaled clip.")
     margin_head: int = Field(
         default=0, ge=0, description="Safety frames kept before the played in-point."
     )
@@ -2673,6 +2690,14 @@ class UpscaleWindow(StrictModel):
     )
     source_fps: float = Field(
         gt=0.0, allow_inf_nan=False, description="Source clip frame rate when trimmed."
+    )
+    segments: list[UpscaleSegment] = Field(
+        default_factory=list,
+        max_length=32,
+        description=(
+            "Optional disjoint source-frame slices packed sequentially into the upscaled clip "
+            "when skipping unused interior frames; empty for a single contiguous window."
+        ),
     )
 
     @field_validator(
@@ -2683,6 +2708,35 @@ class UpscaleWindow(StrictModel):
         if isinstance(value, bool):
             raise ValueError("UpscaleWindow numeric fields do not accept booleans.")
         return value
+
+    @model_validator(mode="after")
+    def _check_segments_layout(self) -> UpscaleWindow:
+        if not self.segments:
+            return self
+        expected_dest = 0
+        prev_end = -1
+        for seg in self.segments:
+            if seg.start_frame < prev_end:
+                raise ValueError(
+                    "UpscaleWindow.segments must be strictly ordered and non-overlapping."
+                )
+            if seg.dest_frame != expected_dest:
+                raise ValueError(
+                    f"UpscaleWindow.segments dest_frame mismatch: expected {expected_dest}, "
+                    f"got {seg.dest_frame}."
+                )
+            prev_end = seg.start_frame + seg.frames
+            expected_dest += seg.frames
+        if self.start_frame != self.segments[0].start_frame:
+            raise ValueError(
+                "UpscaleWindow.start_frame must match segments[0].start_frame when segments exist."
+            )
+        if self.frames != expected_dest:
+            raise ValueError(
+                f"UpscaleWindow.frames ({self.frames}) must equal total segment frames "
+                f"({expected_dest})."
+            )
+        return self
 
 
 class ModelLimitInfo(StrictModel):

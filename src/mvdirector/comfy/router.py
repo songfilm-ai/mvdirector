@@ -214,10 +214,10 @@ def hydrate_workflow_profile_capabilities(
     except (OSError, ValueError):
         return config
 
-    def _load_binding_capabilities(raw_ref: str) -> Any:
+    def _load_binding_profile_fields(raw_ref: str) -> tuple[Any, Any]:
         ref = (raw_ref or "").strip()
         if not ref or "\x00" in ref or any(ord(ch) < 32 for ch in ref) or "\\" in ref:
-            return None
+            return (None, None)
         try:
             candidate = wf_dir / ref
             if ref in config.comfy.workflows and not candidate.is_file():
@@ -228,42 +228,61 @@ def hydrate_workflow_profile_capabilities(
                     or any(ord(ch) < 32 for ch in mapped)
                     or "\\" in mapped
                 ):
-                    return None
+                    return (None, None)
                 candidate = wf_dir / mapped
             if candidate.is_symlink():
-                return None
+                return (None, None)
             resolved = candidate.resolve(strict=False)
             resolved.relative_to(wf_dir)
             if not resolved.is_file() or resolved.stat().st_size > _MAX_BINDING_JSON_BYTES:
-                return None
+                return (None, None)
         except (OSError, ValueError):
-            return None
+            return (None, None)
         try:
             bindings = WorkflowBindings.model_validate_json(resolved.read_text(encoding="utf-8"))
         except Exception as exc:
             log.debug("Skipping capability hydration for %s: %s", resolved.name, exc)
-            return None
-        if bindings.profile is None or bindings.profile.capabilities is None:
-            return None
-        return bindings.profile.capabilities.model_copy(deep=True)
+            return (None, None)
+        if bindings.profile is None:
+            return (None, None)
+        caps = (
+            bindings.profile.capabilities.model_copy(deep=True)
+            if bindings.profile.capabilities is not None
+            else None
+        )
+        temporal = (
+            bindings.profile.temporal.model_copy(deep=True)
+            if "temporal" in bindings.profile.model_fields_set
+            else None
+        )
+        return (caps, temporal)
 
     updated_profiles: dict[str, ProfileEntryConfig] = dict(config.profiles)
     changed = False
 
     for pid, entry in list(updated_profiles.items()):
-        if entry.capabilities is not None:
+        if entry.capabilities is not None and entry.temporal is not None:
             continue
-        caps = _load_binding_capabilities(entry.workflow)
-        if caps is not None:
-            updated_profiles[pid] = entry.model_copy(update={"capabilities": caps})
+        caps, temporal = _load_binding_profile_fields(entry.workflow)
+        updates: dict[str, Any] = {}
+        if entry.capabilities is None and caps is not None:
+            updates["capabilities"] = caps
+        if entry.temporal is None and temporal is not None:
+            updates["temporal"] = temporal
+        if updates:
+            updated_profiles[pid] = entry.model_copy(update=updates)
             changed = True
 
     for slot, wf_name in config.comfy.workflows.items():
         if slot in updated_profiles:
             continue
-        caps = _load_binding_capabilities(wf_name)
-        if caps is not None:
-            updated_profiles[slot] = ProfileEntryConfig(workflow=wf_name, capabilities=caps)
+        caps, temporal = _load_binding_profile_fields(wf_name)
+        if caps is not None or temporal is not None:
+            updated_profiles[slot] = ProfileEntryConfig(
+                workflow=wf_name,
+                capabilities=caps,
+                temporal=temporal,
+            )
             changed = True
 
     if not changed:

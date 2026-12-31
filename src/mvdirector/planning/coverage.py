@@ -50,6 +50,8 @@ _COVERAGE_FRAMING_CYCLE: tuple[Framing, ...] = (
 _MIN_BURST_SHOTS = 3
 # Minimum readable slice duration when preserving interior cut timestamps.
 _MIN_SLICE_SECONDS = 0.75
+# Maximum interior cut timestamps stored on Shot.coverage_cut_times (schema limit).
+_MAX_COVERAGE_CUT_TIMES = 32
 
 
 def _is_high_energy_burst_shot(shot: Shot, *, min_intensity: float) -> bool:
@@ -90,6 +92,49 @@ def _is_burst_eligible(
     return _is_high_energy_burst_shot(shot, min_intensity=min_intensity)
 
 
+def _select_interior_cuts(
+    burst: Sequence[Shot], burst_start: float, burst_end: float
+) -> list[float]:
+    """Select readable, schema-bounded interior cut timestamps (>= _MIN_SLICE_SECONDS apart)."""
+    cuts: list[float] = []
+    last_t = burst_start
+    for shot in burst[:-1]:
+        cut_t = round(shot.end, 4)
+        if (
+            cut_t - last_t >= _MIN_SLICE_SECONDS - 1e-6
+            and burst_end - cut_t >= _MIN_SLICE_SECONDS - 1e-6
+        ):
+            cuts.append(cut_t)
+            last_t = cut_t
+            if len(cuts) >= _MAX_COVERAGE_CUT_TIMES:
+                break
+    return cuts
+
+
+def _coverage_take_handles(
+    *,
+    t_start: float,
+    t_end: float,
+    effective_cap: float,
+    handle_seconds: float,
+    song_duration: float,
+    needs_head_transition: bool,
+    needs_tail_transition: bool,
+) -> tuple[float, float]:
+    """Budget head/tail handles inside ``effective_cap`` on hard cuts so takes never exceed cap."""
+    base = max(0.0, float(handle_seconds))
+    max_head = min(base, max(0.0, t_start))
+    max_tail = min(base, max(0.0, song_duration - t_end)) if song_duration > 0.0 else base
+    req_head = max_head if needs_head_transition else 0.0
+    req_tail = max_tail if needs_tail_transition else 0.0
+    t_dur = max(0.0, t_end - t_start)
+    spare = max(0.0, effective_cap - t_dur - req_head - req_tail)
+    extra_tail = 0.0 if needs_tail_transition else min(max_tail, spare)
+    spare = max(0.0, spare - extra_tail)
+    extra_head = 0.0 if needs_head_transition else min(max_head, spare)
+    return (round(req_head + extra_head, 3), round(req_tail + extra_tail, 3))
+
+
 def _consolidate_burst(
     burst: Sequence[Shot],
     *,
@@ -98,6 +143,7 @@ def _consolidate_burst(
     video_cfg: VideoConfig,
     fps_rate: Fraction,
     song_duration: float,
+    next_transition: str | None = None,
 ) -> list[Shot]:
     """Consolidate a rapid-cut burst into 2-3 A/B/C coverage takes covering the exact same span."""
     burst_start = burst[0].start
@@ -119,33 +165,43 @@ def _consolidate_burst(
     if total_dur / take_count > effective_cap + 1e-6:
         mid = len(burst) // 2
         if mid >= _MIN_BURST_SHOTS and (len(burst) - mid) >= _MIN_BURST_SHOTS:
+            split_idx = mid
+        else:
+            # Find the longest prefix (>= _MIN_BURST_SHOTS) fitting within 3 * effective_cap.
+            split_idx = 0
+            for cand in range(len(burst) - 1, _MIN_BURST_SHOTS - 1, -1):
+                if burst[cand - 1].end - burst_start <= 3.0 * effective_cap + 1e-6:
+                    split_idx = cand
+                    break
+        if split_idx >= _MIN_BURST_SHOTS:
             left = _consolidate_burst(
-                burst[:mid],
+                burst[:split_idx],
                 group_id=f"{group_id}a",
                 take_cap=effective_cap,
                 video_cfg=video_cfg,
                 fps_rate=fps_rate,
                 song_duration=song_duration,
+                next_transition=burst[split_idx].transition_in,
             )
-            right = _consolidate_burst(
-                burst[mid:],
-                group_id=f"{group_id}b",
-                take_cap=effective_cap,
-                video_cfg=video_cfg,
-                fps_rate=fps_rate,
-                song_duration=song_duration,
+            right = (
+                _consolidate_burst(
+                    burst[split_idx:],
+                    group_id=f"{group_id}b",
+                    take_cap=effective_cap,
+                    video_cfg=video_cfg,
+                    fps_rate=fps_rate,
+                    song_duration=song_duration,
+                    next_transition=next_transition,
+                )
+                if (len(burst) - split_idx) >= _MIN_BURST_SHOTS
+                else list(burst[split_idx:])
             )
             return [*left, *right]
         # Otherwise keep shots intact rather than violating the model take-length cap.
         return list(burst)
 
     # Preserve exact interior beat-locked cut points from the original rapid-cut burst.
-    interior_cuts = [
-        round(s.end, 4)
-        for s in burst[:-1]
-        if s.end - burst_start >= _MIN_SLICE_SECONDS - 1e-6
-        and burst_end - s.end >= _MIN_SLICE_SECONDS - 1e-6
-    ]
+    interior_cuts = _select_interior_cuts(burst, burst_start, burst_end)
 
     # Partition [burst_start, burst_end] into `take_count` equal-ish takes whose boundaries
     # sum identically to total_dur and each stay <= effective_cap.
@@ -153,6 +209,10 @@ def _consolidate_burst(
     for k in range(1, take_count):
         take_edges.append(round(burst_start + (total_dur * k) / take_count, 4))
     take_edges.append(burst_end)
+
+    default_trans = video_cfg.transition
+    enter_trans = burst[0].transition_in or default_trans
+    exit_trans = next_transition or default_trans
 
     fps_f = float(fps_rate)
     takes: list[Shot] = []
@@ -164,8 +224,15 @@ def _consolidate_burst(
         t_end = take_edges[k + 1]
         t_dur = max(0.05, t_end - t_start)
 
-        head_h = min(video_cfg.handle_seconds, max(0.0, t_start))
-        tail_h = min(video_cfg.handle_seconds, max(0.0, song_duration - t_end))
+        head_h, tail_h = _coverage_take_handles(
+            t_start=t_start,
+            t_end=t_end,
+            effective_cap=effective_cap,
+            handle_seconds=video_cfg.handle_seconds,
+            song_duration=song_duration,
+            needs_head_transition=(k == 0 and enter_trans != "cut"),
+            needs_tail_transition=(k == take_count - 1 and exit_trans != "cut"),
+        )
         slice_start = max(0.0, t_start - head_h)
         slice_end = min(song_duration, t_end + tail_h) if song_duration > 0.0 else (t_end + tail_h)
         num_frames = frames_for(
@@ -214,6 +281,7 @@ def _consolidate_burst(
             "num_frames": max(num_frames, int(round(t_dur * fps_f))),
             "camera_angle": angle,
             "continuity": ContinuityMode.CUT,
+            "transition_in": burst[0].transition_in if k == 0 else "cut",
             "intensity": round(min(1.0, max(0.0, mean_intensity)), 4),
             "lyrics": " / ".join(span_lyrics) if span_lyrics else rep.lyrics,
             "characters": chars or list(rep.characters),
@@ -235,6 +303,7 @@ def apply_multi_take_coverage(
     *,
     analysis: Analysis | None = None,
     fps_rate: int | Fraction | None = None,
+    profile_take_cap: float | None = None,
 ) -> list[Shot]:
     """Consolidate rapid-cut high-energy bursts into 2-3 shared A/B/C coverage takes.
 
@@ -249,11 +318,17 @@ def apply_multi_take_coverage(
     solo_floor = max(burst_threshold, float(video_cfg.multi_take_solo_floor_seconds))
     max_clip = float(video_cfg.max_clip_seconds)
     raw_take_cap = video_cfg.multi_take_max_seconds
-    take_cap = (
-        min(float(raw_take_cap), max_clip)
-        if raw_take_cap is not None and math.isfinite(float(raw_take_cap))
-        else max_clip
-    )
+    if raw_take_cap is not None and math.isfinite(float(raw_take_cap)):
+        take_cap = min(float(raw_take_cap), max_clip)
+    elif (
+        profile_take_cap is not None
+        and not isinstance(profile_take_cap, bool)
+        and math.isfinite(float(profile_take_cap))
+        and float(profile_take_cap) > 0.0
+    ):
+        take_cap = min(float(profile_take_cap), max_clip)
+    else:
+        take_cap = max_clip
     if take_cap <= 0.0:
         return list(shots)
 
@@ -276,7 +351,7 @@ def apply_multi_take_coverage(
     group_counter = 0
     changed = False
 
-    def _flush_burst() -> None:
+    def _flush_burst(following_transition: str | None = None) -> None:
         nonlocal burst_section, burst_setting, group_counter, changed
         if not burst:
             return
@@ -289,6 +364,7 @@ def apply_multi_take_coverage(
                 video_cfg=video_cfg,
                 fps_rate=rate,
                 song_duration=song_duration,
+                next_transition=following_transition,
             )
             if len(consolidated) != len(burst):
                 changed = True
@@ -315,15 +391,15 @@ def apply_multi_take_coverage(
             sec = (shot.section or "").strip().casefold()
             setting = (shot.setting or "").strip().casefold()
             if burst and (sec != burst_section or setting != burst_setting):
-                _flush_burst()
+                _flush_burst(shot.transition_in)
             if not burst:
                 burst_section = sec
                 burst_setting = setting
             burst.append(shot)
         else:
-            _flush_burst()
+            _flush_burst(shot.transition_in)
             out.append(shot)
-    _flush_burst()
+    _flush_burst(None)
 
     if not changed:
         return list(shots)
