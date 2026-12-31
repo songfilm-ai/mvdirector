@@ -16,6 +16,7 @@ import logging
 import math
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
@@ -36,7 +37,14 @@ from mvdirector.config import (
 )
 from mvdirector.dotenv import merged_project_environ
 from mvdirector.errors import ConfigError
-from mvdirector.models import BOTH_VOICES, Analysis, TrackProfile, VideoStyle, VocalMode
+from mvdirector.models import (
+    BOTH_VOICES,
+    Analysis,
+    TrackProfile,
+    VideoStyle,
+    VocalMode,
+    merge_time_spans,
+)
 from mvdirector.project import Project
 from mvdirector.store import atomic_write
 
@@ -51,6 +59,8 @@ _RAP_BURST_LONG_SECONDS = 12.0
 _DROP_CONTRAST_MIN = 0.35
 _DROP_PEAK_INTENSITY = 0.80
 _DROP_MAX_VOCAL_SHARE = 0.15
+_EXTREME_VOCAL_MIN_SHARE = 0.35
+_EXTREME_VOCAL_MIN_SECONDS = 1.5
 
 _NEGATIVE_CLAUSE_RE = re.compile(
     # "no vocals" stays (it marks an instrumental); "no vocal chops" is a real exclusion.
@@ -724,11 +734,60 @@ _DROP_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _DROP_SECTION_RE = re.compile(r"\b(?:drop|bass drop|beat drop|vocal chops?)\b", re.IGNORECASE)
-_EXTREME_VOCAL_RE = re.compile(
-    r"\b(?:scream(?:ed|ing|s)?|growl(?:ed|ing|s)?|metalcore|death metal|harsh vocals?|"
-    r"distorted vocals?|vocoder|robotic vocals?|whispered)\b",
+# Zero-dictionary clause-scoped vocal delivery fallback (used only when vocal stem DSP is
+# unavailable, plus unambiguous vocal-FX cues like vocoder that periodic HNR cannot see).
+_STYLE_CLAUSE_SPLIT_RE = re.compile(
+    r"[,;\n|&+]+|(?<!\d)\.(?:\s+|$)|\u2014|\s+[\u2013-]\s+|"
+    r"\s+(?:(?:with|over|under|underneath|behind|beneath|against|plus|while)\b|"
+    r"(?:feat|ft)(?:\.|\b))\s+",
     re.IGNORECASE,
 )
+_COORDINATOR_SPLIT_RE = re.compile(r"\s+(?:and|/)\s+", re.IGNORECASE)
+_TRAILING_DELIVERY_MODIFIER_RE = re.compile(
+    r"\b(?:scream(?:ed|ing|s)?|growl(?:ed|ing|s)?|harsh|distorted|shriek(?:ed|ing|s)?|"
+    r"whisper(?:ed|ing|y|s)?|robotic)\s*$",
+    re.IGNORECASE,
+)
+_SECTION_SUBTAG_SPLIT_RE = re.compile(r"[:,|\u2013\u2014]+|\s+-\s+")
+_VOCAL_HEAD_RE = re.compile(
+    r"\b(?:vocal(?:s|ist|ists)?|sing(?:er|ers|ing|s)?|sung)\b|(?<!-)\bvoices?\b",
+    re.IGNORECASE,
+)
+_UNAMBIGUOUS_HARSH_VOCAL_RE = re.compile(
+    r"\b(?:metalcore|deathcore|death\s+metal|black\s+metal|screamo|"
+    r"death\s+growl(?:s|ing|ed)?|fry\s+scream(?:s|ing|ed)?|"
+    r"false[- ]cord\s+scream(?:s|ing|ed)?|guttural)\b",
+    re.IGNORECASE,
+)
+_HARSH_MODIFIER_RE = re.compile(
+    r"\b(?:scream(?:ed|ing|s)?|growl(?:ed|ing|s)?|harsh|distorted|shriek(?:ed|ing|s)?)\b",
+    re.IGNORECASE,
+)
+_WHISPER_MODIFIER_RE = re.compile(r"\bwhisper(?:ed|ing|y|s)?\b", re.IGNORECASE)
+_UNAMBIGUOUS_FX_VOCAL_RE = re.compile(r"\bvocoder\b", re.IGNORECASE)
+_FX_MODIFIER_RE = re.compile(r"\brobotic\b", re.IGNORECASE)
+_SECTION_HEAD_WORDS = r"(?:intro|verse|pre[- ]?chorus|chorus|bridge|outro|hook|breakdown)"
+_SECTION_BOUNDARY_SUFFIX = r"(?:\s*$|\s+(?:with|into|over|under|before|after|then)\b)"
+_HARSH_SECTION_PHRASE_RE = re.compile(
+    rf"\b(?:scream(?:ed|ing)|growl(?:ed|ing)|harsh|distorted|shriek(?:ed|ing))\s+"
+    rf"{_SECTION_HEAD_WORDS}{_SECTION_BOUNDARY_SUFFIX}",
+    re.IGNORECASE,
+)
+_WHISPER_SECTION_PHRASE_RE = re.compile(
+    rf"\bwhisper(?:ed|ing|y)\s+{_SECTION_HEAD_WORDS}{_SECTION_BOUNDARY_SUFFIX}",
+    re.IGNORECASE,
+)
+_STANDALONE_HARSH_SUBTAG_RE = re.compile(
+    r"^(?:(?:almost|half|softly|barely|partly|raw|heavily|lightly)\s+)*"
+    r"(?:scream(?:ed|ing)|growl(?:ed|ing)|harsh|distorted|shriek(?:ed|ing))$",
+    re.IGNORECASE,
+)
+_STANDALONE_WHISPER_SUBTAG_RE = re.compile(
+    r"^(?:(?:almost|half|softly|barely|partly|lightly|faintly)\s+)*whisper(?:ed|ing|y)$",
+    re.IGNORECASE,
+)
+_INSTRUMENTAL_TAG_PREFIX_RE = re.compile(r"^\s*instrumental\b", re.IGNORECASE)
+_SOLO_TAG_WORD_RE = re.compile(r"\bsolo\b", re.IGNORECASE)
 _WALTZ_OR_34_RE = re.compile(r"(?:\b3/4\b|\bwaltz\b)", re.IGNORECASE)
 _METER_68_RE = re.compile(r"\b6/8\b")
 _METER_54_RE = re.compile(r"\b5/4\b")
@@ -1158,6 +1217,156 @@ def _measure_intensity_and_drops(analysis: Analysis | None) -> tuple[float | Non
     return contrast, has_drops
 
 
+def _measure_acoustic_vocal_delivery(
+    analysis: Analysis | None,
+) -> tuple[bool, bool, bool, bool, str | None]:
+    """Return ``(has_vocal_audio, harsh, whispered, combined_aperiodic, reason)`` from DSP."""
+    if analysis is None or analysis.stem_autopsy is None:
+        return False, False, False, False, None
+    report = analysis.stem_autopsy
+    stem_vocals = report.stem_active_spans.get("vocals") or []
+    has_vocal_events = any(e.stem == "vocals" for e in report.events)
+    if not stem_vocals and not has_vocal_events:
+        # Without measured vocal stem activity (e.g. full-mix analysis with zero-filled vocals),
+        # defer to the text fallback; truly instrumental tracks already short-circuit upstream.
+        return False, False, False, False, None
+
+    harsh_spans, whisper_spans = report.aperiodic_vocal_spans()
+    vocal_basis = merge_time_spans(
+        [*(stem_vocals or analysis.vocal_windows), *harsh_spans, *whisper_spans]
+    )
+    total_vocal_sec = sum(sp.duration for sp in vocal_basis)
+    if total_vocal_sec <= 0.0:
+        return False, False, False, False, None
+
+    harsh_sec = sum(sp.duration for sp in harsh_spans)
+    whisper_sec = sum(sp.duration for sp in whisper_spans)
+    aperiodic_sec = sum(sp.duration for sp in merge_time_spans([*harsh_spans, *whisper_spans]))
+
+    harsh_share = harsh_sec / total_vocal_sec
+    whisper_share = whisper_sec / total_vocal_sec
+    aperiodic_share = aperiodic_sec / total_vocal_sec
+
+    is_harsh = harsh_sec >= _EXTREME_VOCAL_MIN_SECONDS and harsh_share >= _EXTREME_VOCAL_MIN_SHARE
+    is_whisper = (
+        whisper_sec >= _EXTREME_VOCAL_MIN_SECONDS and whisper_share >= _EXTREME_VOCAL_MIN_SHARE
+    )
+    is_combined = (
+        aperiodic_sec >= _EXTREME_VOCAL_MIN_SECONDS and aperiodic_share >= _EXTREME_VOCAL_MIN_SHARE
+    )
+
+    reason: str | None = None
+    if is_harsh and is_whisper:
+        reason = (
+            f"measured harsh ({harsh_share:.0%}) and whispered ({whisper_share:.0%}) "
+            "vocal delivery on vocal stem"
+        )
+    elif is_harsh:
+        reason = f"measured harsh / screamed vocal delivery ({harsh_share:.0%} of vocal audio)"
+    elif is_whisper:
+        reason = f"measured whispered / breathy vocal delivery ({whisper_share:.0%} of vocal audio)"
+    elif is_combined:
+        reason = (
+            f"measured aperiodic vocal delivery ({aperiodic_share:.0%} harsh/whispered combined)"
+        )
+    return True, is_harsh, is_whisper, is_combined, reason
+
+
+def _collapse_whitespace(text: str) -> str:
+    """Collapse whitespace runs to single spaces per line, keeping newlines, in linear time.
+
+    The clause/coordinator split patterns use ``\\s+X\\s+`` alternations, which backtrack
+    quadratically over long whitespace runs (a pasted ``style.md`` with 50k spaces took minutes).
+    """
+    return "\n".join(" ".join(line.split()) for line in text.split("\n"))
+
+
+def _split_style_clauses(text: str) -> list[str]:
+    """Split style prose into subject-scoped clauses without breaking coordinated vocal modifiers.
+
+    Splits on punctuation, prepositions (``with``, ``over``, ``under``, ...), and ``and`` / `` / ``
+    unless they directly coordinate vocal delivery modifiers (e.g. ``whispered and breathy vocals``
+    and ``whispered / breathy vocals`` stay intact, while ``growling synth bass and clean female
+    vocals`` and ``growling synth bass / clean female vocals`` split cleanly).
+    """
+    clauses: list[str] = []
+    for chunk in _STYLE_CLAUSE_SPLIT_RE.split(_collapse_whitespace(text)):
+        stripped = chunk.strip()
+        if not stripped:
+            continue
+        parts = _COORDINATOR_SPLIT_RE.split(stripped)
+        buf = parts[0].strip()
+        for nxt in parts[1:]:
+            nxt_clean = nxt.strip()
+            if not nxt_clean:
+                continue
+            if _TRAILING_DELIVERY_MODIFIER_RE.search(buf):
+                buf = f"{buf} and {nxt_clean}"
+            else:
+                if buf:
+                    clauses.append(buf)
+                buf = nxt_clean
+        if buf:
+            clauses.append(buf)
+    return clauses
+
+
+def _detect_text_vocal_delivery(
+    pos_style: str, section_tags: Sequence[str]
+) -> tuple[bool, bool, bool]:
+    """Return ``(harsh, whispered, fx_processed)`` via clause-scoped vocal-head matching."""
+    harsh = False
+    whispered = False
+    fx_processed = False
+
+    for clause in _split_style_clauses(pos_style):
+        has_vocal_head = bool(_VOCAL_HEAD_RE.search(clause))
+        if _UNAMBIGUOUS_HARSH_VOCAL_RE.search(clause) or (
+            _HARSH_MODIFIER_RE.search(clause)
+            and (has_vocal_head or _HARSH_SECTION_PHRASE_RE.search(clause))
+        ):
+            harsh = True
+        if _WHISPER_MODIFIER_RE.search(clause) and (
+            has_vocal_head or _WHISPER_SECTION_PHRASE_RE.search(clause)
+        ):
+            whispered = True
+        if _UNAMBIGUOUS_FX_VOCAL_RE.search(clause) or (
+            has_vocal_head and _FX_MODIFIER_RE.search(clause)
+        ):
+            fx_processed = True
+
+    for raw_tag in section_tags:
+        tag = _collapse_whitespace(raw_tag).strip()
+        if not tag or _INSTRUMENTAL_TAG_PREFIX_RE.match(tag):
+            continue
+        if _SOLO_TAG_WORD_RE.search(tag) and not _VOCAL_HEAD_RE.search(tag):
+            continue
+        for raw_sub in _SECTION_SUBTAG_SPLIT_RE.split(tag):
+            sub = raw_sub.strip()
+            if not sub:
+                continue
+            has_vocal_head = bool(_VOCAL_HEAD_RE.search(sub))
+            coord_parts = [p.strip() for p in _COORDINATOR_SPLIT_RE.split(sub) if p.strip()]
+            standalone_harsh = bool(_STANDALONE_HARSH_SUBTAG_RE.match(sub)) or any(
+                _STANDALONE_HARSH_SUBTAG_RE.match(p) for p in coord_parts
+            )
+            standalone_whisper = bool(_STANDALONE_WHISPER_SUBTAG_RE.match(sub)) or any(
+                _STANDALONE_WHISPER_SUBTAG_RE.match(p) for p in coord_parts
+            )
+            if _UNAMBIGUOUS_HARSH_VOCAL_RE.search(sub) or (
+                _HARSH_MODIFIER_RE.search(sub) and (has_vocal_head or standalone_harsh)
+            ):
+                harsh = True
+            if _WHISPER_MODIFIER_RE.search(sub) and (has_vocal_head or standalone_whisper):
+                whispered = True
+            if _UNAMBIGUOUS_FX_VOCAL_RE.search(sub) or (
+                has_vocal_head and _FX_MODIFIER_RE.search(sub)
+            ):
+                fx_processed = True
+
+    return harsh, whispered, fx_processed
+
+
 _VISUAL_SECTION_RE = re.compile(
     r"(?im)^\s*(?:\*{0,2})visual\s+(?:direction|context|brief|notes?)(?:\*{0,2})\s*:(?:\*{0,2})"
 )
@@ -1519,9 +1728,37 @@ def profile_track(
     elif acoustic_drops:
         reasons.append("high-intensity non-vocal drop bars detected in mix dynamics")
 
-    extreme_vocals = bool(_EXTREME_VOCAL_RE.search(combined_cues))
-    if extreme_vocals:
-        reasons.append("whispered, screamed, or heavily processed vocal cues")
+    harsh_vocals = False
+    whispered_vocals = False
+    extreme_vocals = False
+    if vocal_mode != "instrumental":
+        inline_cue_tags = lyrics_mod.extract_inline_cue_tags(lyrics_text)
+        text_harsh, text_whisper, text_fx = _detect_text_vocal_delivery(
+            pos_style, [*section_tags, *inline_cue_tags]
+        )
+        has_vocal_audio, audio_harsh, audio_whisper, audio_combined, audio_reason = (
+            _measure_acoustic_vocal_delivery(analysis)
+        )
+        if has_vocal_audio:
+            harsh_vocals = audio_harsh
+            whispered_vocals = audio_whisper
+            extreme_vocals = audio_harsh or audio_whisper or audio_combined or text_fx
+            if audio_reason:
+                reasons.append(audio_reason)
+            if text_fx:
+                reasons.append("vocoder / robotic vocal processing cues")
+        else:
+            harsh_vocals = text_harsh
+            whispered_vocals = text_whisper
+            extreme_vocals = text_harsh or text_whisper or text_fx
+            if harsh_vocals and whispered_vocals:
+                reasons.append("harsh / screamed and whispered vocal cues")
+            elif harsh_vocals:
+                reasons.append("harsh / screamed vocal cues")
+            elif whispered_vocals:
+                reasons.append("whispered vocal cues")
+            elif text_fx:
+                reasons.append("vocoder / robotic vocal processing cues")
 
     beats_hint: int | None = None
     non_4_4 = False
@@ -1553,6 +1790,8 @@ def profile_track(
         rap_or_fast_vocal=rap_or_fast,
         drop_or_chop_heavy=drop_or_chop,
         extreme_vocals=extreme_vocals,
+        harsh_vocals=harsh_vocals,
+        whispered_vocals=whispered_vocals,
         non_4_4_or_free_time=non_4_4,
         beats_per_bar_hint=beats_hint,
         syllables_per_second=syllable_rate,
@@ -2114,6 +2353,10 @@ def render_tune_report(
         traits.append("rap/fast-vocal")
     if profile.drop_or_chop_heavy:
         traits.append("drop/chop-heavy")
+    if profile.harsh_vocals:
+        traits.append("harsh-vocals")
+    if profile.whispered_vocals:
+        traits.append("whispered-vocals")
     if profile.extreme_vocals:
         traits.append("extreme-vocals")
     if profile.non_4_4_or_free_time:

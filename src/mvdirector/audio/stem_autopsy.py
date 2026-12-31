@@ -36,8 +36,11 @@ from scipy import ndimage, signal
 from mvdirector.audio import stem_pack as stem_pack_mod
 from mvdirector.errors import MediaToolError
 from mvdirector.models import (
+    BELT_DELIVERY_CUE,
     CANONICAL_STEMS,
+    HARSH_DELIVERY_CUE,
     STEM_AUTOPSY_LAYER_MAP,
+    WHISPER_DELIVERY_CUE,
     BlindGutProfile,
     FatigueZone,
     StemAutopsyEvent,
@@ -1474,82 +1477,169 @@ def _analyze_vocals(
                 )
                 break
 
-    # 2. vocal_delivery_regime (whisper/breathy vs full-voice belt)
-    active_voiced_f0 = f0[voiced_mask & (f0 >= 65.0) & (f0 <= 700.0)]
+    # 2. vocal_delivery_regime (whisper/breathy vs harsh/screamed vs full-voice belt)
+    # Classify on local 0.50s windows strictly over active frames (never averaging -180 dBFS
+    # silent gaps or blending seamless whisper/scream -> clean chorus transitions), then group
+    # adjacent same-regime windows >= 0.65s.
+    active_voiced_f0 = f0[active_mask & voiced_mask & (f0 >= 65.0) & (f0 <= 700.0)]
     median_active_rms_db = float(np.median(rms_db[active_mask])) if np.any(active_mask) else -30.0
-    for s0, s1 in _contiguous_runs(active_mask, max_gap=20):
-        dur_s = (s1 - s0) * hop_sec
-        if dur_s < 0.65:
-            continue
-        t_start = float(times[s0])
-        t_end = float(times[s1 - 1] + frame_sec)
-        in_ov = _in_override_zone(t_start, t_end, override_zones)
-        mean_hnr = float(np.mean(hnr[s0:s1]))
-        mean_tilt = float(np.mean(spectral_tilt_db[s0:s1]))
-        mean_rms_db = float(np.mean(rms_db[s0:s1]))
-        rel_rms_db = mean_rms_db - median_active_rms_db
-        v_frac = float(np.mean(voiced_mask[s0:s1]))
-        span_f0 = f0[s0:s1][voiced_mask[s0:s1]]
+    win_frames = max(1, int(round(0.50 / hop_sec)))
+    min_tail_frames = max(1, win_frames // 2)
+    whisper_rms_ceiling = -14.0
+    harsh_hnr_max = 4.0
+    harsh_voiced_max = 0.45
+    harsh_rms_floor = -14.0
+
+    def _window_stats(
+        w0: int, w1: int
+    ) -> tuple[float, float, float, float, float, float, float] | None:
+        w_act = active_mask[w0:w1]
+        if not np.any(w_act):
+            return None
+        act_rms = rms[w0:w1][w_act]
+        lin_rms = float(np.sqrt(np.mean(act_rms * act_rms)))
+        w_rms_db = float(_to_dbfs(np.array([lin_rms], dtype=np.float64))[0])
+        w_rel_rms_db = w_rms_db - median_active_rms_db
+        w_hnr = float(np.mean(hnr[w0:w1][w_act]))
+        w_tilt = float(np.mean(spectral_tilt_db[w0:w1][w_act]))
+        w_v_frac = float(np.mean(voiced_mask[w0:w1][w_act]))
+        span_f0 = f0[w0:w1][w_act & voiced_mask[w0:w1]]
         med_f0 = float(np.median(span_f0)) if span_f0.size else 0.0
         f0_pct = (
             float(np.mean(active_voiced_f0 <= med_f0) * 100.0)
             if active_voiced_f0.size and med_f0 > 0.0
             else 50.0
         )
+        return w_hnr, w_tilt, w_rms_db, w_rel_rms_db, w_v_frac, med_f0, f0_pct
 
-        hnr_whisper_max = 4.5 if in_ov else 4.0
-        whisper_rms_ceiling = -14.0
-        belt_rms_floor = -23.0 if in_ov else -20.0
-        belt_f0_floor = 270.0 if in_ov else 310.0
+    for s0, s1 in _contiguous_runs(active_mask, max_gap=20):
+        dur_s = (s1 - s0) * hop_sec
+        if dur_s < 0.65:
+            continue
 
-        if (
-            mean_hnr < hnr_whisper_max
-            and mean_tilt < 0.0
-            and mean_rms_db < whisper_rms_ceiling
-            and rel_rms_db <= 2.0
-        ):
-            events.append(
-                {
-                    "stem": "vocals",
-                    "type": "vocal_delivery_regime",
-                    "audio_start_sec": t_start,
-                    "audio_end_sec": t_end,
-                    "confidence": 0.85,
-                    "priority": "medium",
-                    "metrics": {
-                        "hnr_db": round(mean_hnr, 3),
-                        "spectral_tilt_db": round(mean_tilt, 3),
-                        "rms_rel_median_db": round(rel_rms_db, 3),
-                        "f0_percentile": round(f0_pct, 2),
-                    },
-                    "director_cue": "intimate_macro_shallow_dof",
-                    "editorial_lock": False,
-                }
+        chunks: list[tuple[int, int]] = []
+        pos = s0
+        while pos < s1:
+            end_pos = min(s1, pos + win_frames)
+            if s1 - end_pos < min_tail_frames:
+                end_pos = s1
+            chunks.append((pos, end_pos))
+            pos = end_pos
+
+        labeled: list[tuple[int, int, str | None]] = []
+        for c0, c1 in chunks:
+            stats = _window_stats(c0, c1)
+            if stats is None:
+                labeled.append((c0, c1, None))
+                continue
+            c_hnr, c_tilt, c_rms_db, c_rel_rms_db, c_v_frac, c_med_f0, c_f0_pct = stats
+            c_in_ov = _in_override_zone(
+                float(times[c0]), float(times[c1 - 1] + frame_sec), override_zones
             )
-        elif (
-            mean_hnr >= 8.0
-            and v_frac >= 0.60
-            and mean_rms_db >= belt_rms_floor
-            and (med_f0 >= belt_f0_floor or (f0_pct >= 70.0 and rel_rms_db >= 2.0))
-        ):
-            events.append(
-                {
-                    "stem": "vocals",
-                    "type": "vocal_delivery_regime",
-                    "audio_start_sec": t_start,
-                    "audio_end_sec": t_end,
-                    "confidence": 0.88,
-                    "priority": "high",
-                    "metrics": {
-                        "hnr_db": round(mean_hnr, 3),
-                        "spectral_tilt_db": round(mean_tilt, 3),
-                        "rms_rel_median_db": round(rel_rms_db, 3),
-                        "f0_percentile": round(f0_pct, 2),
-                    },
-                    "director_cue": "hero_belt_hold_or_slow_pullback",
-                    "editorial_lock": False,
-                }
-            )
+            hnr_whisper_max = 4.5 if c_in_ov else 4.0
+            belt_rms_floor = -23.0 if c_in_ov else -20.0
+            belt_f0_floor = 270.0 if c_in_ov else 310.0
+
+            cue: str | None = None
+            if (
+                c_hnr < hnr_whisper_max
+                and c_tilt < 0.0
+                and c_rms_db < whisper_rms_ceiling
+                and c_rel_rms_db <= 2.0
+            ):
+                cue = WHISPER_DELIVERY_CUE
+            elif (
+                c_hnr < harsh_hnr_max
+                and c_v_frac < harsh_voiced_max
+                and c_rms_db >= harsh_rms_floor
+            ):
+                cue = HARSH_DELIVERY_CUE
+            elif (
+                c_hnr >= 8.0
+                and c_v_frac >= 0.60
+                and c_rms_db >= belt_rms_floor
+                and (c_med_f0 >= belt_f0_floor or (c_f0_pct >= 70.0 and c_rel_rms_db >= 2.0))
+            ):
+                cue = BELT_DELIVERY_CUE
+            labeled.append((c0, c1, cue))
+
+        groups: list[tuple[int, int, str]] = []
+        for c0, c1, cue in labeled:
+            if cue is None:
+                continue
+            if groups and groups[-1][2] == cue and c0 <= groups[-1][1]:
+                groups[-1] = (groups[-1][0], c1, cue)
+            else:
+                groups.append((c0, c1, cue))
+
+        for g0, g1, cue in groups:
+            if (g1 - g0) * hop_sec < 0.65:
+                continue
+            g_stats = _window_stats(g0, g1)
+            if g_stats is None:
+                continue
+            g_hnr, g_tilt, g_rms_db, g_rel_rms_db, g_v_frac, _g_med_f0, g_f0_pct = g_stats
+            t_start = float(times[g0])
+            t_end = float(times[g1 - 1] + frame_sec)
+            if cue == WHISPER_DELIVERY_CUE:
+                events.append(
+                    {
+                        "stem": "vocals",
+                        "type": "vocal_delivery_regime",
+                        "audio_start_sec": t_start,
+                        "audio_end_sec": t_end,
+                        "confidence": 0.85,
+                        "priority": "medium",
+                        "metrics": {
+                            "hnr_db": round(g_hnr, 3),
+                            "spectral_tilt_db": round(g_tilt, 3),
+                            "rms_rel_median_db": round(g_rel_rms_db, 3),
+                            "f0_percentile": round(g_f0_pct, 2),
+                        },
+                        "director_cue": WHISPER_DELIVERY_CUE,
+                        "editorial_lock": False,
+                    }
+                )
+            elif cue == HARSH_DELIVERY_CUE:
+                events.append(
+                    {
+                        "stem": "vocals",
+                        "type": "vocal_delivery_regime",
+                        "audio_start_sec": t_start,
+                        "audio_end_sec": t_end,
+                        "confidence": 0.85,
+                        "priority": "high",
+                        "metrics": {
+                            "hnr_db": round(g_hnr, 3),
+                            "spectral_tilt_db": round(g_tilt, 3),
+                            "rms_db": round(g_rms_db, 3),
+                            "rms_rel_median_db": round(g_rel_rms_db, 3),
+                            "voiced_fraction": round(g_v_frac, 3),
+                            "f0_percentile": round(g_f0_pct, 2),
+                        },
+                        "director_cue": HARSH_DELIVERY_CUE,
+                        "editorial_lock": False,
+                    }
+                )
+            else:
+                events.append(
+                    {
+                        "stem": "vocals",
+                        "type": "vocal_delivery_regime",
+                        "audio_start_sec": t_start,
+                        "audio_end_sec": t_end,
+                        "confidence": 0.88,
+                        "priority": "high",
+                        "metrics": {
+                            "hnr_db": round(g_hnr, 3),
+                            "spectral_tilt_db": round(g_tilt, 3),
+                            "rms_rel_median_db": round(g_rel_rms_db, 3),
+                            "f0_percentile": round(g_f0_pct, 2),
+                        },
+                        "director_cue": BELT_DELIVERY_CUE,
+                        "editorial_lock": False,
+                    }
+                )
 
     # 3. vocal_vulnerability_peak (pitch cracks / micro-breaks / expressive vibrato -> hard lock)
     vuln_candidates: list[dict[str, Any]] = []
@@ -2771,12 +2861,23 @@ def _arbitrate_and_finalize(
             if (
                 existing["stem"] == item["stem"]
                 and existing["type"] == item["type"]
+                and (
+                    existing["type"] != "vocal_delivery_regime"
+                    or existing.get("director_cue") == item.get("director_cue")
+                )
                 and item["audio_start_sec"] <= existing["audio_end_sec"] + 0.25
                 and existing["audio_start_sec"] <= item["audio_end_sec"] + 0.25
             ):
                 cur_rank = (_PRIORITY_RANK[item["priority"]], item["confidence"])
                 ex_rank = (_PRIORITY_RANK[existing["priority"]], existing["confidence"])
-                if cur_rank > ex_rank:
+                if existing["type"] == "vocal_delivery_regime":
+                    winner = dict(item if cur_rank > ex_rank else existing)
+                    winner["audio_start_sec"] = min(
+                        existing["audio_start_sec"], item["audio_start_sec"]
+                    )
+                    winner["audio_end_sec"] = max(existing["audio_end_sec"], item["audio_end_sec"])
+                    deduped[idx] = winner
+                elif cur_rank > ex_rank:
                     deduped[idx] = item
                 matched = True
                 break

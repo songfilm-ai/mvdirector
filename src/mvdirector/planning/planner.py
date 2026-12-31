@@ -12894,8 +12894,13 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                 rms_rel = evt.metrics.get("rms_rel_median_db")
                 f0_pct = evt.metrics.get("f0_percentile")
                 # Check explicit director_cue tokens before acoustic-metric fallbacks so raspy
-                # low-HNR belted passages are never misclassified as whisper.
-                if "belt" in cue_low or "hero" in cue_low:
+                # low-HNR belted or harsh screamed passages are never misclassified as whisper.
+                if (
+                    "belt" in cue_low
+                    or "hero" in cue_low
+                    or "harsh" in cue_low
+                    or "scream" in cue_low
+                ):
                     regime_overlap["belt"] += overlap
                 elif "intimate" in cue_low or "whisper" in cue_low:
                     regime_overlap["whisper"] += overlap

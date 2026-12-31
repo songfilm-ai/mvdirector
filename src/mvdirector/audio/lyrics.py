@@ -1545,6 +1545,33 @@ def extract_section_tags(text: str) -> list[str]:
     return tags
 
 
+def extract_inline_cue_tags(text: str) -> list[str]:
+    """Return leading inline bracket delivery cues on sung lines (e.g. ``[Screamed] line``)."""
+    cues: list[str] = []
+    for raw in _split_lyric_lines_joining_tags(text):
+        cleaned = raw.strip().strip(_BIDI_AND_BOM).strip()
+        if not cleaned or _SECTION_TAG.match(cleaned):
+            continue
+        rem = cleaned
+        line_cues: list[str] = []
+        for _ in range(8):
+            m_inline = _INLINE_CUE_TAG.match(rem)
+            if not m_inline:
+                break
+            cue = next((g for g in m_inline.groups()[:3] if g is not None), "").strip()
+            cue = cue.strip(_BIDI_AND_BOM).strip()
+            if cue:
+                line_cues.append(cue)
+            rem = m_inline.group(4).strip().strip(_BIDI_AND_BOM).strip()
+            if _SECTION_TAG.match(rem):
+                # Tag-only chained line: already returned by extract_section_tags.
+                line_cues.clear()
+                break
+        if line_cues and rem:
+            cues.extend(line_cues)
+    return cues
+
+
 _MAX_MARKER_BYTES = 64 * 1024
 
 
