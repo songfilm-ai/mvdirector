@@ -1663,3 +1663,848 @@ def test_pre_upscale_windows_cover_coverage_group_intercuts_without_assembly_int
         assert rebased.source == upscaled, (
             f"{plan.shot_id} (from {parent}) falls outside its upscale window {win}"
         )
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(
+    ("aspect_label", "src_w", "src_h", "out_w", "out_h"),
+    [
+        ("16x9", 160, 90, 320, 180),
+        ("9x16", 90, 160, 180, 320),
+    ],
+    ids=["landscape-16x9", "vertical-9x16"],
+)
+def test_e2e_multi_take_coverage_mandatory_slice_before_vsr_and_assembly_sync(
+    tmp_path: Path,
+    aspect_label: str,
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+) -> None:
+    """E2E: coverage takes slice before VSR even with trim_handles=False across 16:9 & 9:16."""
+    import numpy as np
+
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.models import (
+        Analysis,
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        VisualBible,
+    )
+    from mvdirector.planning.coverage import apply_multi_take_coverage
+    from mvdirector.project import Project
+
+    root = tmp_path / f"proj_cov_e2e_{aspect_label}"
+    mix_path = root / "inputs" / "mix.wav"
+    total_dur = 12.6
+    _write_silent_wav(mix_path, duration=total_dur)
+
+    # Deliberately leave upscale.trim_handles=False (mvdirector default) to verify the mandatory
+    # slice-before-VSR guard for multi-take coverage takes!
+    cfg = ProjectConfig(
+        title=f"Coverage E2E {aspect_label}",
+        inputs={"mix": "inputs/mix.wav"},
+        video=VideoConfig(
+            width=out_w,
+            height=out_h,
+            fps=24,
+            transition="cut",
+            multi_take_coverage=True,
+            multi_take_max_seconds=3.5,
+            handle_seconds=0.25,
+            assembly_intercut=True,
+            assembly_intercut_min_intensity=0.70,
+            assembly_intercut_anticipation_frames=1,
+        ),
+    )
+    assert cfg.upscale.trim_handles is False
+    cfg.upscale.trim_margin_frames = 2
+    proj = Project(root, cfg)
+    (root / "workflows").mkdir(parents=True, exist_ok=True)
+    write_upscale_workflow(proj)
+    cfg.comfy.workflows["upscale"] = "upscale.bindings.json"
+    tpl = load_templates(proj, ["upscale"])["upscale"]
+
+    analysis = Analysis(
+        duration=total_dur,
+        tempo_bpm=128.0,
+        beats=[round(0.46875 * k, 4) for k in range(1, 27)],
+        bars=[round(1.875 * k, 4) for k in range(7)],
+        bar_intensity=[0.45, 0.92, 0.92, 0.92, 0.92, 0.92, 0.40],
+        vocal_windows=[],
+    )
+    proj.save_analysis(analysis)
+
+    def _raw(idx: int, s: float, e: float, sec: str, stype: ShotType, inten: float) -> Shot:
+        sid = f"s{idx:03d}"
+        return Shot(
+            id=sid,
+            index=idx - 1,
+            start=s,
+            end=e,
+            section=sec,
+            setting="Stage",
+            type=stype,
+            intensity=inten,
+            audio_slice=AudioSlice(
+                path=f"assets/audio_slices/{sid}.wav", start=s, end=e, head_handle=0.0
+            ),
+            num_frames=round((e - s) * 24),
+        )
+
+    raw_shots = [
+        _raw(1, 0.0, 3.0, "Verse 1", ShotType.LIPSYNC, 0.45),
+        _raw(2, 3.0, 4.1, "Chorus 1", ShotType.PERFORMANCE, 0.92),
+        _raw(3, 4.1, 5.2, "Chorus 1", ShotType.PERFORMANCE, 0.92),
+        _raw(4, 5.2, 6.3, "Chorus 1", ShotType.PERFORMANCE, 0.92),
+        _raw(5, 6.3, 7.4, "Chorus 1", ShotType.PERFORMANCE, 0.92),
+        _raw(6, 7.4, 8.5, "Chorus 1", ShotType.PERFORMANCE, 0.92),
+        _raw(7, 8.5, 9.6, "Chorus 1", ShotType.PERFORMANCE, 0.92),
+        _raw(8, 9.6, total_dur, "Outro", ShotType.BROLL, 0.40),
+    ]
+    cov_shots = apply_multi_take_coverage(raw_shots, cfg.video, analysis=analysis, fps_rate=24)
+    assert len(cov_shots) == 4  # 1 lipsync + 2 coverage takes (3.3s each) + 1 outro
+
+    # Encode 5.0s (120-frame) raw clips for every shot (simulating billing-floor + handle surplus).
+    palette = [(210, 50, 50), (40, 195, 70), (50, 90, 220), (210, 175, 45)]
+    ready_shots: list[Shot] = []
+    for idx, shot in enumerate(cov_shots):
+        vid_rel = f"assets/videos/{shot.id}_v01.mp4"
+        _make_encoded_counter_clip(
+            proj.path(vid_rel),
+            fps=24,
+            num_frames=120,
+            base_rgb=palette[idx % len(palette)],
+            width=src_w,
+            height=src_h,
+        )
+        ready_shots.append(
+            shot.model_copy(
+                update={
+                    "video": AssetState(
+                        status=AssetStatus.PASSED,
+                        selected_attempt=1,
+                        attempts_allowed=2,
+                        attempts=[
+                            Attempt(
+                                number=1,
+                                strategy=RetryStrategy.INITIAL,
+                                seed=idx + 1,
+                                prompt=shot.id,
+                                path=vid_rel,
+                                qc=QCReport(passed=True, score=0.92),
+                            )
+                        ],
+                    ),
+                    "review": Review(decision=ReviewDecision.APPROVED),
+                }
+            )
+        )
+    manifest = Manifest(
+        title=f"Coverage E2E {aspect_label}",
+        duration=total_dur,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=ready_shots,
+    )
+    proj.save_manifest(manifest)
+
+    uploaded_frame_counts: dict[str, int] = {}
+    last_uploaded: list[Path] = []
+
+    class _ScaleUpscalerStub(_SerialStubClient):
+        def upload(self, path: Path) -> str:
+            p = Path(path)
+            last_uploaded.append(p)
+            info = media.probe(p)
+            shot_key = p.stem.split("_")[0]
+            uploaded_frame_counts[shot_key] = info.nb_frames or 0
+            return super().upload(p)
+
+        def run(self, graph: dict[str, Any], output: Any, destination: Path) -> Path:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            # Perform real FFmpeg 2x scale to target out_w x out_h preserving exact frame count.
+            media.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-i",
+                    str(last_uploaded[-1].resolve()),
+                    "-vf",
+                    f"scale={out_w}:{out_h}:flags=lanczos",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "10",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-an",
+                    str(destination.resolve()),
+                ]
+            )
+            return destination
+
+    upscale.upscale_videos(
+        proj,
+        manifest,
+        _ScaleUpscalerStub(_Probe(), b""),  # type: ignore[arg-type]
+        tpl,
+        width=out_w,
+        height=out_h,
+        max_concurrency=1,
+    )
+
+    # Coverage takes (s002, s003) MUST be sliced before VSR (< 120 raw frames) even though
+    # trim_handles=False; standalone non-coverage shots (s001, s004) stay untrimmed (120f).
+    cov_ids = [s.id for s in manifest.shots if s.coverage_group is not None]
+    assert len(cov_ids) == 2
+    for s in manifest.shots:
+        if s.id in cov_ids:
+            assert s.video.upscaled_window is not None
+            assert uploaded_frame_counts[s.id] == s.video.upscaled_window.frames
+            assert uploaded_frame_counts[s.id] < 90, (
+                f"Coverage take {s.id} upscaled too many frames: {uploaded_frame_counts[s.id]}"
+            )
+        else:
+            assert s.video.upscaled_window is None
+            assert uploaded_frame_counts[s.id] == 120
+
+    # Assemble both draft (raw) and final (pre-sliced upscaled) and compare frame-for-frame.
+    draft_mp4 = root / "output" / "draft.mp4"
+    final_mp4 = root / "output" / "final.mp4"
+    assemble.assemble(proj, manifest, draft_mp4, force=True, draft=True, width=out_w, height=out_h)
+    assemble.assemble(proj, manifest, final_mp4, force=True, draft=False, width=out_w, height=out_h)
+
+    expected_frames = round(total_dur * 24)
+    final_info = media.probe(final_mp4)
+    assert final_info.width == out_w and final_info.height == out_h
+    assert final_info.has_audio is True
+    assert abs(final_info.duration - total_dur) < 0.06
+
+    draft_frames = _decode_rgb_frames(draft_mp4, width=out_w, height=out_h)
+    final_frames = _decode_rgb_frames(final_mp4, width=out_w, height=out_h)
+    assert len(draft_frames) == len(final_frames) == expected_frames
+    max_mad = float(
+        np.abs(draft_frames.astype(np.int16) - final_frames.astype(np.int16))
+        .mean(axis=(1, 2, 3))
+        .max()
+    )
+    assert max_mad < 3.5, f"Draft vs pre-sliced upscaled RGB mismatch: max_mad={max_mad:.2f}"
+
+
+@needs_ffmpeg
+def test_disjoint_segment_pre_vsr_slicing_and_zero_frame_skip_guard(tmp_path: Path) -> None:
+    """Disjoint spans upscale ONLY used segments (zero middle-gap VSR); 0-frame takes skip."""
+    import numpy as np
+    from pydantic import ValidationError
+
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.models import (
+        Analysis,
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        CutFeatures,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        UpscaleSegment,
+        UpscaleWindow,
+        VisualBible,
+    )
+    from mvdirector.project import Project
+
+    # 1. Verify UpscaleWindow.segments strict invariants reject malformed segment layouts.
+    with pytest.raises(ValidationError):
+        UpscaleWindow(
+            start_frame=0,
+            frames=48,
+            source_fps=24.0,
+            segments=[
+                UpscaleSegment(start_frame=0, frames=24, dest_frame=0),
+                UpscaleSegment(start_frame=20, frames=24, dest_frame=24),  # overlaps!
+            ],
+        )
+    with pytest.raises(ValidationError):
+        UpscaleWindow(
+            start_frame=0,
+            frames=48,
+            source_fps=24.0,
+            segments=[
+                UpscaleSegment(start_frame=0, frames=24, dest_frame=0),
+                UpscaleSegment(start_frame=60, frames=24, dest_frame=30),  # bad dest_frame
+            ],
+        )
+
+    # 2. Build a real FFmpeg project where:
+    #    - s001 (0..3s) has tail_cutaway_at_seconds=1.5 borrowing the tail of s002 (a 6.0s / 144f
+    #      B-roll clip whose own short intercut uses frames [12..36) while the tail cutaway
+    #      borrows frames [108..144) -> 72 unused interior frames [36..108) skipped!).
+    #    - s003 (last shot, 5..8s) is completely trimmed away by hit_aligned_ending (tail_start=5.0)
+    #      so s003 contributes 0 frames and MUST be skipped with 0 VSR calls!
+    root = tmp_path / "proj_disjoint_and_skip"
+    mix_path = root / "inputs" / "mix.wav"
+    _write_silent_wav(mix_path, duration=8.0)
+
+    cfg = ProjectConfig(
+        title="Disjoint & Zero-Frame Skip",
+        inputs={"mix": "inputs/mix.wav"},
+        video=VideoConfig(
+            width=128,
+            height=128,
+            fps=24,
+            transition="cut",
+            hit_aligned_ending=True,
+        ),
+    )
+    cfg.upscale.trim_handles = True
+    cfg.upscale.trim_margin_frames = 0
+    proj = Project(root, cfg)
+    (root / "workflows").mkdir(parents=True, exist_ok=True)
+    write_upscale_workflow(proj)
+    cfg.comfy.workflows["upscale"] = "upscale.bindings.json"
+    tpl = load_templates(proj, ["upscale"])["upscale"]
+
+    # tail_start=5.0 with strong beat at 5.0 trims s003 (5.0..8.0) completely -> 0 frames used!
+    analysis = Analysis(
+        duration=8.0,
+        tempo_bpm=120.0,
+        beats=[0.5 * k for k in range(1, 16)],
+        bars=[2.0 * k for k in range(4)],
+        bar_intensity=[0.7, 0.8, 0.6, 0.2],
+        vocal_windows=[],
+        cut_features=CutFeatures(
+            tail_start=5.0,
+            beat_strength=[0.2] * 9 + [0.95] + [0.1] * 5,
+            beat_crash=[0.0] * 15,
+            cadences=[5.0],
+        ),
+    )
+    proj.save_analysis(analysis)
+
+    def _ready_shot(
+        sid: str,
+        idx: int,
+        start: float,
+        end: float,
+        stype: ShotType,
+        num_clip_frames: int,
+        rgb: tuple[int, int, int],
+        *,
+        head_h: float = 0.5,
+        tail_cutaway_at: float | None = None,
+        tail_cutaway_src: str | None = None,
+    ) -> Shot:
+        vid_rel = f"assets/videos/{sid}_v01.mp4"
+        _make_encoded_counter_clip(
+            proj.path(vid_rel), fps=24, num_frames=num_clip_frames, base_rgb=rgb
+        )
+        return Shot(
+            id=sid,
+            index=idx,
+            start=start,
+            end=end,
+            num_frames=num_clip_frames,
+            type=stype,
+            section="Chorus" if idx < 2 else "Outro",
+            setting="Stage",
+            intensity=0.8 if idx < 2 else 0.2,
+            tail_cutaway_at_seconds=tail_cutaway_at,
+            tail_cutaway_source_shot_id=tail_cutaway_src,
+            audio_slice=AudioSlice(
+                path=f"assets/audio/{sid}.wav",
+                start=max(0.0, start - head_h),
+                end=end + 0.5,
+                head_handle=head_h,
+            ),
+            video=AssetState(
+                status=AssetStatus.PASSED,
+                selected_attempt=1,
+                attempts_allowed=2,
+                attempts=[
+                    Attempt(
+                        number=1,
+                        strategy=RetryStrategy.INITIAL,
+                        seed=idx + 1,
+                        prompt=sid,
+                        path=vid_rel,
+                        qc=QCReport(passed=True, score=0.9),
+                    )
+                ],
+            ),
+            review=Review(decision=ReviewDecision.APPROVED),
+        )
+
+    # s001 (0..3s) cuts to s002's tail at 1.5s (borrowing 36f from end of s002's 4.0s=96f nominal
+    # span, i.e., offset +2.5s = raw frames [72..108)).
+    # Meanwhile s002 itself is 3.0..5.0s (Wait: to create a disjoint gap inside s002, let s002 play
+    # [0..36) from its own slot at head_h=0.0, and let s001 borrow from s002 at tail offset!).
+    # In apply_tail_cutaway_plans: off = (cover.frames - tail_f)/rate when cover.frames >= 2*tail_f.
+    # For s002 (3.0..5.0s -> 48f) and tail_f=24f (s001 cut at 2.0s): cover.frames(48) >= 2*24 ->
+    # off = 1.0s = 24f. If we instead give s002 a longer 6.0s=144f clip and test disjoint spans
+    # directly with _window_from_frame_spans + upscale_videos via s001 cutaway + hit_aligned_ending:
+    s001 = _ready_shot(
+        "s001",
+        0,
+        0.0,
+        3.0,
+        ShotType.LIPSYNC,
+        120,
+        (210, 50, 50),
+        head_h=0.5,
+        tail_cutaway_at=2.0,
+        tail_cutaway_src="s002",
+    )
+    s002 = _ready_shot("s002", 1, 3.0, 5.0, ShotType.BROLL, 144, (40, 190, 70), head_h=0.0)
+    s003 = _ready_shot("s003", 2, 5.0, 8.0, ShotType.BROLL, 120, (50, 80, 210), head_h=0.5)
+    manifest = Manifest(
+        title="Disjoint & Zero-Frame Skip",
+        duration=8.0,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=[s001, s002, s003],
+    )
+    proj.save_manifest(manifest)
+
+    # First verify disjoint _window_from_frame_spans skips a 48-frame interior gap cleanly.
+    disjoint_win = assemble._window_from_frame_spans(
+        [(0.5, False, 24), (3.5, False, 24)],
+        fps=24,
+        source_fps=24.0,
+        clip_frames=144,
+        margin_frames=0,
+        allow_disjoint=True,
+    )
+    assert disjoint_win is not None
+    assert len(disjoint_win.segments) == 2
+    assert disjoint_win.frames == 48  # ONLY 24 + 24 used frames (zero 48-frame gap upscaled!)
+    assert disjoint_win.segments[0].start_frame == 12
+    assert disjoint_win.segments[0].dest_frame == 0
+    assert disjoint_win.segments[1].start_frame == 84
+    assert disjoint_win.segments[1].dest_frame == 24
+
+    # Verify upscale_videos skips 0-frame s003 completely AND executes multi-segment VSR cleanly!
+    uploaded_by_shot: dict[str, list[int]] = {}
+    last_uploaded: list[Path] = []
+
+    class _DisjointEchoClient(_SerialStubClient):
+        def upload(self, path: Path) -> str:
+            p = Path(path)
+            last_uploaded.append(p)
+            info = media.probe(p)
+            sid = p.stem.split("_")[0]
+            uploaded_by_shot.setdefault(sid, []).append(info.nb_frames or 0)
+            return super().upload(p)
+
+        def run(self, graph: dict[str, Any], output: Any, destination: Path) -> Path:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(last_uploaded[-1].read_bytes())
+            return destination
+
+    upscale.upscale_videos(
+        proj,
+        manifest,
+        _DisjointEchoClient(_Probe(), b""),  # type: ignore[arg-type]
+        tpl,
+        width=128,
+        height=128,
+        max_concurrency=1,
+    )
+    # s003 was trimmed to 0 frames by hit_aligned_ending -> MUST have 0 VSR calls!
+    assert "s003" not in uploaded_by_shot
+    assert manifest.shots[2].video.upscaled_path is None
+
+    # Now directly test multi-segment VSR + packed assembly parity on s002 using disjoint_win:
+    # Patch plan_upscale_windows to return disjoint_win for s002 and verify upscale_videos
+    # runs TWO separate VSR passes of 24 frames each (never uploading the 48 unused middle frames)
+    # and _apply_upscaled_window_to_plan rebases BOTH spans frame-exact!
+    uploaded_seg_frames: list[int] = []
+
+    class _SegOnlyClient(_SerialStubClient):
+        def upload(self, path: Path) -> str:
+            p = Path(path)
+            last_uploaded.append(p)
+            uploaded_seg_frames.append(media.probe(p).nb_frames or 0)
+            return super().upload(p)
+
+        def run(self, graph: dict[str, Any], output: Any, destination: Path) -> Path:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(last_uploaded[-1].read_bytes())
+            return destination
+
+    orig_plan_windows = upscale.plan_upscale_windows
+    try:
+        upscale.plan_upscale_windows = lambda *a, **kw: {"s002": disjoint_win}  # type: ignore[assignment]
+        upscale.upscale_videos(
+            proj,
+            manifest,
+            _SegOnlyClient(_Probe(), b""),  # type: ignore[arg-type]
+            tpl,
+            shot_ids=["s002"],
+            overwrite=True,
+            width=128,
+            height=128,
+            max_concurrency=1,
+        )
+    finally:
+        upscale.plan_upscale_windows = orig_plan_windows
+
+    assert uploaded_seg_frames == [24, 24]
+    up_s2 = proj.path(manifest.shots[1].video.upscaled_path)
+    assert media.probe(up_s2).nb_frames == 48  # exact sum of 24 + 24, zero middle gap frames!
+
+    # Compare FFmpeg clip extraction of BOTH disjoint spans from raw 144f vs packed 48f upscaled!
+    raw_s2 = proj.path(manifest.shots[1].video.attempts[0].path)
+    for span_idx, in_sec in enumerate((0.5, 3.5)):
+        raw_plan = assemble.ClipPlan(
+            shot_id=f"s002_sp{span_idx}",
+            frames=24,
+            source=raw_s2,
+            is_video=True,
+            head_handle=in_sec,
+            tail_handle=0.0,
+        )
+        up_plan = assemble._apply_upscaled_window_to_plan(
+            raw_plan, up_s2, disjoint_win, assemble.Fraction(24, 1)
+        )
+        assert up_plan.source == up_s2
+        raw_out = root / f"raw_sp{span_idx}.mp4"
+        up_out = root / f"up_sp{span_idx}.mp4"
+        media.run(assemble.clip_command(raw_plan, raw_out, 128, 128, 24))
+        media.run(assemble.clip_command(up_plan, up_out, 128, 128, 24))
+        f_raw = _decode_rgb_frames(raw_out)
+        f_up = _decode_rgb_frames(up_out)
+        assert len(f_raw) == len(f_up) == 24
+        mad = float(
+            np.abs(f_raw.astype(np.int16) - f_up.astype(np.int16)).mean(axis=(1, 2, 3)).max()
+        )
+        assert mad < 2.5, f"Disjoint segment {span_idx} frame mismatch: max_mad={mad:.2f}"
+
+    # Adversarial: corrupted model_construct segments fall back cleanly to raw source.
+    bad_seg_win = UpscaleWindow.model_construct(
+        start_frame=0,
+        frames=48,
+        margin_head=0,
+        margin_tail=0,
+        source_fps=24.0,
+        segments=[
+            UpscaleSegment.model_construct(start_frame=0, frames=24, dest_frame=0),
+            UpscaleSegment.model_construct(start_frame=10, frames=24, dest_frame=24),
+        ],
+    )
+    probe_plan = assemble.ClipPlan(
+        shot_id="s002_adv", frames=24, source=raw_s2, is_video=True, head_handle=0.5
+    )
+    assert (
+        assemble._apply_upscaled_window_to_plan(
+            probe_plan, up_s2, bad_seg_win, assemble.Fraction(24, 1)
+        )
+        is probe_plan
+    )
+
+    # Adversarial: _concat_upscaled_chunks rejects invalid/non-finite/bool FPS.
+    from mvdirector.errors import MediaToolError
+
+    for bad_fps in (0.0, -24.0, float("nan"), float("inf"), 999.0, True):
+        with pytest.raises(MediaToolError):
+            upscale._concat_upscaled_chunks(
+                [raw_s2],
+                raw_s2,
+                root / "bad_fps.mp4",
+                fps=bad_fps,  # type: ignore[arg-type]
+                has_audio=False,
+            )
+
+
+@needs_ffmpeg
+def test_qa_cross_fps_16fps_disjoint_segments_and_200_shot_coverage_stress(
+    tmp_path: Path,
+) -> None:
+    """QA: 16fps->24fps disjoint-segment VSR parity + 200-shot coverage burst stress."""
+    import time
+
+    import numpy as np
+
+    from mvdirector import assemble
+    from mvdirector.config import VideoConfig
+    from mvdirector.models import AudioSlice, Shot, ShotType
+    from mvdirector.planning.coverage import apply_multi_take_coverage
+
+    # 1. Cross-FPS (16fps source on 24fps timeline) disjoint segments: [0.5s..1.5s) & [4.0s..5.0s)
+    #    out of a 6.0s (96f @ 16fps) clip -> skips 40 unused middle frames!
+    src_16 = tmp_path / "src_16fps.mp4"
+    _make_encoded_counter_clip(src_16, fps=16, num_frames=96, base_rgb=(70, 150, 210))
+    win_16 = assemble._window_from_frame_spans(
+        [(0.5, False, 24), (4.0, False, 24)],
+        fps=24,
+        source_fps=16.0,
+        clip_frames=96,
+        margin_frames=2,
+        allow_disjoint=True,
+    )
+    assert win_16 is not None
+    assert len(win_16.segments) == 2
+    assert win_16.frames < 50  # strictly skips the unused middle gap!
+
+    seg_clips = [
+        media.with_window(src_16, tmp_path / "trim_cache", seg.start_frame, seg.frames)
+        for seg in win_16.segments
+    ]
+    packed_16 = tmp_path / "packed_16fps.mp4"
+    upscale._concat_upscaled_chunks(seg_clips, src_16, packed_16, fps=16.0, has_audio=False)
+    assert media.probe(packed_16).nb_frames == win_16.frames
+
+    for idx, in_sec in enumerate((0.5, 4.0)):
+        raw_p = assemble.ClipPlan(
+            shot_id=f"c16_{idx}", frames=24, source=src_16, is_video=True, head_handle=in_sec
+        )
+        up_p = assemble._apply_upscaled_window_to_plan(
+            raw_p, packed_16, win_16, assemble.Fraction(24, 1)
+        )
+        assert up_p.source == packed_16
+        raw_out = tmp_path / f"raw16_{idx}.mp4"
+        up_out = tmp_path / f"up16_{idx}.mp4"
+        media.run(assemble.clip_command(raw_p, raw_out, 128, 128, 24))
+        media.run(assemble.clip_command(up_p, up_out, 128, 128, 24))
+        f_raw = _decode_rgb_frames(raw_out)
+        f_up = _decode_rgb_frames(up_out)
+        assert len(f_raw) == len(f_up) == 24
+        mad = float(
+            np.abs(f_raw.astype(np.int16) - f_up.astype(np.int16)).mean(axis=(1, 2, 3)).max()
+        )
+        assert mad < 2.5, f"16fps disjoint segment {idx} mismatch: max_mad={mad:.2f}"
+
+    # 2. Stress test: 200 rapid-cut 1.1s shots across alternating sections under 3.5s cap.
+    t = 0.0
+    stress_shots: list[Shot] = []
+    for i in range(200):
+        dur = 1.1 if i % 10 != 0 else 2.6
+        sec = f"Chorus {(i // 20) + 1}" if dur < 1.8 else f"Verse {(i // 20) + 1}"
+        sid = f"s{i + 1:03d}"
+        stress_shots.append(
+            Shot(
+                id=sid,
+                index=i,
+                start=round(t, 4),
+                end=round(t + dur, 4),
+                section=sec,
+                setting="Main Stage",
+                type=ShotType.LIPSYNC if i % 10 == 0 else ShotType.PERFORMANCE,
+                intensity=0.92 if dur < 1.8 else 0.45,
+                audio_slice=AudioSlice(
+                    path=f"assets/audio/{sid}.wav",
+                    start=round(t, 4),
+                    end=round(t + dur, 4),
+                    head_handle=0.0,
+                ),
+                num_frames=round(dur * 24),
+            )
+        )
+        t = round(t + dur, 4)
+
+    t0 = time.monotonic()
+    consolidated = apply_multi_take_coverage(
+        stress_shots,
+        VideoConfig(
+            multi_take_coverage=True,
+            multi_take_max_seconds=3.5,
+            handle_seconds=0.25,
+            transition="cut",
+        ),
+        fps_rate=24,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"200-shot coverage consolidation too slow: {elapsed:.2f}s"
+    assert len(consolidated) < len(stress_shots)
+    assert sum(s.duration for s in consolidated) == pytest.approx(t, abs=1e-2)
+    for s in consolidated:
+        if s.coverage_group is not None:
+            assert s.duration <= 3.5 + 1e-4
+            assert (s.audio_slice.end - s.audio_slice.start) <= 3.5 + 1e-3
+            assert len(s.coverage_cut_times) <= 32
+        elif s.type is ShotType.LIPSYNC:
+            assert s.coverage_group is None
+
+
+@needs_ffmpeg
+def test_chunked_disjoint_segments_conserve_exact_frame_count_and_insane_fps_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chunking a long disjoint segment preserves exact frame counts (zero dest_frame drift)."""
+    import numpy as np
+
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.models import (
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        VisualBible,
+    )
+    from mvdirector.project import Project
+
+    root = tmp_path / "proj_chunked_disjoint"
+    cfg = ProjectConfig(
+        title="Chunked Disjoint Segment",
+        video=VideoConfig(width=128, height=128, fps=24, transition="cut"),
+    )
+    cfg.upscale.trim_handles = True
+    cfg.upscale.trim_margin_frames = 0
+    cfg.upscale.max_chunk_seconds = 1.5
+    proj = Project(root, cfg)
+    (root / "workflows").mkdir(parents=True, exist_ok=True)
+    write_upscale_workflow(proj)
+    cfg.comfy.workflows["upscale"] = "upscale.bindings.json"
+    tpl = load_templates(proj, ["upscale"])["upscale"]
+
+    # 16fps 200f clip; seg0 = 97f (6.0625s -> 5 chunks under 1.5s), gap = 47f, seg1 = 24f.
+    # Timestamp-based _split_chunk previously drifted +2f on seg0 and shifted seg1 out of sync.
+    vid_rel = "assets/videos/s001_v01.mp4"
+    raw_src = proj.path(vid_rel)
+    _make_encoded_counter_clip(raw_src, fps=16, num_frames=200, base_rgb=(60, 140, 210))
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=12.5,
+        num_frames=200,
+        type=ShotType.BROLL,
+        section="Chorus",
+        setting="Stage",
+        intensity=0.85,
+        audio_slice=AudioSlice(path="assets/audio/s001.wav", start=0.0, end=12.5, head_handle=0.0),
+        video=AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            attempts_allowed=2,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="s001",
+                    path=vid_rel,
+                    qc=QCReport(passed=True, score=0.9),
+                )
+            ],
+        ),
+        review=Review(decision=ReviewDecision.APPROVED),
+    )
+    manifest = Manifest(
+        title="Chunked Disjoint Segment",
+        duration=12.5,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=[shot],
+    )
+    proj.save_manifest(manifest)
+
+    # Spans on 16fps clip: [0..97) (~144 timeline frames @ 24fps) and [144..168) (9.0s, 36f).
+    disjoint_win = assemble._window_from_frame_spans(
+        [(0.0, False, 144), (9.0, False, 36)],
+        fps=24,
+        source_fps=16.0,
+        clip_frames=200,
+        margin_frames=0,
+        allow_disjoint=True,
+    )
+    assert disjoint_win is not None and len(disjoint_win.segments) == 2
+    assert disjoint_win.segments[0].frames == 97
+
+    uploaded_counts: list[int] = []
+    last_uploaded: list[Path] = []
+
+    class _ChunkEchoClient(_SerialStubClient):
+        def upload(self, path: Path) -> str:
+            p = Path(path)
+            last_uploaded.append(p)
+            uploaded_counts.append(media.probe(p).nb_frames or 0)
+            return super().upload(p)
+
+        def run(self, graph: dict[str, Any], output: Any, destination: Path) -> Path:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(last_uploaded[-1].read_bytes())
+            return destination
+
+    monkeypatch.setattr(upscale, "plan_upscale_windows", lambda *a, **kw: {"s001": disjoint_win})
+    # Also verify an insane probed chunk FPS (> _MAX_SANE_FPS) falls back cleanly to job.source_fps.
+    real_probe_info = upscale._probe_info
+
+    def _corrupt_chunk_probe(path: Path) -> media.MediaInfo | None:
+        info = real_probe_info(path)
+        if info is not None and path.name.startswith("chunk_") and path.name.endswith("_out.mp4"):
+            return media.MediaInfo(
+                duration=info.duration,
+                width=info.width,
+                height=info.height,
+                fps=1000.0,
+                has_audio=info.has_audio,
+                nb_frames=info.nb_frames,
+            )
+        return info
+
+    monkeypatch.setattr(upscale, "_probe_info", _corrupt_chunk_probe)
+    upscale.upscale_videos(
+        proj,
+        manifest,
+        _ChunkEchoClient(_Probe(), b""),  # type: ignore[arg-type]
+        tpl,
+        width=128,
+        height=128,
+        max_concurrency=1,
+    )
+
+    assert len(uploaded_counts) > 2
+    assert sum(uploaded_counts) == disjoint_win.frames
+    up_path = proj.path(manifest.shots[0].video.upscaled_path)
+    assert media.probe(up_path).nb_frames == disjoint_win.frames
+
+    # Segment 1 must remain frame-exact (zero shift from chunked segment 0).
+    raw_p1 = assemble.ClipPlan(
+        shot_id="s001_seg1", frames=36, source=raw_src, is_video=True, head_handle=9.0
+    )
+    up_p1 = assemble._apply_upscaled_window_to_plan(
+        raw_p1, up_path, disjoint_win, assemble.Fraction(24, 1)
+    )
+    assert up_p1.source == up_path
+    r_out = root / "raw_seg1.mp4"
+    u_out = root / "up_seg1.mp4"
+    media.run(assemble.clip_command(raw_p1, r_out, 128, 128, 24))
+    media.run(assemble.clip_command(up_p1, u_out, 128, 128, 24))
+    f_raw = _decode_rgb_frames(r_out)
+    f_up = _decode_rgb_frames(u_out)
+    assert len(f_raw) == len(f_up) == 36
+    mad = float(np.abs(f_raw.astype(np.int16) - f_up.astype(np.int16)).mean(axis=(1, 2, 3)).max())
+    assert mad < 2.5, f"Chunked disjoint segment 1 drifted out of sync: max_mad={mad:.2f}"

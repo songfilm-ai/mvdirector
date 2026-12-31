@@ -3500,6 +3500,37 @@
       "title": "TimeSpan",
       "type": "object"
     },
+    "UpscaleSegment": {
+      "additionalProperties": false,
+      "description": "One contiguous source-frame slice packed into a pre-sliced upscaled clip.",
+      "properties": {
+        "start_frame": {
+          "description": "Zero-based first source frame kept.",
+          "minimum": 0,
+          "title": "Start Frame",
+          "type": "integer"
+        },
+        "frames": {
+          "description": "Number of consecutive source frames kept.",
+          "minimum": 1,
+          "title": "Frames",
+          "type": "integer"
+        },
+        "dest_frame": {
+          "description": "Zero-based first frame offset inside the upscaled clip.",
+          "minimum": 0,
+          "title": "Dest Frame",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start_frame",
+        "frames",
+        "dest_frame"
+      ],
+      "title": "UpscaleSegment",
+      "type": "object"
+    },
     "UpscaleWindow": {
       "additionalProperties": false,
       "description": "Source-frame window trimmed from a clip before upscaling.",
@@ -3511,7 +3542,7 @@
           "type": "integer"
         },
         "frames": {
-          "description": "Number of consecutive source frames kept.",
+          "description": "Number of source frames kept in the upscaled clip.",
           "minimum": 1,
           "title": "Frames",
           "type": "integer"
@@ -3535,6 +3566,15 @@
           "exclusiveMinimum": 0.0,
           "title": "Source Fps",
           "type": "number"
+        },
+        "segments": {
+          "description": "Optional disjoint source-frame slices packed sequentially into the upscaled clip when skipping unused interior frames; empty for a single contiguous window.",
+          "items": {
+            "$ref": "#/$defs/UpscaleSegment"
+          },
+          "maxItems": 32,
+          "title": "Segments",
+          "type": "array"
         }
       },
       "required": [

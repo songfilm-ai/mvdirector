@@ -269,3 +269,168 @@ def test_multi_take_coverage_protects_continue_chains_flf_anchors_and_solo_floor
     out = apply_multi_take_coverage(shots, cfg, fps_rate=24)
     assert len(out) == len(shots)
     assert all(s.coverage_group is None for s in out)
+
+
+def test_profile_temporal_max_coverage_take_sec_hydrates_and_caps_takes(tmp_path: Path) -> None:
+    """Model-agnostic TemporalSpec.max_coverage_take_sec hydrates from bindings and caps takes."""
+    import json
+
+    from mvdirector.comfy.profiles import TemporalSpec
+    from mvdirector.comfy.router import hydrate_workflow_profile_capabilities
+    from mvdirector.config import ProjectConfig
+    from mvdirector.planning.planner import _resolve_profile_coverage_take_cap
+
+    with pytest.raises(ValidationError):
+        TemporalSpec(max_coverage_take_sec=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        TemporalSpec(max_coverage_take_sec=0.0)
+    with pytest.raises(ValidationError):
+        TemporalSpec(max_coverage_take_sec=float("nan"))
+
+    wf_dir = tmp_path / "workflows"
+    wf_dir.mkdir(parents=True)
+    binding = {
+        "workflow": "generic_video.api.json",
+        "inputs": {"positive_prompt": [{"node": "1", "field": "text"}]},
+        "required": ["positive_prompt"],
+        "output": {"node": "2", "extensions": [".mp4"]},
+        "profile": {
+            "capabilities": {"modality": "video", "inputs": ["single_still"]},
+            "temporal": {
+                "native_fps": 24,
+                "quantizer": "exact",
+                "max_duration_sec": 8.0,
+                "max_coverage_take_sec": 3.25,
+            },
+        },
+    }
+    (wf_dir / "generic_video.bindings.json").write_text(json.dumps(binding), encoding="utf-8")
+
+    cfg = ProjectConfig(
+        title="Profile Cap Test",
+        video=VideoConfig(multi_take_coverage=True, max_clip_seconds=8.0, handle_seconds=0.25),
+    )
+    cfg.comfy.workflows["i2v"] = "generic_video.bindings.json"
+    hydrated = hydrate_workflow_profile_capabilities(cfg, tmp_path)
+    assert _resolve_profile_coverage_take_cap(hydrated) == pytest.approx(3.25)
+
+    # Burst of 6 rapid 1.1s shots (6.6s): under 3.25s profile cap needs 3 takes (2.2s each).
+    shots = [
+        _make_shot(i + 1, i * 1.1, (i + 1) * 1.1, section="Pre-Chorus", intensity=0.88)
+        for i in range(6)
+    ]
+    shots.append(_make_shot(7, 6.6, 9.6, section="Outro", intensity=0.4))
+    out = apply_multi_take_coverage(
+        shots,
+        hydrated.video,
+        fps_rate=24,
+        profile_take_cap=_resolve_profile_coverage_take_cap(hydrated),
+    )
+    cov_takes = [s for s in out if s.coverage_group is not None]
+    assert len(cov_takes) == 3
+    assert all(s.duration <= 3.25 + 1e-6 for s in cov_takes)
+    # Explicit video.multi_take_max_seconds overrides profile_take_cap.
+    cfg_override = hydrated.video.model_copy(update={"multi_take_max_seconds": 4.0})
+    out_override = apply_multi_take_coverage(
+        shots, cfg_override, fps_rate=24, profile_take_cap=3.25
+    )
+    cov_override = [s for s in out_override if s.coverage_group is not None]
+    assert len(cov_override) == 2
+    assert all(s.duration <= 4.0 + 1e-6 for s in cov_override)
+
+    # Partial ProfileEntryConfig.temporal (e.g. native_fps set, cap unset) still hydrates cap.
+    from mvdirector.config import ProfileEntryConfig
+
+    cfg_partial = ProjectConfig(title="Partial Temporal Hydration")
+    cfg_partial.comfy.workflows["i2v"] = "generic_video.bindings.json"
+    cfg_partial.profiles["i2v"] = ProfileEntryConfig(
+        workflow="generic_video.bindings.json",
+        temporal=TemporalSpec(native_fps=16),
+    )
+    hydrated_partial = hydrate_workflow_profile_capabilities(cfg_partial, tmp_path)
+    assert hydrated_partial.profiles["i2v"].temporal is not None
+    assert hydrated_partial.profiles["i2v"].temporal.native_fps == 16
+    assert _resolve_profile_coverage_take_cap(hydrated_partial) == pytest.approx(3.25)
+
+
+def test_coverage_take_handles_stay_within_take_cap_on_hard_cuts_and_keep_dissolve_handles() -> (
+    None
+):
+    """Hard-cut coverage takes budget handles inside take_cap; non-cut edges preserve handles."""
+    # 7.6s rapid chorus burst (6 shots) with 4.0s take cap -> 2 takes of 3.8s each.
+    # With handle_seconds=0.25, audio_slice duration MUST stay <= 4.0s so fixed-floor backends
+    # never spill into a higher duration tier.
+    shots = [
+        _make_shot(1, 0.0, 2.5, section="Verse 1", shot_type=ShotType.LIPSYNC, intensity=0.45),
+    ]
+    t = 2.5
+    for i in range(6):
+        dur = 1.25 if i < 4 else 1.30
+        shots.append(_make_shot(i + 2, t, round(t + dur, 4), section="Chorus 1", intensity=0.92))
+        t = round(t + dur, 4)
+    shots.append(_make_shot(8, t, round(t + 3.0, 4), section="Outro", intensity=0.35))
+
+    cfg_cut = VideoConfig(
+        multi_take_coverage=True,
+        multi_take_max_seconds=4.0,
+        handle_seconds=0.25,
+        transition="cut",
+    )
+    out_cut = apply_multi_take_coverage(shots, cfg_cut, fps_rate=24)
+    cov_cut = [s for s in out_cut if s.coverage_group is not None]
+    assert len(cov_cut) == 2
+    for take in cov_cut:
+        slice_dur = take.audio_slice.end - take.audio_slice.start
+        assert slice_dur <= 4.0 + 1e-3, f"Take {take.id} slice {slice_dur:.3f}s exceeded 4.0s cap"
+        assert take.duration <= 4.0 + 1e-6
+
+    # Non-cut transition entering the burst retains full head_handle on the lead take.
+    shots_blend = list(shots)
+    shots_blend[1] = shots_blend[1].model_copy(update={"transition_in": "blend"})
+    out_blend = apply_multi_take_coverage(shots_blend, cfg_cut, fps_rate=24)
+    cov_blend = [s for s in out_blend if s.coverage_group is not None]
+    assert cov_blend[0].audio_slice.head_handle == pytest.approx(0.25)
+
+
+def test_asymmetric_long_burst_consolidates_prefix_and_mismatched_settings_still_intercut(
+    tmp_path: Path,
+) -> None:
+    """Long 5-shot burst consolidates prefix; explicit coverage_group ignores setting drift."""
+    # 5 shots * 1.6s = 8.0s with cap=2.6s (3*2.6=7.8s < 8.0s, mid=2 < 3).
+    # Prefix of 4 shots (6.4s) consolidates into 3 takes (<= 2.6s); 5th shot stays 1:1.
+    shots = [
+        _make_shot(i + 1, i * 1.6, (i + 1) * 1.6, section="Drop", intensity=0.95) for i in range(5)
+    ]
+    shots.append(_make_shot(6, 8.0, 11.0, section="Outro", intensity=0.4))
+    cfg = VideoConfig(multi_take_coverage=True, multi_take_max_seconds=2.6)
+    out = apply_multi_take_coverage(shots, cfg, fps_rate=24)
+    cov = [s for s in out if s.coverage_group is not None]
+    assert len(cov) == 3
+    assert all(s.duration <= 2.6 + 1e-6 for s in cov)
+    # 3 consolidated takes + 1 remaining rapid shot + 1 outro = 5 shots (down from 6).
+    assert len(out) == 5
+
+    # Explicit coverage_group takes still intercut even if setting strings differ slightly.
+    s1 = _make_shot(1, 0.0, 3.0, section="Chorus 1", setting="Rooftop A").model_copy(
+        update={"coverage_group": "cov_001", "coverage_cut_times": [1.0, 2.0, 3.0, 4.0, 5.0]}
+    )
+    s2 = _make_shot(2, 3.0, 6.0, section="Chorus 1", setting="Rooftop B").model_copy(
+        update={"coverage_group": "cov_001"}
+    )
+    s3 = _make_shot(3, 6.0, 9.0, section="Outro", setting="Alley")
+    manifest = Manifest(title="Setting Coherence", duration=9.0, fps=24, shots=[s1, s2, s3])
+    plans = [
+        ClipPlan(
+            shot_id=s.id,
+            frames=72,
+            source=tmp_path / f"{s.id}.mp4",
+            is_video=True,
+            head_handle=0.0,
+        )
+        for s in manifest.shots
+    ]
+    ic = intercut_plans(plans, manifest, analysis=None, anticipation_frames=0, fps_rate=24)
+    assert sum(p.frames for p in ic) == sum(p.frames for p in plans)
+    assert len(ic) == 7  # 6 intercut sub-clips + 1 outro
+    burst_sources = [p.source for p in ic[:-1]]
+    assert all(a != b for a, b in zip(burst_sources, burst_sources[1:]))

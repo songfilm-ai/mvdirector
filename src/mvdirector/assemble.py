@@ -44,6 +44,7 @@ from mvdirector.models import (
     RetryStrategy,
     Shot,
     ShotType,
+    UpscaleSegment,
     UpscaleWindow,
 )
 from mvdirector.planning.resolver import _infer_camera_move_from_text_optional
@@ -961,14 +962,17 @@ def _rebase_seek_seconds(
     start_frame: int,
     source_fps: float,
     timeline_rate: Fraction,
+    *,
+    dest_frame: int = 0,
 ) -> float:
-    """Rebase a raw-clip seek timestamp into a clip trimmed starting at ``start_frame``."""
+    """Rebase a raw-clip seek timestamp into a trimmed or packed-segment upscaled clip."""
     orig_in_exec = _truncate_seek_seconds(max(0.0, orig_in_point))
     orig_first = source_frame_index(orig_in_exec, False, 0, timeline_rate, source_fps)
-    rel_frame = max(0, orig_first - start_frame)
+    rel_frame = dest_frame + max(0, orig_first - start_frame)
     if abs(source_fps - float(timeline_rate)) <= _SAME_FPS_TOLERANCE:
         return _truncate_seek_seconds(rel_frame / source_fps)
-    raw_rebased = max(0.0, orig_in_exec - start_frame / source_fps)
+    local_in = max(0.0, orig_in_exec - start_frame / source_fps)
+    raw_rebased = dest_frame / source_fps + local_in
     rebased = _truncate_seek_seconds(raw_rebased)
     got = source_frame_index(rebased, False, 0, timeline_rate, source_fps)
     if got < rel_frame:
@@ -981,6 +985,89 @@ def _rebase_seek_seconds(
     return rebased
 
 
+def _merge_frame_intervals(
+    intervals: Sequence[tuple[int, int]], *, min_gap: int
+) -> list[tuple[int, int]]:
+    """Merge sorted/unsorted half-open ``[start, end)`` intervals separated by ``< min_gap``."""
+    ordered = sorted((s, e) for s, e in intervals if e > s)
+    if not ordered:
+        return []
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if s - prev_e < min_gap:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _build_disjoint_upscale_window(
+    span_bounds: Sequence[tuple[int, int, float]],
+    *,
+    same_rate: bool,
+    source_fps: float,
+    clip_frames: int,
+    pad: int,
+) -> UpscaleWindow | None:
+    """Build a multi-segment ``UpscaleWindow`` skipping unused interior frame gaps."""
+    padded: list[tuple[int, int]] = []
+    for first_src, end_src, in_exec in span_bounds:
+        if first_src >= clip_frames:
+            continue
+        clamped_end = min(clip_frames, max(first_src + 1, end_src))
+        seg_s = max(0, first_src - pad)
+        if not same_rate:
+            phase_anchor = max(0, math.floor(in_exec * source_fps + 1e-9))
+            seg_s = min(seg_s, phase_anchor)
+        seg_e = min(clip_frames, clamped_end + pad)
+        padded.append((seg_s, seg_e))
+    merged = _merge_frame_intervals(padded, min_gap=_MIN_TRIM_SAVED_FRAMES)
+    if len(merged) < 2:
+        return None
+
+    # Expand short disjoint segments up to _MIN_TRIMMED_UPSCALE_FRAMES, then re-merge if they meet.
+    expanded: list[tuple[int, int]] = []
+    for seg_s, seg_e in merged:
+        seg_len = seg_e - seg_s
+        if seg_len < _MIN_TRIMMED_UPSCALE_FRAMES:
+            deficit = _MIN_TRIMMED_UPSCALE_FRAMES - seg_len
+            add_head = min(seg_s, deficit // 2)
+            seg_s -= add_head
+            deficit -= add_head
+            add_tail = min(clip_frames - seg_e, deficit)
+            seg_e += add_tail
+            deficit -= add_tail
+            if deficit > 0:
+                seg_s = max(0, seg_s - deficit)
+        expanded.append((seg_s, seg_e))
+    merged = _merge_frame_intervals(expanded, min_gap=_MIN_TRIM_SAVED_FRAMES)
+    if len(merged) < 2 or len(merged) > 32:
+        return None
+    if any(e - s < _MIN_TRIMMED_UPSCALE_FRAMES for s, e in merged):
+        return None
+    packed_frames = sum(e - s for s, e in merged)
+    if clip_frames - packed_frames < _MIN_TRIM_SAVED_FRAMES:
+        return None
+
+    segments: list[UpscaleSegment] = []
+    dest = 0
+    for seg_s, seg_e in merged:
+        length = seg_e - seg_s
+        segments.append(UpscaleSegment(start_frame=seg_s, frames=length, dest_frame=dest))
+        dest += length
+    min_needed = min(s for s, _, _ in span_bounds if s < clip_frames)
+    max_needed = min(clip_frames, max(max(s + 1, e) for s, e, _ in span_bounds if s < clip_frames))
+    return UpscaleWindow(
+        start_frame=segments[0].start_frame,
+        frames=packed_frames,
+        margin_head=max(0, min_needed - segments[0].start_frame),
+        margin_tail=max(0, (segments[-1].start_frame + segments[-1].frames) - max_needed),
+        source_fps=source_fps,
+        segments=segments,
+    )
+
+
 def _window_from_frame_spans(
     spans: Sequence[tuple[float, bool, int]],
     *,
@@ -988,14 +1075,17 @@ def _window_from_frame_spans(
     source_fps: float,
     clip_frames: int,
     margin_frames: int,
+    allow_disjoint: bool = False,
 ) -> UpscaleWindow | None:
-    """Compute a minimal contiguous ``UpscaleWindow`` covering all played ``spans``.
+    """Compute a minimal ``UpscaleWindow`` covering all played ``spans``.
 
     Each span is ``(in_point_seconds, drop_first_frame, total_timeline_frames)`` in raw-clip
     coordinates. Supports both equal-FPS and cross-FPS clips (for example 12 or 16 fps sources
     conformed to a 24 fps timeline), expanding short windows up to
     ``_MIN_TRIMMED_UPSCALE_FRAMES`` when the source is long enough so temporal upscalers always
-    receive enough frames without falling back to the full untrimmed clip.
+    receive enough frames without falling back to the full untrimmed clip. When
+    ``allow_disjoint`` is True and spans leave unused interior gaps >= ``_MIN_TRIM_SAVED_FRAMES``,
+    returns a segmented ``UpscaleWindow`` so unused interior frames are never upscaled.
     """
     fps_val = float(fps)
     if (
@@ -1011,6 +1101,7 @@ def _window_from_frame_spans(
     needed_start: int | None = None
     needed_end: int | None = None
     earliest_in: float | None = None
+    span_bounds: list[tuple[int, int, float]] = []
     for raw_in, drop_first, span_frames in spans:
         if isinstance(span_frames, bool) or span_frames <= 0 or isinstance(raw_in, bool):
             continue
@@ -1025,6 +1116,7 @@ def _window_from_frame_spans(
         )
         # Keep 1 extra tail frame on cross-FPS sources to absorb exact half-tick ties.
         end_src = last_src + 1 + (0 if same_rate else 1)
+        span_bounds.append((first_src, end_src, in_exec))
         if needed_start is None or first_src < needed_start:
             needed_start = first_src
         if needed_end is None or end_src > needed_end:
@@ -1035,8 +1127,18 @@ def _window_from_frame_spans(
         return None
     if needed_start >= clip_frames:
         return None
-    clamped_end = min(clip_frames, max(needed_start + 1, needed_end))
     pad = max(0, margin_frames)
+    if allow_disjoint and len(span_bounds) >= 2:
+        disjoint = _build_disjoint_upscale_window(
+            span_bounds,
+            same_rate=same_rate,
+            source_fps=source_fps,
+            clip_frames=clip_frames,
+            pad=pad,
+        )
+        if disjoint is not None:
+            return disjoint
+    clamped_end = min(clip_frames, max(needed_start + 1, needed_end))
     win_start = max(0, needed_start - pad)
     if not same_rate:
         # Keep win_start <= floor(earliest_in * source_fps) so rebased -ss stays >= 0 and
@@ -1138,6 +1240,68 @@ def _apply_upscaled_window_to_plan(
         timeline_rate,
         win.source_fps,
     )
+    raw_segments = getattr(win, "segments", None)
+    if raw_segments:
+        expected_dest = 0
+        prev_end = -1
+        matched_seg: UpscaleSegment | None = None
+        last_idx = len(raw_segments) - 1
+        for seg_idx, seg in enumerate(raw_segments):
+            if (
+                not isinstance(seg, UpscaleSegment)
+                or isinstance(seg.start_frame, bool)
+                or isinstance(seg.frames, bool)
+                or isinstance(seg.dest_frame, bool)
+                or seg.start_frame < 0
+                or seg.frames < 1
+                or seg.dest_frame != expected_dest
+                or seg.start_frame < prev_end
+            ):
+                log.warning(
+                    "%s: invalid upscaled window segments (%r); using untrimmed source",
+                    plan.shot_id,
+                    win,
+                )
+                return plan
+            seg_end = seg.start_frame + seg.frames
+            if matched_seg is None and seg.start_frame <= orig_first:
+                if orig_last < seg_end:
+                    matched_seg = seg
+                elif seg_idx == last_idx:
+                    raw_frames = (
+                        _probe_raw_frame_count(plan.source) if plan.source is not None else None
+                    )
+                    if raw_frames is not None and seg_end >= raw_frames:
+                        matched_seg = seg
+            prev_end = seg_end
+            expected_dest += seg.frames
+        if expected_dest != win.frames or matched_seg is None:
+            log.warning(
+                "%s: upscaled segments do not cover needed frames [%d..%d]; using untrimmed source",
+                plan.shot_id,
+                orig_first,
+                orig_last,
+            )
+            return plan
+        new_head_handle = _rebase_seek_seconds(
+            orig_in_exec,
+            matched_seg.start_frame,
+            win.source_fps,
+            timeline_rate,
+            dest_frame=matched_seg.dest_frame,
+        )
+        seg_end = matched_seg.start_frame + matched_seg.frames
+        rem_src_frames = max(0, seg_end - (orig_last + 1))
+        eff_tail = max(0.0, plan.tail_handle - max(0.0, plan.sync_delay))
+        new_tail_handle = round(min(eff_tail, rem_src_frames / win.source_fps), 4)
+        return replace(
+            plan,
+            source=upscaled_path,
+            head_handle=new_head_handle,
+            sync_delay=0.0,
+            tail_handle=new_tail_handle,
+            actual_fps=None,
+        )
     win_end = win.start_frame + win.frames
     if orig_first < win.start_frame:
         log.warning(
@@ -1520,6 +1684,8 @@ def plan_upscale_windows(
     *,
     force: bool = False,
     margin_frames: int | None = None,
+    unused_shot_ids_out: set[str] | None = None,
+    intercut_shot_ids_out: set[str] | None = None,
 ) -> dict[str, UpscaleWindow | None]:
     """Compute exact pre-upscale trim windows matching assembly (including intercut and xfade).
 
@@ -1563,6 +1729,7 @@ def plan_upscale_windows(
     )
 
     base_plans = plan_clips(project, manifest, force=True, draft=True)
+    raw_video_ids = {p.shot_id for p in base_plans if p.is_video and p.source is not None}
     plans = list(base_plans)
     if _will_intercut(video_cfg, manifest, analysis):
         plans = intercut_plans(
@@ -1573,6 +1740,13 @@ def plan_upscale_windows(
             anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
             fps_rate=timeline_rate,
         )
+    if intercut_shot_ids_out is not None:
+        for s in manifest.shots:
+            if (s.coverage_group or "").strip():
+                intercut_shot_ids_out.add(s.id)
+        for p in plans:
+            if p.source_shot_id and p.source_shot_id != p.shot_id:
+                intercut_shot_ids_out.add(p.source_shot_id)
     plans = apply_tail_cutaway_plans(
         plans,
         manifest,
@@ -1636,7 +1810,14 @@ def plan_upscale_windows(
                 source_fps=src_fps,
                 clip_frames=clip_frames,
                 margin_frames=pad,
+                allow_disjoint=True,
             )
+            continue
+        if shot.id in raw_video_ids:
+            # 0 frames of this video clip are used in the resolved assembly plan.
+            windows[shot.id] = None
+            if unused_shot_ids_out is not None:
+                unused_shot_ids_out.add(shot.id)
             continue
         chosen = shot.video.selected or (shot.video.best_attempt() if force else None)
         if chosen is None:
@@ -2425,7 +2606,7 @@ def intercut_plans(
             if run and (
                 cur_cov_group != run_coverage_group
                 or cur_section != run_section
-                or cur_setting != run_setting
+                or (not cur_cov_group and cur_setting != run_setting)
             ):
                 _flush()
             if not run:

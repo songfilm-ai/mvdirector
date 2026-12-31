@@ -144,6 +144,15 @@ class TemporalSpec(StrictModel):
     fixed_frames: int | None = Field(default=None, ge=1)
     min_duration_sec: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     max_duration_sec: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    max_coverage_take_sec: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional recommended maximum duration in seconds for each consolidated "
+            "multi-take coverage clip on this workflow profile."
+        ),
+    )
     audio_vae_offset_seconds: float | None = Field(
         default=None, ge=-0.25, le=0.25, allow_inf_nan=False
     )
@@ -162,6 +171,7 @@ class TemporalSpec(StrictModel):
         "fixed_frames",
         "min_duration_sec",
         "max_duration_sec",
+        "max_coverage_take_sec",
         "audio_vae_offset_seconds",
         mode="before",
     )
