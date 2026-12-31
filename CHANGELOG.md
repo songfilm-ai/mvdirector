@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.17.0] - 2026-12-31
+
+Minor release: vocal delivery is now measured from audio, and Vision QC reports a typed defect taxonomy instead of prose that downstream code re-parsed with regexes (SF-113, SF-114).
+
+### Added
+
+- **Audio-measured vocal delivery** (#310, SF-113): stem analysis now detects loud, aperiodic harsh/screamed vocals (`HARSH_DELIVERY_CUE = "harsh_vocal_energy"`) alongside the existing whisper and belt regimes, kept disjoint at -14 dBFS. Delivery is classified over 0.5 s active-frame windows, so breath pauses no longer read as whispers.
+- **`TrackProfile.harsh_vocals` and `TrackProfile.whispered_vocals`** (#310): optional fields that refine `extreme_vocals`; `schemas/analysis.schema.json` is updated.
+- **`DefectTag` taxonomy** (#311, SF-114): an 18-member closed enum (`camera_angle`, `framing`, `subject_count`, `background_drift`, `prop_duplication`, `plate_mismatch`, `anatomy_hand`, `pose_mismatch`, `lipsync_tracking` and others), grouped into structural, conditioning and temporal tag sets.
+- **Structured `CheckResult` fields** (#311): optional `defect_tags`, `repair_scope` (`localized_inpaint` / `structural_regenerate`) and `present_in_frame1`; `schemas/manifest.schema.json` is updated. Vision QC and deterministic checks (prop drift, mirror, trademark, hand crop) fill them.
+
+### Changed
+
+- **Extreme-vocal detection** (#310): when the vocal stem has measured activity, audio decides and style prose cannot override it. Without a vocal stem it falls back to a clause-scoped text parse with no word dictionary, so instrument descriptions such as "growling synth bass", "screaming guitar" or "whispered hi-hats" no longer set `extreme_vocals`.
+- **Per-span lip-sync gating** (#310): predominantly aperiodic (screamed or whispered) vocal spans are kept out of lip-sync shots. Gating switches off when such vocals cover more than 85% of the track, so an all-screamed song still gets lip-sync shots.
+- **Genre bonus** (#310): the +1.5 `rock` bonus now applies only to `harsh_vocals`; whispered and vocoder tracks no longer get it.
+- **Retry, repair and model-limit routing** (#311): `retry.py` and `generation/runner.py` route from `defect_tags`, `repair_scope` and `present_in_frame1` instead of 14+ prose-parsing regexes (`retry.py` goes from 15 regexes to 4). `detect_model_limit` aborts early only on real persistent ceilings, never on ordinary `framing`, `plate_mismatch` or `anatomy_hand` misses.
+- **Vision verdict parsing** (#311): tags are normalised for case, spaces and hyphens, deduplicated and capped at 8; unknown tags are dropped.
+
+### Fixed
+
+- **Linear-time style clause splitting** (#310): long whitespace runs in a pasted `style.md` no longer cause quadratic regex backtracking (50k spaces took minutes before this fix).
+
+### Compatibility
+
+- All new fields are optional and omitted when unset, so older manifests and analyses load unchanged. Judges that return the legacy `defect_scope` / `frame1_defect` keys are bridged to the new fields.
+- Checks recorded before 2.17 carry no `defect_tags` and their prose is no longer parsed. Only the `structural_defect` metric that 2.16 already wrote still triggers structural regeneration; background-drift, conditioning and model-limit routing apply once the shot is QC'd again.
+
 ## [2.16.0] - 2026-12-30
 
 Minor release: structured shot semantics replace prose dictionaries. The planner now emits typed people, locomotion, lighting and focal-object hints; QC waivers and preflight coverage read those hints instead of regex word lists. Vocal and language detection also moves to linear-time structural parsing (SF-115–SF-119).
