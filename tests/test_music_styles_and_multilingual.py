@@ -241,7 +241,13 @@ class TestBeatlessDSPAndInstrumentalFixes:
             for e in rep.events
             if e.type == "vocal_delivery_regime" and e.director_cue == "intimate_macro_shallow_dof"
         ]
+        harsh_cues = [
+            e
+            for e in rep.events
+            if e.type == "vocal_delivery_regime" and e.director_cue == "harsh_vocal_energy"
+        ]
         assert whisper_cues == []
+        assert harsh_cues
 
     def test_extended_instrumental_span_detection(self) -> None:
         def _mk(i: int, start: float, end: float, stype: ShotType, lyrics: str = "") -> Shot:

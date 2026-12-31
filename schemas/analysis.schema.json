@@ -1406,8 +1406,20 @@
         },
         "extreme_vocals": {
           "default": false,
-          "description": "True when cues indicate screamed, whispered, or heavily processed vocals.",
+          "description": "True when sustained harsh/screamed, whispered, or heavily processed vocals reduce lip-sync reliability across a substantial share of the track.",
           "title": "Extreme Vocals",
+          "type": "boolean"
+        },
+        "harsh_vocals": {
+          "default": false,
+          "description": "True when measured vocal audio (or pre-analysis vocal-headed cues) indicates sustained screamed, growled, or harsh/distorted vocals.",
+          "title": "Harsh Vocals",
+          "type": "boolean"
+        },
+        "whispered_vocals": {
+          "default": false,
+          "description": "True when measured vocal audio (or pre-analysis vocal-headed cues) indicates sustained whispered or breathy aperiodic vocals.",
+          "title": "Whispered Vocals",
           "type": "boolean"
         },
         "non_4_4_or_free_time": {

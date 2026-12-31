@@ -910,3 +910,747 @@ def test_prepare_written_style_without_headings_is_unchanged() -> None:
 
 def test_capability_flag_is_exported() -> None:
     assert tuning.ANALYSIS_IGNORES_DIRECTOR_GUIDANCE is True
+
+
+@pytest.mark.parametrize(
+    ("style_text", "lyrics_text"),
+    [
+        ("Dark synth-pop, growling synth bass, punchy kick, smooth female vocals", ""),
+        ("Trap anthem with growling 808 and crisp hi-hats", ""),
+        ("Cyberpunk groove, growling, heavily saturated analog reese", ""),
+        ("Classic rock ballad with screaming guitar solo in the outro", ""),
+        ("Acid electro track with screaming 303 lead and bright pads", ""),
+        ("Chamber crossover with screaming violin and cello ostinato", ""),
+        ("The bass growls underneath while guitars scream over the chorus.", ""),
+        ("Nu-disco groove with growling chorus bass and warm Rhodes", ""),
+        ("Industrial dance with distorted guitars and harsh analog synths", ""),
+        ("Lo-fi jazz with whispered hi-hats and brushed snare", ""),
+        ("Retro synthwave with robotic synth arpeggio and gated snare", ""),
+        ("Growling synth bass and clean female vocals", ""),
+        ("Clean female vocals over growling synth bass", ""),
+        ("Screaming guitar solo with smooth male vocals", ""),
+        ("Distorted guitars & soaring vocals", ""),
+        ("Growling 808 + angelic singing", ""),
+        ("Clean vocals with distorted guitars", ""),
+        ("Growling synth bass / clean female vocals", ""),
+        ("Growling synth bass feat. clean female vocals", ""),
+        ("Instrumentation: growling synth bass — smooth female vocals", ""),
+        ("Dark synthwave – growling synth bass – clean female vocals", ""),
+        ("8-voice growling synth with clean melody", ""),
+        ("Multi-voice distorted synth pad", ""),
+        ("Single growling bass pulse", ""),
+        ("Growling chord voicing and warm Rhodes", ""),
+        ("Whispered hi-hats and belted vocals", ""),
+        (
+            "Melodic pop with clean vocals",
+            "[Intro – growling synth bass]\nLa la la\n[Solo – screaming guitar]\n",
+        ),
+        ("Dark metalcore, screamed vocals, instrumental only", ""),
+        ("Clean indie pop, -screamed vocals, avoid vocoder, no harsh vocals", ""),
+    ],
+)
+def test_zero_dictionary_text_fallback_ignores_instrumental_descriptors(
+    style_text: str, lyrics_text: str
+) -> None:
+    profile = tuning.profile_track(lyrics_text=lyrics_text, style_text=style_text)
+    assert profile.extreme_vocals is False
+    assert profile.harsh_vocals is False
+    assert profile.whispered_vocals is False
+
+
+@pytest.mark.parametrize(
+    ("style_text", "lyrics_text", "expect_harsh", "expect_whisper", "expect_extreme"),
+    [
+        ("Aggressive track with screamed vocals and pounding drums", "", True, False, True),
+        ("Dark groove with growled lead vocals", "", True, False, True),
+        ("Alt rock where the vocalist screams in the bridge", "", True, False, True),
+        ("Melodic metalcore, 140 BPM", "", True, False, True),
+        ("Technical death metal with blast beats", "", True, False, True),
+        ("Death growl over heavy drop-tuned riffs", "", True, False, True),
+        ("Fry scream over dark atmospheric guitars", "", True, False, True),
+        ("Post-hardcore anthem with screaming chorus", "", True, False, True),
+        ("Lo-fi punk with distorted vocals", "", True, False, True),
+        ("Industrial track with harsh vocals", "", True, False, True),
+        ("Alt rock", "[Chorus: screamed]\nBreak the walls down\n", True, False, True),
+        ("Alt rock", "[Screamed]\nBreak the walls down\n", True, False, True),
+        ("Alt rock", "[Verse 1]\n[Screamed] Break the walls down\n", True, False, True),
+        ("Alt rock", "[Chorus: distorted]\nStatic in the air\n", True, False, True),
+        ("Alt rock", "[Chorus: distorted, raw vocals]\nStatic in the air\n", True, False, True),
+        ("Alt rock", "[Chorus: screamed and whispered]\nPush and pull\n", True, True, True),
+        ("Dream pop with whispered vocals", "", False, True, True),
+        ("Dream pop with whispered voice", "", False, True, True),
+        ("Industrial rock with harsh female voice", "", True, False, True),
+        ("Garage punk with distorted voice", "", True, False, True),
+        ("Electro track with robotic voice", "", False, False, True),
+        ("Indie pop", "[Intro]\n[Whispered] Stay quiet now\n", False, True, True),
+        ("Dream pop with whispered and breathy vocals", "", False, True, True),
+        ("Dream pop with whispered / breathy vocals", "", False, True, True),
+        ("Post-hardcore with screamed and clean vocals", "", True, False, True),
+        ("Post-hardcore with screamed / clean vocals", "", True, False, True),
+        ("Atmospheric ballad, whispered intro with soft strings", "", False, True, True),
+        ("Indie pop", "[Bridge: almost whispered]\nStay quiet now\n", False, True, True),
+        ("Electro-funk with vocoder melodies", "", False, False, True),
+        ("Synth-pop with robotic vocals", "", False, False, True),
+    ],
+)
+def test_zero_dictionary_text_fallback_classifies_vocal_delivery_cleanly(
+    style_text: str,
+    lyrics_text: str,
+    expect_harsh: bool,
+    expect_whisper: bool,
+    expect_extreme: bool,
+) -> None:
+    profile = tuning.profile_track(lyrics_text=lyrics_text, style_text=style_text)
+    assert profile.harsh_vocals is expect_harsh
+    assert profile.whispered_vocals is expect_whisper
+    assert profile.extreme_vocals is expect_extreme
+
+
+def _synth_clean_vocal_wave(
+    dur_sec: float, sr: int, *, amp: float = 0.25, f0: float = 240.0
+) -> np.ndarray:
+    t = np.arange(int(dur_sec * sr), dtype=np.float64) / float(sr)
+    sig = (
+        amp * np.sin(2.0 * np.pi * f0 * t)
+        + 0.45 * amp * np.sin(2.0 * np.pi * 2.0 * f0 * t)
+        + 0.20 * amp * np.sin(2.0 * np.pi * 3.0 * f0 * t)
+    )
+    return np.column_stack([sig, sig]).astype(np.float32)
+
+
+def _synth_scream_wave(dur_sec: float, sr: int, *, seed: int = 11, amp: float = 0.5) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    noise = amp * rng.standard_normal(int(dur_sec * sr))
+    return np.column_stack([noise, noise]).astype(np.float32)
+
+
+def _synth_whisper_wave(dur_sec: float, sr: int, *, seed: int = 19) -> np.ndarray:
+    from scipy import signal
+
+    rng = np.random.default_rng(seed)
+    n = int(dur_sec * sr)
+    raw = rng.standard_normal(n)
+    sos = signal.butter(4, [2200.0, 6200.0], btype="bandpass", fs=sr, output="sos")
+    airy = signal.sosfiltfilt(sos, raw)
+    airy = airy / max(float(np.sqrt(np.mean(airy * airy))), 1e-9) * 0.035  # ~ -29 dBFS
+    return np.column_stack([airy, airy]).astype(np.float32)
+
+
+def test_audio_first_clean_vocals_override_prose_and_noisy_instrumental_stems() -> None:
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+
+    sr = 22050
+    dur = 12.0
+    voc = _synth_clean_vocal_wave(dur, sr, amp=0.35, f0=260.0)
+    # Noisy growling bass/synth in the bass stem at lower level so vocals dominate clean mask.
+    bass = _synth_scream_wave(dur, sr, seed=3, amp=0.10)
+    report = analyze_stem_autopsy({"vocals": voc, "bass": bass}, sr=sr, use_ml=False)
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=120.0,
+        beats=[0.5 * i for i in range(24)],
+        bars=[2.0 * i for i in range(6)],
+        bar_intensity=[0.7] * 6,
+        vocal_windows=[TimeSpan(start=0.0, end=dur)],
+        stem_autopsy=report,
+    )
+    # Even if prose falsely mentions harsh/screamed cues, measured clean vocal audio wins.
+    profile = tuning.profile_track(
+        style_text="Growling synth bass, screaming guitar solo, screamed vocals",
+        lyrics_text="[Chorus: screamed]\nClean melody line\n",
+        analysis=analysis,
+    )
+    assert profile.harsh_vocals is False
+    assert profile.whispered_vocals is False
+    assert profile.extreme_vocals is False
+
+
+def test_audio_first_detects_harsh_screamed_vocals_with_no_style_text() -> None:
+    from mvdirector.audio import genre as genre_mod
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+    from mvdirector.models import HARSH_DELIVERY_CUE
+
+    sr = 22050
+    dur = 10.0
+    scream = _synth_scream_wave(dur, sr, seed=42, amp=0.5)
+    report = analyze_stem_autopsy({"vocals": scream}, sr=sr, use_ml=False)
+    assert any(
+        e.type == "vocal_delivery_regime" and e.director_cue == HARSH_DELIVERY_CUE
+        for e in report.events
+    )
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=136.0,
+        beats=[0.44 * i for i in range(22)],
+        bars=[1.76 * i for i in range(5)],
+        bar_intensity=[0.9] * 5,
+        vocal_windows=[TimeSpan(start=0.0, end=dur)],
+        stem_autopsy=report,
+    )
+    # Works with empty style.md and non-English / empty lyrics (language-agnostic).
+    profile = tuning.profile_track(style_text="", lyrics_text="", analysis=analysis)
+    assert profile.harsh_vocals is True
+    assert profile.whispered_vocals is False
+    assert profile.extreme_vocals is True
+
+    inferred = genre_mod.infer_genre(style_text="", tempo_bpm=136.0, profile=profile)
+    assert inferred.genre == "rock"
+
+
+def test_audio_first_whispered_track_does_not_trigger_rock_genre() -> None:
+    from mvdirector.audio import genre as genre_mod
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+
+    sr = 22050
+    dur = 10.0
+    whisper = _synth_whisper_wave(dur, sr, seed=29)
+    report = analyze_stem_autopsy({"vocals": whisper}, sr=sr, use_ml=False)
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=118.0,
+        beats=[0.5 * i for i in range(20)],
+        bars=[2.0 * i for i in range(5)],
+        bar_intensity=[0.4] * 5,
+        vocal_windows=[TimeSpan(start=0.0, end=dur)],
+        stem_autopsy=report,
+    )
+    profile = tuning.profile_track(style_text="", lyrics_text="", analysis=analysis)
+    assert profile.whispered_vocals is True
+    assert profile.harsh_vocals is False
+    assert profile.extreme_vocals is True
+
+    inferred = genre_mod.infer_genre(style_text="", tempo_bpm=118.0, profile=profile)
+    assert inferred.genre != "rock"
+
+
+def test_mixed_delivery_gates_aperiodic_spans_without_blanket_capping_clean_chorus() -> None:
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+    from mvdirector.config import VideoConfig
+    from mvdirector.planning.segmenter import segment
+
+    sr = 22050
+    # 4s whispered intro + 2s silence + 14s clean sung chorus (20s total, 22% whispered).
+    whisper_intro = _synth_whisper_wave(4.0, sr, seed=5)
+    gap = np.zeros((int(2.0 * sr), 2), dtype=np.float32)
+    clean_chorus = _synth_clean_vocal_wave(14.0, sr, amp=0.35, f0=290.0)
+    voc = np.vstack([whisper_intro, gap, clean_chorus])
+    dur = voc.shape[0] / float(sr)
+
+    report = analyze_stem_autopsy({"vocals": voc}, sr=sr, use_ml=False)
+    bars = [2.0 * i for i in range(10)]
+    beats = [0.5 * i for i in range(40)]
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=120.0,
+        beats=beats,
+        bars=bars,
+        bar_intensity=[0.4, 0.4, 0.3, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+        vocal_windows=[TimeSpan(start=0.0, end=4.0), TimeSpan(start=6.0, end=20.0)],
+        stem_autopsy=report,
+    )
+
+    profile = tuning.profile_track(
+        lyrics_text="[Intro – whispered]\nSoft line\n[Chorus]\nClean singing line\n",
+        analysis=analysis,
+    )
+    # Short whispered intro (<35% of vocal audio) does NOT trigger a track-wide 0.30 cap.
+    assert profile.extreme_vocals is False
+    assert profile.whispered_vocals is False
+    assert profile.harsh_vocals is False
+
+    # Per-span gating still routes the whispered intro to PERFORMANCE while keeping chorus LIPSYNC.
+    segs = segment(
+        analysis, VideoConfig(cut_mode="bars", min_clip_seconds=3.5, max_clip_seconds=5.0)
+    )
+    intro_segs = [s for s in segs if s.end <= 4.5]
+    chorus_segs = [s for s in segs if s.start >= 6.0]
+    assert intro_segs and all(s.type is ShotType.PERFORMANCE for s in intro_segs)
+    assert chorus_segs and all(s.type is ShotType.LIPSYNC for s in chorus_segs)
+
+
+def test_predominantly_harsh_track_retains_lipsync_candidates_under_budget_cap() -> None:
+    from mvdirector.config import VideoConfig
+    from mvdirector.models import HARSH_DELIVERY_CUE, StemAutopsyEvent, StemAutopsyReport
+    from mvdirector.planning.segmenter import segment
+
+    # 100% screamed track: segmenter must NOT collapse lip-sync to 0 shots; max_lipsync_share=0.30
+    # handles budgeting cleanly.
+    report = StemAutopsyReport(
+        stem_active_spans={
+            "vocals": [TimeSpan(start=0.0, end=16.0)],
+            "drums": [],
+            "bass": [],
+            "harmony_fx": [],
+        },
+        events=[
+            StemAutopsyEvent(
+                event_id="evt_harsh_1",
+                stem="vocals",
+                type="vocal_delivery_regime",
+                audio_start_sec=0.0,
+                audio_end_sec=16.0,
+                visual_trigger_sec=0.0,
+                director_cue=HARSH_DELIVERY_CUE,
+                layer="performance_and_framing",
+                priority="high",
+            )
+        ],
+    )
+    analysis = Analysis(
+        duration=16.0,
+        tempo_bpm=120.0,
+        beats=[0.5 * i for i in range(32)],
+        bars=[2.0 * i for i in range(8)],
+        bar_intensity=[0.9] * 8,
+        vocal_windows=[TimeSpan(start=0.0, end=16.0)],
+        stem_autopsy=report,
+    )
+    profile = tuning.profile_track(analysis=analysis)
+    assert profile.harsh_vocals is True
+    assert profile.extreme_vocals is True
+    segs = segment(
+        analysis, VideoConfig(cut_mode="bars", min_clip_seconds=3.5, max_clip_seconds=5.0)
+    )
+    assert any(s.type is ShotType.LIPSYNC for s in segs)
+
+
+def test_vocoder_cue_persists_with_clean_audio_without_marking_harsh() -> None:
+    from mvdirector.models import StemAutopsyReport
+
+    report = StemAutopsyReport(
+        stem_active_spans={
+            "vocals": [TimeSpan(start=1.0, end=12.0)],
+            "drums": [],
+            "bass": [],
+            "harmony_fx": [],
+        },
+        events=[],
+    )
+    analysis = Analysis(
+        duration=12.0,
+        tempo_bpm=124.0,
+        beats=[0.5 * i for i in range(24)],
+        bars=[2.0 * i for i in range(6)],
+        bar_intensity=[0.7] * 6,
+        vocal_windows=[TimeSpan(start=1.0, end=12.0)],
+        stem_autopsy=report,
+    )
+    profile = tuning.profile_track(
+        style_text="French electro-pop with vocoder melodies",
+        analysis=analysis,
+    )
+    assert profile.extreme_vocals is True
+    assert profile.harsh_vocals is False
+    assert profile.whispered_vocals is False
+
+
+def test_clean_rhythmic_rap_vocals_do_not_false_trigger_harsh_delivery() -> None:
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+    from mvdirector.models import HARSH_DELIVERY_CUE
+
+    sr = 22050
+    rng = np.random.default_rng(77)
+    chunks: list[np.ndarray] = []
+    # Alternating 180ms voiced rhythmic syllables + 45ms unvoiced consonant bursts (~4.4 syl/s).
+    for _ in range(36):
+        chunks.append(_synth_clean_vocal_wave(0.18, sr, amp=0.30, f0=155.0))
+        burst = (0.08 * rng.standard_normal(int(0.045 * sr))).astype(np.float32)
+        chunks.append(np.column_stack([burst, burst]))
+    rap_voc = np.vstack(chunks)
+    report = analyze_stem_autopsy({"vocals": rap_voc}, sr=sr, use_ml=False)
+    harsh_events = [
+        e
+        for e in report.events
+        if e.type == "vocal_delivery_regime" and e.director_cue == HARSH_DELIVERY_CUE
+    ]
+    assert harsh_events == []
+
+
+def test_planner_vocal_dynamics_does_not_classify_harsh_scream_as_whisper() -> None:
+    from mvdirector.models import (
+        HARSH_DELIVERY_CUE,
+        AudioSlice,
+        Shot,
+        StemAutopsyEvent,
+        StemAutopsyReport,
+    )
+    from mvdirector.planning import planner as planner_mod
+
+    report = StemAutopsyReport(
+        stem_active_spans={
+            "vocals": [TimeSpan(start=0.0, end=8.0)],
+            "drums": [],
+            "bass": [],
+            "harmony_fx": [],
+        },
+        events=[
+            StemAutopsyEvent(
+                event_id="evt_harsh_1",
+                stem="vocals",
+                type="vocal_delivery_regime",
+                audio_start_sec=0.0,
+                audio_end_sec=8.0,
+                visual_trigger_sec=0.0,
+                director_cue=HARSH_DELIVERY_CUE,
+                layer="performance_and_framing",
+                priority="high",
+                metrics={"hnr_db": 1.1, "rms_rel_median_db": 0.0},
+            )
+        ],
+    )
+    analysis = Analysis(
+        duration=8.0,
+        tempo_bpm=140.0,
+        beats=[0.5 * i for i in range(16)],
+        bars=[2.0 * i for i in range(4)],
+        bar_intensity=[0.95] * 4,
+        vocal_windows=[TimeSpan(start=0.0, end=8.0)],
+        stem_autopsy=report,
+    )
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        num_frames=97,
+        type=ShotType.LIPSYNC,
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s001.wav", start=0.0, end=4.0, head_handle=0.0
+        ),
+        lyrics="Breaking through the noise",
+        intensity=0.95,
+    )
+    bundle = planner_mod._collect_shot_musical_cues(shot, analysis)
+    assert bundle.vocal_dynamics is not None
+    assert bundle.vocal_dynamics.delivery_regime == "belt"
+
+
+def test_segmenter_aperiodic_gating_intersects_vocal_windows_and_avoids_starvation() -> None:
+    from mvdirector.models import WHISPER_DELIVERY_CUE, StemAutopsyEvent, StemAutopsyReport
+    from mvdirector.planning.segmenter import _is_sung_span
+
+    # 1. Aperiodic span [0.0, 3.0] extends outside vocal_window [2.5, 4.0]: only 0.5s of the
+    #    1.5s sung window (33% < 60%) is aperiodic, so the shot stays eligible for lip-sync.
+    report = StemAutopsyReport(
+        stem_active_spans={
+            "vocals": [TimeSpan(start=0.0, end=20.0)],
+            "drums": [],
+            "bass": [],
+            "harmony_fx": [],
+        },
+        events=[
+            StemAutopsyEvent(
+                event_id="evt_w_partial",
+                stem="vocals",
+                type="vocal_delivery_regime",
+                audio_start_sec=0.0,
+                audio_end_sec=3.0,
+                visual_trigger_sec=0.0,
+                director_cue=WHISPER_DELIVERY_CUE,
+                layer="performance_and_framing",
+                priority="medium",
+            )
+        ],
+    )
+    analysis = Analysis(
+        duration=20.0,
+        tempo_bpm=120.0,
+        beats=[0.5 * i for i in range(40)],
+        bars=[2.0 * i for i in range(10)],
+        bar_intensity=[0.7] * 10,
+        vocal_windows=[TimeSpan(start=2.5, end=4.0), TimeSpan(start=6.0, end=20.0)],
+        stem_autopsy=report,
+    )
+    assert _is_sung_span(analysis, 0.0, 4.0, 0.25, []) is True
+
+    # 2. Starvation guard: even if stem_active_spans["vocals"] is wide (20s), if 100% of
+    #    Whisper-refined vocal_windows ([0.0, 3.0]) is aperiodic, gating does NOT wipe out all
+    #    lip-sync shots.
+    starvation_analysis = analysis.model_copy(
+        update={"vocal_windows": [TimeSpan(start=0.0, end=3.0)]}
+    )
+    assert _is_sung_span(starvation_analysis, 0.0, 3.0, 0.25, []) is True
+
+
+@pytest.mark.parametrize("pause_ms", [180, 240, 280, 320])
+def test_breath_paused_screamed_vocals_preserve_harsh_regime_and_duration(pause_ms: int) -> None:
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+    from mvdirector.models import HARSH_DELIVERY_CUE, WHISPER_DELIVERY_CUE
+
+    sr = 22050
+    pause = np.zeros((int(round(pause_ms / 1000.0 * sr)), 2), dtype=np.float32)
+    chunks: list[np.ndarray] = []
+    for idx in range(6):
+        chunks.append(_synth_scream_wave(2.0, sr, seed=100 + idx, amp=0.5))
+        if idx < 5:
+            chunks.append(pause)
+    voc = np.vstack(chunks)
+    dur = voc.shape[0] / float(sr)
+
+    report = analyze_stem_autopsy({"vocals": voc}, sr=sr, use_ml=False)
+    harsh_events = [
+        e
+        for e in report.events
+        if e.type == "vocal_delivery_regime" and e.director_cue == HARSH_DELIVERY_CUE
+    ]
+    whisper_events = [
+        e
+        for e in report.events
+        if e.type == "vocal_delivery_regime" and e.director_cue == WHISPER_DELIVERY_CUE
+    ]
+    assert whisper_events == []
+    assert harsh_events
+    harsh_spans, _ = report.aperiodic_vocal_spans()
+    total_harsh = sum(sp.duration for sp in harsh_spans)
+    assert total_harsh >= 10.5, f"Lost harsh duration at {pause_ms}ms pause: {total_harsh:.2f}s"
+
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=140.0,
+        beats=[0.5 * i for i in range(int(dur * 2))],
+        bars=[2.0 * i for i in range(int(dur // 2))],
+        bar_intensity=[0.9] * int(dur // 2),
+        vocal_windows=[TimeSpan(start=0.0, end=dur)],
+        stem_autopsy=report,
+    )
+    profile = tuning.profile_track(analysis=analysis)
+    assert profile.harsh_vocals is True
+    assert profile.whispered_vocals is False
+    assert profile.extreme_vocals is True
+
+
+def test_dynamic_whispered_ballad_never_leaks_into_harsh_or_rock() -> None:
+    from scipy import signal
+
+    from mvdirector.audio import genre as genre_mod
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+    from mvdirector.models import HARSH_DELIVERY_CUE
+
+    sr = 22050
+    rng = np.random.default_rng(31)
+    sos = signal.butter(4, [2200.0, 6200.0], btype="bandpass", fs=sr, output="sos")
+
+    def _whisper_at(dur_s: float, target_rms: float) -> np.ndarray:
+        raw = signal.sosfiltfilt(sos, rng.standard_normal(int(dur_s * sr)))
+        scaled = raw / max(float(np.sqrt(np.mean(raw * raw))), 1e-9) * target_rms
+        return np.column_stack([scaled, scaled]).astype(np.float32)
+
+    # -28 dBFS whispered verses + 1s gap + -18 dBFS louder whispered chorus.
+    verse = _whisper_at(6.0, 0.04)
+    gap = np.zeros((sr, 2), dtype=np.float32)
+    chorus = _whisper_at(5.0, 0.125)
+    voc = np.vstack([verse, gap, chorus])
+    dur = voc.shape[0] / float(sr)
+
+    report = analyze_stem_autopsy({"vocals": voc}, sr=sr, use_ml=False)
+    harsh_events = [
+        e
+        for e in report.events
+        if e.type == "vocal_delivery_regime" and e.director_cue == HARSH_DELIVERY_CUE
+    ]
+    assert harsh_events == []
+
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=88.0,
+        beats=[0.68 * i for i in range(16)],
+        bars=[2.72 * i for i in range(4)],
+        bar_intensity=[0.3, 0.3, 0.5, 0.5],
+        vocal_windows=[TimeSpan(start=0.0, end=6.0), TimeSpan(start=7.0, end=dur)],
+        stem_autopsy=report,
+    )
+    profile = tuning.profile_track(analysis=analysis)
+    assert profile.harsh_vocals is False
+    assert genre_mod.infer_genre(style_text="", tempo_bpm=88.0, profile=profile).genre != "rock"
+
+
+def test_low_register_guttural_growl_detected_as_harsh() -> None:
+    from scipy import signal
+
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+    from mvdirector.models import HARSH_DELIVERY_CUE
+
+    sr = 22050
+    rng = np.random.default_rng(55)
+    dur = 8.0
+    raw = rng.standard_normal(int(dur * sr))
+    sos = signal.butter(4, [120.0, 750.0], btype="bandpass", fs=sr, output="sos")
+    low_growl = signal.sosfiltfilt(sos, raw)
+    low_growl = low_growl / max(float(np.sqrt(np.mean(low_growl * low_growl))), 1e-9) * 0.45
+    voc = np.column_stack([low_growl, low_growl]).astype(np.float32)
+
+    report = analyze_stem_autopsy({"vocals": voc}, sr=sr, use_ml=False)
+    assert any(
+        e.type == "vocal_delivery_regime" and e.director_cue == HARSH_DELIVERY_CUE
+        for e in report.events
+    )
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=130.0,
+        beats=[0.5 * i for i in range(16)],
+        bars=[2.0 * i for i in range(4)],
+        bar_intensity=[0.9] * 4,
+        vocal_windows=[TimeSpan(start=0.0, end=dur)],
+        stem_autopsy=report,
+    )
+    profile = tuning.profile_track(analysis=analysis)
+    assert profile.harsh_vocals is True
+    assert profile.extreme_vocals is True
+
+
+def test_full_mix_without_vocal_stem_falls_back_to_zero_dictionary_text() -> None:
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+
+    sr = 22050
+    dur = 8.0
+    mix = _synth_clean_vocal_wave(dur, sr, amp=0.30, f0=220.0)
+    # Full-mix autopsy with use_ml=False zero-fills the missing vocals stem.
+    report = analyze_stem_autopsy(None, master_audio=mix, sr=sr, use_ml=False)
+    assert report.stem_active_spans.get("vocals") == []
+
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=130.0,
+        beats=[0.5 * i for i in range(16)],
+        bars=[2.0 * i for i in range(4)],
+        bar_intensity=[0.8] * 4,
+        vocal_windows=[TimeSpan(start=0.5, end=7.5)],
+        lyric_lines=[
+            LyricLine(text="Break through the walls", section="Chorus", start=1.0, end=6.0)
+        ],
+        stem_autopsy=report,
+    )
+    metal = tuning.profile_track(
+        style_text="Aggressive metalcore with screamed vocals",
+        lyrics_text="[Chorus: screamed]\nBreak through the walls\n",
+        analysis=analysis,
+    )
+    assert metal.harsh_vocals is True
+    assert metal.extreme_vocals is True
+
+    pop = tuning.profile_track(
+        style_text="Electro-pop, growling synth bass and clean vocals",
+        lyrics_text="[Chorus]\nShining in the rain\n",
+        analysis=analysis,
+    )
+    assert pop.harsh_vocals is False
+    assert pop.extreme_vocals is False
+
+
+@pytest.mark.parametrize("leading_mode", ["whisper", "scream"])
+def test_seamless_transition_detects_leading_aperiodic_span_and_gates_per_shot(
+    leading_mode: str,
+) -> None:
+    from mvdirector.audio.stem_autopsy import analyze_stem_autopsy
+    from mvdirector.config import VideoConfig
+    from mvdirector.planning.segmenter import segment
+
+    sr = 22050
+    lead = (
+        _synth_whisper_wave(4.0, sr, seed=7)
+        if leading_mode == "whisper"
+        else _synth_scream_wave(4.0, sr, seed=8, amp=0.5)
+    )
+    # 150ms gap (< 200ms max_gap=20 bridge) into 12s clean sung chorus.
+    tiny_gap = np.zeros((int(0.15 * sr), 2), dtype=np.float32)
+    chorus = _synth_clean_vocal_wave(12.0, sr, amp=0.35, f0=310.0)
+    voc = np.vstack([lead, tiny_gap, chorus])
+    dur = voc.shape[0] / float(sr)
+
+    report = analyze_stem_autopsy({"vocals": voc}, sr=sr, use_ml=False)
+    harsh_spans, whisper_spans = report.aperiodic_vocal_spans()
+    if leading_mode == "whisper":
+        assert whisper_spans and whisper_spans[0].duration >= 3.0
+    else:
+        assert harsh_spans and harsh_spans[0].duration >= 3.0
+
+    bars = [2.0 * i for i in range(8)]
+    beats = [0.5 * i for i in range(32)]
+    analysis = Analysis(
+        duration=dur,
+        tempo_bpm=120.0,
+        beats=beats,
+        bars=bars,
+        bar_intensity=[0.6] * 8,
+        vocal_windows=[TimeSpan(start=0.0, end=dur)],
+        stem_autopsy=report,
+    )
+    segs = segment(
+        analysis, VideoConfig(cut_mode="bars", min_clip_seconds=3.5, max_clip_seconds=5.0)
+    )
+    lead_segs = [s for s in segs if s.end <= 4.2]
+    chorus_segs = [s for s in segs if s.start >= 4.5]
+    assert lead_segs and all(s.type is ShotType.PERFORMANCE for s in lead_segs)
+    assert chorus_segs and all(s.type is ShotType.LIPSYNC for s in chorus_segs)
+
+
+def test_seventy_thirty_metalcore_gates_screamed_verses_while_keeping_clean_chorus() -> None:
+    from mvdirector.config import VideoConfig
+    from mvdirector.models import HARSH_DELIVERY_CUE, StemAutopsyEvent, StemAutopsyReport
+    from mvdirector.planning.segmenter import segment
+
+    # 70% screamed verses [0..14s] + 30% clean sung chorus [14..20s].
+    report = StemAutopsyReport(
+        stem_active_spans={
+            "vocals": [TimeSpan(start=0.0, end=20.0)],
+            "drums": [],
+            "bass": [],
+            "harmony_fx": [],
+        },
+        events=[
+            StemAutopsyEvent(
+                event_id="evt_scream_verse",
+                stem="vocals",
+                type="vocal_delivery_regime",
+                audio_start_sec=0.0,
+                audio_end_sec=14.0,
+                visual_trigger_sec=0.0,
+                director_cue=HARSH_DELIVERY_CUE,
+                layer="performance_and_framing",
+                priority="high",
+            )
+        ],
+    )
+    analysis = Analysis(
+        duration=20.0,
+        tempo_bpm=120.0,
+        beats=[0.5 * i for i in range(40)],
+        bars=[2.0 * i for i in range(10)],
+        bar_intensity=[0.9] * 10,
+        vocal_windows=[TimeSpan(start=0.0, end=20.0)],
+        stem_autopsy=report,
+    )
+    profile = tuning.profile_track(analysis=analysis)
+    assert profile.harsh_vocals is True
+    assert profile.extreme_vocals is True
+
+    segs = segment(
+        analysis, VideoConfig(cut_mode="bars", min_clip_seconds=1.8, max_clip_seconds=2.5)
+    )
+    verse_segs = [s for s in segs if s.end <= 14.0]
+    chorus_segs = [s for s in segs if s.start >= 14.0]
+    assert verse_segs and all(s.type is ShotType.PERFORMANCE for s in verse_segs)
+    assert chorus_segs and all(s.type is ShotType.LIPSYNC for s in chorus_segs)
+
+
+def test_track_profile_harsh_or_whispered_syncs_extreme_vocals_invariant() -> None:
+    assert TrackProfile(harsh_vocals=True).extreme_vocals is True
+    assert TrackProfile(whispered_vocals=True).extreme_vocals is True
+    assert TrackProfile().extreme_vocals is False
+
+
+def test_style_clause_split_is_linear_on_long_whitespace_runs() -> None:
+    """``\\s+X\\s+`` split patterns backtracked quadratically on pasted whitespace (minutes)."""
+    import time
+
+    from mvdirector import tuning as _t
+
+    style = ("growling synth " + " " * 40_000 + "bass with " + " " * 40_000 + "clean vocals, ") * 2
+    t0 = time.perf_counter()
+    clauses = _t._split_style_clauses(style)
+    assert time.perf_counter() - t0 < 2.0
+    assert "growling synth bass" in clauses
+    harsh, whisper, _fx = _t._detect_text_vocal_delivery(
+        style, [f"Intro {' ' * 40_000}- whispered"]
+    )
+    assert (harsh, whisper) == (False, True)

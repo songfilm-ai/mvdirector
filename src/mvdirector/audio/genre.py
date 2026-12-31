@@ -515,8 +515,8 @@ def infer_genre(
         _add("edm", 2.0, "instrumental drops / vocal chops")
     if "drop" in tags or "build" in tags:
         _add("edm", 1.0, "[Drop]/[Build] section tags")
-    if profile and profile.extreme_vocals:
-        _add("rock", 1.5, "screamed / distorted vocal cues")
+    if profile and profile.harsh_vocals:
+        _add("rock", 1.5, "harsh / screamed vocal cues")
     if "solo" in tags or "breakdown" in tags:
         _add("rock", 0.5, "[Solo]/[Breakdown] section tags")
     if bpm is not None:
