@@ -53,6 +53,7 @@ from mvdirector.models import (
     RetryStrategy,
     SetDesign,
     Shot,
+    ShotSpec,
     ShotType,
     TimeSpan,
     VisualBible,
@@ -756,6 +757,7 @@ class TestPreflightStopwordHygieneAndRegexSafety:
                         "Lead holds a brass lantern by his hip as a column of commuters and "
                         "bystanders watch the steady march."
                     ),
+                    spec=ShotSpec(focal_objects=["brass lantern"]),
                 ),
                 Shot(
                     id="s002",
@@ -773,6 +775,7 @@ class TestPreflightStopwordHygieneAndRegexSafety:
                         "Lead raises a brass lantern near his hip while a column of pedestrians "
                         "and marchers join the march."
                     ),
+                    spec=ShotSpec(focal_objects=["brass lantern"]),
                 ),
                 Shot(
                     id="s003",
@@ -790,6 +793,7 @@ class TestPreflightStopwordHygieneAndRegexSafety:
                         "Lead carries a brass lantern at his hip past a column of onlookers and "
                         "neighbors along the march."
                     ),
+                    spec=ShotSpec(focal_objects=["brass lantern"]),
                 ),
             ],
         )

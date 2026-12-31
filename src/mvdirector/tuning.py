@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import yaml
@@ -69,10 +69,286 @@ _NEGATIVE_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Structural clause/token framing for nationality words that also name instruments
+# (e.g., "French horn", "English horn", "French and English horns", "Solo horn (French)")
+# without maintaining an instrument exclusion dictionary.
+_CLAUSE_SPLIT_RE = re.compile(r"[,;\n|]+")
+_CONTEXT_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:[-'][A-Za-zÀ-ÖØ-öø-ÿ]+)*|[&/()[\].,:–—-]")
+_COORD_JOINERS = frozenset({"and", "or", "&", "/", "-"})
+_CLAUSE_BREAK_TOKENS = frozenset({",", ".", ":", "(", ")", "[", "]", "–", "—"})
+_PREP_STOP_WORDS = frozenset(
+    {
+        "in",
+        "on",
+        "at",
+        "with",
+        "over",
+        "under",
+        "behind",
+        "above",
+        "into",
+        "from",
+        "for",
+        "to",
+        "of",
+        "by",
+        "through",
+        "during",
+        "throughout",
+        "then",
+        "only",
+        "after",
+        "before",
+        "against",
+        "near",
+        "beside",
+    }
+)
+_LANG_COORDINATABLE_WORDS = frozenset(
+    {
+        "english",
+        "french",
+        "français",
+        "francais",
+        "spanish",
+        "español",
+        "espanol",
+        "spanglish",
+        "korean",
+        "hangul",
+        "mandarin",
+        "cantonese",
+        "chinese",
+        "japanese",
+        "vietnamese",
+        "indonesian",
+        "malay",
+        "portuguese",
+        "italian",
+        "italiano",
+        "german",
+        "deutsch",
+        "tagalog",
+        "filipino",
+        "russian",
+        "arabic",
+        "hindi",
+        "thai",
+        "greek",
+        "hebrew",
+        "bengali",
+        "punjabi",
+        "gujarati",
+        "tamil",
+        "telugu",
+        "kannada",
+        "malayalam",
+        "georgian",
+        "armenian",
+        "amharic",
+        "khmer",
+        "burmese",
+        "myanmar",
+        "lao",
+    }
+)
+_LANG_VOCAL_HEADS = frozenset(
+    {
+        "language",
+        "languages",
+        "speaking",
+        "lyric",
+        "lyrics",
+        "vocal",
+        "vocals",
+        "vocalist",
+        "vocalists",
+        "singer",
+        "singers",
+        "singing",
+        "voice",
+        "voices",
+        "rap",
+        "rapper",
+        "rappers",
+        "rapping",
+        "chanson",
+        "verse",
+        "verses",
+        "chorus",
+        "choruses",
+        "bridge",
+        "bridges",
+        "hook",
+        "hooks",
+        "line",
+        "lines",
+        "duet",
+        "duets",
+        "choir",
+        "choirs",
+        "chant",
+        "chants",
+        "song",
+        "songs",
+        "track",
+        "tracks",
+    }
+)
+_LANG_PAREN_PREFIX_OK = _LANG_VOCAL_HEADS | frozenset(
+    {"bilingual", "multilingual", "trilingual", "polyglot", "intro", "outro"}
+)
+_LANG_IMMEDIATE_GENRE_HEADS = frozenset(
+    {
+        "pop",
+        "k-pop",
+        "kpop",
+        "j-pop",
+        "jpop",
+        "c-pop",
+        "cpop",
+        "hip-hop",
+        "hiphop",
+        "rock",
+        "indie",
+        "folk",
+        "ballad",
+        "ballads",
+        "reggaeton",
+        "soul",
+        "rnb",
+        "blues",
+        "country",
+        "punk",
+        "metal",
+        "drill",
+        "trap",
+        "disco",
+        "funk",
+    }
+)
+_FRENCH_ENDONYM_RE = re.compile(r"\b(?:français|francais)\b", re.IGNORECASE)
+
+
+def _tokenize_for_context(
+    text: str,
+    *,
+    split_words: frozenset[str],
+    preserve_compounds: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Tokenize ``text`` linearly, splitting hyphenated compounds on ``split_words``."""
+    out: list[str] = []
+    for raw in _CONTEXT_TOKEN_RE.findall(text):
+        low = raw.lower()
+        if "-" in low and low != "-" and low not in preserve_compounds:
+            parts = low.split("-")
+            if any(p in split_words for p in parts):
+                for idx, part in enumerate(parts):
+                    if idx > 0:
+                        out.append("-")
+                    if part:
+                        out.append(part)
+                continue
+        out.append(low)
+    return out
+
+
+def _local_paren_prefix(
+    tokens: list[str], paren_idx: int, *, max_words: int = 2
+) -> tuple[list[str], bool]:
+    """Return ``(prefix_tokens, is_standalone_open)`` immediately before ``tokens[paren_idx]``.
+
+    Strictly $O(1)$ bounded lookback (at most ``max_words`` tokens, stopping at clause breaks,
+    prepositions, or joiners) so parenthesized instrument qualifiers like
+    ``"Mandopop track featuring muted horn (English)"`` or repeated ``"(french) "`` payloads
+    stay linear-time and never bleed earlier clause words into the paren head.
+    """
+    if paren_idx <= 0 or tokens[paren_idx - 1] in {":", ",", "–", "—"}:
+        return [], True
+    prefix: list[str] = []
+    idx = paren_idx - 1
+    while (
+        idx >= 0
+        and len(prefix) < max_words
+        and tokens[idx] not in _CLAUSE_BREAK_TOKENS
+        and tokens[idx] not in _PREP_STOP_WORDS
+        and tokens[idx] not in _COORD_JOINERS
+    ):
+        prefix.append(tokens[idx])
+        idx -= 1
+    return prefix, False
+
+
+def _has_contextual_language_cue(text: str, target_word: str) -> bool:
+    """True when ``target_word`` (e.g. ``'english'``/``'french'``) denotes a language in ``text``.
+
+    Uses linear-time clause & coordinated-chain tail inspection so instrument noun phrases
+    (``'French horn'``, ``'French and English horns'``, ``'Solo horn (French)'``) never match
+    without maintaining any instrument blacklist.
+    """
+    if target_word not in text.lower():
+        return False
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        if target_word not in clause.lower():
+            continue
+        tokens = _tokenize_for_context(clause, split_words=_LANG_COORDINATABLE_WORDS)
+        i = 0
+        n = len(tokens)
+        while i < n:
+            if tokens[i] not in _LANG_COORDINATABLE_WORDS:
+                i += 1
+                continue
+            chain_start = i
+            chain_end = i
+            while (
+                chain_end + 2 < n
+                and tokens[chain_end + 1] in _COORD_JOINERS
+                and tokens[chain_end + 2] in _LANG_COORDINATABLE_WORDS
+            ):
+                chain_end += 2
+            i = chain_end + 1
+            if target_word not in tokens[chain_start : chain_end + 1]:
+                continue
+
+            # Guard parenthesized qualifiers ("Solo horn (French)") via O(1) local head check.
+            if chain_start > 0 and tokens[chain_start - 1] == "(":
+                prefix, is_standalone_paren = _local_paren_prefix(tokens, chain_start - 1)
+                if not is_standalone_paren and not any(
+                    tok in _LANG_PAREN_PREFIX_OK for tok in prefix
+                ):
+                    continue
+
+            next_idx = chain_end + 1
+            if (
+                next_idx >= n
+                or tokens[next_idx] in _CLAUSE_BREAK_TOKENS
+                or tokens[next_idx] in _PREP_STOP_WORDS
+                or tokens[next_idx] in {"and", "or", "&"}
+            ):
+                return True
+
+            p = next_idx + 1 if tokens[next_idx] == "-" else next_idx
+            tail: list[str] = []
+            while (
+                p < n
+                and len(tail) < 3
+                and tokens[p] not in _CLAUSE_BREAK_TOKENS
+                and tokens[p] not in _PREP_STOP_WORDS
+                and tokens[p] not in _COORD_JOINERS
+            ):
+                tail.append(tokens[p])
+                p += 1
+            if tail and (
+                tail[0] in _LANG_IMMEDIATE_GENRE_HEADS or any(w in _LANG_VOCAL_HEADS for w in tail)
+            ):
+                return True
+    return False
+
+
 # Explicit language mentions in positive style prompts or section headers -> ISO-639-1 codes.
+# ("en" and "fr" nationality words are evaluated via ``_has_contextual_language_cue`` below.)
 _STYLE_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("en", re.compile(r"\benglish(?!\s+horns?\b)\b", re.IGNORECASE)),
-    ("fr", re.compile(r"\b(?:french(?!\s+horns?\b)|français|francais)\b", re.IGNORECASE)),
+    ("fr", _FRENCH_ENDONYM_RE),
     ("es", re.compile(r"\b(?:spanish|español|espanol|spanglish)\b", re.IGNORECASE)),
     ("ko", re.compile(r"\b(?:korean|hangul)\b", re.IGNORECASE)),
     (
@@ -401,24 +677,50 @@ _GROUP_CUE_RE = re.compile(
     r"full female group|full male group)\b",
     re.IGNORECASE,
 )
-_INSTRUMENTAL_ENSEMBLE_SECTION_RE = re.compile(
-    r"\b(?:string|jazz|brass|wind|woodwind|chamber|acoustic|piano|guitar|"
-    r"horn|percussion|rhythm|orchestral|instrumental)\s+(?:ensemble|trio|quartet)\b",
+# Structural vocal-group section-tag parsing (linear-time, language-agnostic, zero instrument
+# blacklists): handles trailing delivery notes ("[Chorus: Ensemble, explosive finish]") and
+# compound/non-English headers ("[Final Chorus: Ensemble]", "[Estribillo: Ensemble]") while
+# rejecting instrumental/interlude slots ("[Interlude: Quartet]", "[Cello Quartet]").
+_GROUP_ROLE_WORDS = frozenset({"ensemble", "trio", "quartet", "group"})
+_GROUP_ROLE_MODIFIERS = frozenset({"full", "all", "vocal", "singing", "a", "cappella"})
+_INSTRUMENTAL_SECTION_HEADS = frozenset({"instrumental", "interlude", "solo", "break"})
+_CHOIR_WORD_RE = re.compile(r"\b(?:choir|choral)\b", re.IGNORECASE)
+_VOCAL_GROUP_PHRASE_RE = re.compile(
+    r"\b(?:vocal|singing|a[ \t]+cappella)[ \t]+(?:ensemble|trio|quartet|group)\b",
     re.IGNORECASE,
 )
-_GROUP_SECTION_CUE_RE = re.compile(r"\b(?:ensemble|choir|trio|quartet|group)\b", re.IGNORECASE)
+_SECTION_ROLE_DELIM_RE = re.compile(r":| [-–—] ")
+
+
+def _is_vocal_group_section_tag(tag: str) -> bool:
+    """True when a lyrics ``[Section]`` tag indicates a vocal group/choir/ensemble."""
+    cleaned = " ".join(tag.split())
+    if not cleaned:
+        return False
+    lead_tokens = re.findall(r"[a-z]+", cleaned.lower())
+    if not lead_tokens or lead_tokens[0] == "instrumental":
+        return False
+    if _CHOIR_WORD_RE.search(cleaned) or _VOCAL_GROUP_PHRASE_RE.search(cleaned):
+        return True
+    parts = _SECTION_ROLE_DELIM_RE.split(cleaned, maxsplit=1)
+    if len(parts) == 2:
+        left, right = parts
+        if set(re.findall(r"[a-z]+", left.lower())) & _INSTRUMENTAL_SECTION_HEADS:
+            return False
+        slot = re.split(r"[,;(]", right, maxsplit=1)[0].strip()
+    else:
+        slot = re.split(r"[,;(]", cleaned, maxsplit=1)[0].strip()
+    words = re.findall(r"[a-z]+", slot.lower())
+    return (
+        bool(words)
+        and words[-1] in _GROUP_ROLE_WORDS
+        and all(w in _GROUP_ROLE_MODIFIERS for w in words[:-1])
+    )
+
+
 _DUET_CUE_RE = re.compile(
-    r"\b(?:duet|male and female|female and male|call[- ]and[- ]response|two vocalists)\b",
-    re.IGNORECASE,
-)
-_EXPLICIT_SOLO_VOCAL_RE = re.compile(
-    r"\bsolo\s+(?:(?:male|female|tenor|baritone|bass|alto|soprano|mezzo(?:-soprano)?|contralto)\s+){0,2}"
-    r"(?:lead\s+)?(?:vocal(?:ist|s)?|singer)\b",
-    re.IGNORECASE,
-)
-_BACKING_CALL_RESPONSE_RE = re.compile(
-    r"\bcall[- ]and[- ]response\s+"
-    r"(?:backing|background|crowd|ad[\s-]?libs?|harmon(?:y|ies)|echo(?:es)?)\b",
+    r"\b(?:duet|male\s*(?:and|&|/)\s*female|female\s*(?:and|&|/)\s*male|"
+    r"two\s+(?:(?:male|female)\s+)?(?:vocalists|singers))\b",
     re.IGNORECASE,
 )
 _RAP_CUE_RE = re.compile(
@@ -728,6 +1030,10 @@ def detect_languages(
     if re.search(r"\bspanglish\b", meta_text, re.IGNORECASE):
         add_lang("es")
         add_lang("en")
+    if _has_contextual_language_cue(meta_text, "english"):
+        add_lang("en")
+    if _has_contextual_language_cue(meta_text, "french"):
+        add_lang("fr")
     for code, pattern in _STYLE_LANG_PATTERNS:
         if pattern.search(meta_text):
             add_lang(code)
@@ -1069,21 +1375,168 @@ _GUIDANCE_SECTION_RE = re.compile(
 # Capability flag for callers that cache analysis: True when the musical portion of ``style.md``
 # (``musical_style_text``) is the only part of it that analysis reads.
 ANALYSIS_IGNORES_DIRECTOR_GUIDANCE = True
-# Voice-range words also name instruments ("tenor sax", "baritone guitar"); not vocal cues.
-_NOT_AN_INSTRUMENT = (
-    r"(?![\s-]*(?:sax(?:ophone)?s?|guitars?|ukuleles?|ukes?|banjos?|horns?|trombones?|"
-    r"recorders?|clarinets?|flutes?|drums?|violins?)\b)"
-)
-_EXPLICIT_MALE_VOCAL_RE = re.compile(
-    r"\b(?:male\s+(?:lead\s+)?vocals?|male\s+singer|bass\s+vocal|"
-    rf"(?:baritone|tenor)\b{_NOT_AN_INSTRUMENT})",
+# Structural vocal-register & single-gender matching (zero instrument blacklist, linear-time).
+# Keep people nouns singular ("singer"/"vocalist"/"voice") so plural same-gender phrases like
+# "female singers trading bars" never falsely lock vocal_mode="solo" over acoustic vocal_turns.
+_EXPLICIT_MALE_GENDER_RE = re.compile(
+    r"\bmale(?:[ \t]+[A-Za-z-]+){0,2}[ \t]+(?:vocals?|vocalist|singer|singing|voice)\b",
     re.IGNORECASE,
 )
-_EXPLICIT_FEMALE_VOCAL_RE = re.compile(
-    r"\b(?:female\s+(?:lead\s+)?vocals?|female\s+singer|alto\s+vocal|"
-    rf"(?:soprano|mezzo|contralto)\b{_NOT_AN_INSTRUMENT})",
+_EXPLICIT_FEMALE_GENDER_RE = re.compile(
+    r"\bfemale(?:[ \t]+[A-Za-z-]+){0,2}[ \t]+(?:vocals?|vocalist|singer|singing|voice)\b",
     re.IGNORECASE,
 )
+_ALL_VOICE_REGISTERS = frozenset(
+    {"baritone", "tenor", "bass", "soprano", "mezzo", "mezzo-soprano", "contralto", "alto"}
+)
+_MALE_REGISTERS_VOCAL = frozenset({"baritone", "tenor", "bass"})
+_MALE_REGISTERS_STANDALONE = frozenset({"baritone", "tenor"})
+_FEMALE_REGISTERS_VOCAL = frozenset({"soprano", "mezzo", "mezzo-soprano", "contralto", "alto"})
+_FEMALE_REGISTERS_STANDALONE = frozenset({"soprano", "mezzo", "mezzo-soprano", "contralto"})
+_REGISTER_VOCAL_HEADS = frozenset(
+    {
+        "vocal",
+        "vocals",
+        "vocalist",
+        "singer",
+        "singing",
+        "voice",
+        "crooner",
+        "crooning",
+        "harmony",
+        "harmonies",
+        "rap",
+        "rapper",
+        "rapping",
+        "belt",
+        "belting",
+        "aria",
+    }
+)
+_REGISTER_PAREN_PREFIX_OK = _REGISTER_VOCAL_HEADS | frozenset({"lead", "solo", "male", "female"})
+_REGISTER_STANDALONE_PREPS = frozenset(
+    {"with", "over", "on", "from", "for", "to", "of", "through", "during"}
+)
+_REGISTER_SEG_SPLIT_RE = re.compile(r"[;\n|]+")
+
+
+def _expand_register_chain(tokens: list[str], start: int) -> int:
+    """Return inclusive end index of a coordinated voice-register chain starting at ``start``."""
+    n = len(tokens)
+    end = start
+    while True:
+        if (
+            end + 2 < n
+            and tokens[end + 1] in _COORD_JOINERS
+            and tokens[end + 2] in _ALL_VOICE_REGISTERS
+        ):
+            end += 2
+            continue
+        if (
+            end + 3 < n
+            and tokens[end + 1] == ","
+            and tokens[end + 2] in {"and", "or", "&"}
+            and tokens[end + 3] in _ALL_VOICE_REGISTERS
+        ):
+            end += 3
+            continue
+        # Bridge comma-separated registers (e.g. "soprano, alto, and tenor sax") ONLY when the
+        # comma list terminates with a coordinating conjunction ("and"/"or"/"&"), keeping distinct
+        # comma-delimited style tags like "Warm baritone, tenor saxophone" separate. Bound lookahead
+        # to the number of distinct register names so repeated comma lists stay strictly O(n).
+        if end + 2 < n and tokens[end + 1] == "," and tokens[end + 2] in _ALL_VOICE_REGISTERS:
+            probe = end + 2
+            found_conj = False
+            hops = 0
+            while probe + 2 < n and tokens[probe + 1] == "," and hops < 8:
+                hops += 1
+                if (
+                    probe + 3 < n
+                    and tokens[probe + 2] in {"and", "or", "&"}
+                    and tokens[probe + 3] in _ALL_VOICE_REGISTERS
+                ):
+                    found_conj = True
+                    break
+                if tokens[probe + 2] in _ALL_VOICE_REGISTERS:
+                    probe += 2
+                    continue
+                break
+            if found_conj:
+                end += 2
+                continue
+        break
+    return end
+
+
+def _has_explicit_gender_vocal(text: str, gender: Literal["male", "female"]) -> bool:
+    """True when ``text`` names an explicit single-gender or vocal-register cue for ``gender``."""
+    gender_re = _EXPLICIT_MALE_GENDER_RE if gender == "male" else _EXPLICIT_FEMALE_GENDER_RE
+    if gender_re.search(text):
+        return True
+    vocal_regs = _MALE_REGISTERS_VOCAL if gender == "male" else _FEMALE_REGISTERS_VOCAL
+    standalone_regs = (
+        _MALE_REGISTERS_STANDALONE if gender == "male" else _FEMALE_REGISTERS_STANDALONE
+    )
+    low_text = text.lower()
+    if not any(reg in low_text for reg in vocal_regs):
+        return False
+
+    for seg in _REGISTER_SEG_SPLIT_RE.split(text):
+        tokens = _tokenize_for_context(
+            seg,
+            split_words=_ALL_VOICE_REGISTERS,
+            preserve_compounds=frozenset({"mezzo-soprano"}),
+        )
+        i = 0
+        n = len(tokens)
+        while i < n:
+            if tokens[i] not in _ALL_VOICE_REGISTERS:
+                i += 1
+                continue
+            chain_start = i
+            chain_end = _expand_register_chain(tokens, i)
+            i = chain_end + 1
+            chain_regs = {
+                t for t in tokens[chain_start : chain_end + 1] if t in _ALL_VOICE_REGISTERS
+            }
+            if not (chain_regs & vocal_regs):
+                continue
+
+            # Guard parenthesized qualifiers ("sax (tenor)") via O(1) local head check.
+            if chain_start > 0 and tokens[chain_start - 1] == "(":
+                prefix, is_standalone_paren = _local_paren_prefix(tokens, chain_start - 1)
+                if not is_standalone_paren and not any(
+                    tok in _REGISTER_PAREN_PREFIX_OK for tok in prefix
+                ):
+                    continue
+
+            next_idx = chain_end + 1
+            is_standalone = (
+                next_idx >= n
+                or tokens[next_idx] in _CLAUSE_BREAK_TOKENS
+                or tokens[next_idx] in _REGISTER_STANDALONE_PREPS
+                or tokens[next_idx] in {"and", "or", "&"}
+                or (tokens[next_idx] == "in" and next_idx + 1 < n and tokens[next_idx + 1] == "the")
+            )
+            if is_standalone:
+                if chain_regs & standalone_regs:
+                    return True
+                continue
+
+            p = next_idx + 1 if tokens[next_idx] == "-" else next_idx
+            tail: list[str] = []
+            while (
+                p < n
+                and len(tail) < 3
+                and tokens[p] not in _CLAUSE_BREAK_TOKENS
+                and tokens[p] not in _PREP_STOP_WORDS
+                and tokens[p] not in _COORD_JOINERS
+            ):
+                tail.append(tokens[p])
+                p += 1
+            if any(w in _REGISTER_VOCAL_HEADS for w in tail):
+                return True
+    return False
 
 
 def musical_style_text(style_text: str) -> str:
@@ -1129,13 +1582,9 @@ def _detect_vocal_mode(
         if vocal_cov < 0.05 and len(analysis.lyric_lines) == 0:
             return "instrumental", f"near-zero vocal activity ({vocal_cov * 100:.0f}% coverage)"
 
-    vocal_tags_text = _INSTRUMENTAL_ENSEMBLE_SECTION_RE.sub(
-        "",
-        " | ".join(
-            t for t in section_tags if not re.match(r"^\s*instrumental\b", t, re.IGNORECASE)
-        ),
-    )
-    if _GROUP_CUE_RE.search(combined_cues) or _GROUP_SECTION_CUE_RE.search(vocal_tags_text):
+    if _GROUP_CUE_RE.search(combined_cues) or any(
+        _is_vocal_group_section_tag(tag) for tag in section_tags
+    ):
         return "group", "group/choir/chant vocals indicated in style or section cues"
 
     named_singers: set[str] = set()
@@ -1157,29 +1606,11 @@ def _detect_vocal_mode(
 
     if len(named_singers) >= 3:
         return "group", f"{len(named_singers)} distinct singers named in section tags"
-    has_male = bool(_EXPLICIT_MALE_VOCAL_RE.search(music_style))
-    has_female = bool(_EXPLICIT_FEMALE_VOCAL_RE.search(music_style))
-    duet_match = _DUET_CUE_RE.search(combined_cues)
-    # "call-and-response ad-libs" inside an explicitly solo style brief, or
-    # "call-and-response backing/background/crowd vocals" alongside a single-gender lead vocal,
-    # is not a two-singer duet unless both genders or 2+ named singers appear.
-    single_gender_backing_cr = (has_male ^ has_female) and bool(
-        _BACKING_CALL_RESPONSE_RE.search(music_style)
-    )
-    is_solo_call_response = (
-        duet_match is not None
-        and "call" in duet_match.group(0).lower()
-        and (bool(_EXPLICIT_SOLO_VOCAL_RE.search(music_style)) or single_gender_backing_cr)
-        and not (has_male and has_female)
-        and not _DUET_CUE_RE.search(
-            _DUET_CUE_RE.sub(
-                lambda m: "" if "call" in m.group(0).lower() else m.group(0),
-                combined_cues,
-            )
-        )
-    )
+    has_male = _has_explicit_gender_vocal(music_style, "male")
+    has_female = _has_explicit_gender_vocal(music_style, "female")
     if (
-        (duet_match is not None and not is_solo_call_response)
+        _DUET_CUE_RE.search(combined_cues)
+        or (has_male and has_female)
         or len(named_singers) == 2
         or has_ensemble_tag
     ):

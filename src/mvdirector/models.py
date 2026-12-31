@@ -2026,6 +2026,10 @@ class PromptAuditFinding(StrictModel):
     )
 
 
+SubjectLocomotion = Literal["stationary", "in_place", "traveling"]
+LightingChange = Literal["none", "darken", "brighten", "strobe", "moving_source"]
+
+
 class ShotSpec(StrictModel):
     """Hybrid v2.0 shot specification: governed typed axes + bounded creative prose.
 
@@ -2067,6 +2071,14 @@ class ShotSpec(StrictModel):
         default_factory=list,
         description="Optional subset of shot prop IDs emphasized as primary visual focus.",
     )
+    focal_objects: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional list of distinct physical hero objects or props prominently visible in "
+            "this shot (used for preflight reference-coverage linting without prose stopword "
+            "dictionaries)."
+        ),
+    )
     atmosphere_cue: str = Field(
         default="",
         description="Optional single-clause environmental atmosphere accent.",
@@ -2103,6 +2115,61 @@ class ShotSpec(StrictModel):
             "None infers from scene text for legacy manifests."
         ),
     )
+    contains_people: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag stating whether any people, performers, hands, or crowds "
+            "appear in frame (True) or the shot is uninhabited/people-free (False). Takes "
+            "precedence over legacy B-roll prose scanning when set."
+        ),
+    )
+    subject_locomotion: SubjectLocomotion | None = Field(
+        default=None,
+        description=(
+            "Optional typed subject spatial motion state: 'stationary' (still/held), "
+            "'in_place' (gesturing/swaying on one spot), or 'traveling' (walking/running/moving "
+            "across space)."
+        ),
+    )
+    is_flashback: bool = Field(
+        default=False,
+        description="Typed flag marking a shot that belongs to a flashback or memory timeline.",
+    )
+    lighting_change: LightingChange | None = Field(
+        default=None,
+        description=(
+            "Optional typed intentional intra-shot lighting change ('none', 'darken', 'brighten', "
+            "'strobe', 'moving_source') consumed directly by video QC and stage gates."
+        ),
+    )
+    expected_open_mouth: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag stating whether an open mouth (shouting, laughing, gasping) is "
+            "intentionally staged on a non-lipsync shot."
+        ),
+    )
+    expected_oscillation: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag stating whether rhythmic periodic oscillation (headbanging, "
+            "swaying, pulsing lights) is intentionally staged."
+        ),
+    )
+    expected_extra_faces: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag stating whether additional non-lead faces (crowd, bandmates, "
+            "passersby, reflections) are intentionally visible in frame."
+        ),
+    )
+    ensemble_stage: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag stating whether this shot stages a multi-performer band or "
+            "ensemble performance."
+        ),
+    )
     background_crowd_receding: bool = Field(
         default=False,
         description=(
@@ -2133,6 +2200,11 @@ class ShotSpec(StrictModel):
         "is_tight_insert",
         "is_distant_subject",
         "is_uninhabited",
+        "contains_people",
+        "expected_open_mouth",
+        "expected_oscillation",
+        "expected_extra_faces",
+        "ensemble_stage",
         mode="before",
     )
     @classmethod
@@ -2142,7 +2214,11 @@ class ShotSpec(StrictModel):
         return _reject_non_bool(value, info)
 
     @field_validator(
-        "background_crowd_receding", "mirror_staging", "lighting_override_user_owned", mode="before"
+        "is_flashback",
+        "background_crowd_receding",
+        "mirror_staging",
+        "lighting_override_user_owned",
+        mode="before",
     )
     @classmethod
     def _check_background_crowd_receding(cls, value: Any, info: ValidationInfo) -> bool:
@@ -2156,16 +2232,27 @@ class ShotSpec(StrictModel):
             "is_tight_insert",
             "is_distant_subject",
             "is_uninhabited",
+            "contains_people",
+            "subject_locomotion",
+            "lighting_change",
+            "expected_open_mouth",
+            "expected_oscillation",
+            "expected_extra_faces",
+            "ensemble_stage",
             "motion_facts",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
+        if not self.is_flashback:
+            data.pop("is_flashback", None)
         if not self.background_crowd_receding:
             data.pop("background_crowd_receding", None)
         if not self.mirror_staging:
             data.pop("mirror_staging", None)
         if not self.lighting_override_user_owned:
             data.pop("lighting_override_user_owned", None)
+        if not self.focal_objects:
+            data.pop("focal_objects", None)
         return data
 
     @field_validator("still_scene", "motion_action", "atmosphere_cue", mode="before")
@@ -2189,6 +2276,11 @@ class ShotSpec(StrictModel):
         return sanitize_rule_list(
             value, field_name="negative_additions", max_items=16, max_chars=80
         )
+
+    @field_validator("focal_objects", mode="before")
+    @classmethod
+    def _clean_focal_objects(cls, value: Any) -> list[str]:
+        return sanitize_rule_list(value, field_name="focal_objects", max_items=8, max_chars=60)
 
 
 def allows_receding_rear_crowd(
@@ -4065,12 +4157,27 @@ def motion_facts_rule_out_travel(
     *,
     still_text: str | None = None,
 ) -> bool:
-    """True when current facts say the subject stays put in ``motion_text`` (default: the spec's).
+    """True when typed locomotion or current motion_facts say the subject stays put.
 
     Lets stationary lip-sync guards skip word-list travel detection, which misreads nouns such as
-    "running board" as the subject running. Facts that report travel, or describe other prose,
-    leave the legacy detection in charge.
+    "running board" as the subject running. Typed ``subject_locomotion`` applies only when
+    ``motion_text`` matches ``spec.motion_action`` (or is omitted); facts that report travel, or
+    describe other prose, leave legacy detection in charge.
     """
+    if (
+        spec is not None
+        and spec.subject_locomotion is not None
+        and (motion_text is None or motion_text.strip() == (spec.motion_action or "").strip())
+    ):
+        if spec.subject_locomotion not in ("stationary", "in_place"):
+            return False
+        probe_text = motion_text if motion_text is not None else (spec.motion_action or "")
+        if probe_text:
+            from mvdirector.planning.resolver import find_camera_move_matches
+
+            if find_camera_move_matches(probe_text, include_static=False, include_negated=False):
+                return False
+        return True
     facts = current_motion_facts(spec, still_scene=still_text, motion_action=motion_text)
     if facts is None:
         return False
@@ -4104,6 +4211,8 @@ def update_shot_spec(shot: Shot, **updates: Any) -> ShotSpec:
             if updated.camera_angle in (None, CameraAnglePreset.EYE_LEVEL)
             else updated.camera_angle.value.replace("_", " ")
         )
+    if "is_flashback" in clean_updates:
+        shot.is_flashback = updated.is_flashback
     return updated
 
 
@@ -4215,6 +4324,20 @@ class Character(StrictModel):
             "(e.g. 'compact child stature reaching adult waist height')."
         ),
     )
+    role_aliases: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Explicit short role nouns or nicknames used to refer to this character in shot "
+            "prose (e.g. ['violinist'], ['stranger']), avoiding dictionary-based title parsing."
+        ),
+    )
+    is_nonhuman_or_stylized: bool = Field(
+        default=False,
+        description=(
+            "Typed flag marking non-human, masked, puppet, robotic, or heavily stylized "
+            "characters whose faces should not be penalized by human face detectors."
+        ),
+    )
     parent_character: str | None = Field(
         default=None,
         description="Optional character id whose locked base sheet this base sheet edits.",
@@ -4232,6 +4355,33 @@ class Character(StrictModel):
     def _normalize_scale_anchor(cls, value: Any) -> str:
         return _normalize_scale_text(value, max_len=160, field_name="Character.scale_anchor")
 
+    @field_validator("role_aliases", mode="before")
+    @classmethod
+    def _clean_role_aliases(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw: Any = [part for part in re.split(r"[,;\n\r]+", value) if part.strip()]
+        else:
+            raw = value
+        cleaned = sanitize_rule_list(raw, field_name="role_aliases", max_items=8, max_chars=40)
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for alias in cleaned:
+            norm = re.sub(r"^(?:the|an?)\s+", "", alias.strip(), flags=re.IGNORECASE).strip()
+            folded = " ".join(ascii_fold(norm).casefold().split())
+            if len(folded) < 3 or not re.fullmatch(r"[a-z][a-z'\u2019 -]*[a-z]", folded):
+                continue
+            if folded not in seen:
+                seen.add(folded)
+                deduped.append(norm)
+        return deduped
+
+    @field_validator("is_nonhuman_or_stylized", mode="before")
+    @classmethod
+    def _check_is_nonhuman(cls, value: Any, info: ValidationInfo) -> bool:
+        return _reject_non_bool(value, info)
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
@@ -4239,6 +4389,10 @@ class Character(StrictModel):
             data.pop("hand_invariants", None)
         if not self.scale_anchor:
             data.pop("scale_anchor", None)
+        if not self.role_aliases:
+            data.pop("role_aliases", None)
+        if not self.is_nonhuman_or_stylized:
+            data.pop("is_nonhuman_or_stylized", None)
         return data
 
     @field_validator("parent_character")

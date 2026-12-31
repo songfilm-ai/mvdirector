@@ -223,7 +223,8 @@ _STYLE_KEYWORDS: dict[str, re.Pattern[str]] = {
     ),
     "ballad": re.compile(
         r"\b(?:ballad|lullaby|singer[- ]songwriter|folk|slow jam|torch song|"
-        r"lo[- ]?fi|bossa|jazz|speakeasy|lounge|blues|opera(?:tic)?|aria|chamber pop)\b",
+        r"lo[- ]?fi|bossa|jazz|speakeasy|lounge|blues|opera(?:tic)?|aria|"
+        r"chamber pop|gospel|choral|unplugged)\b",
         re.IGNORECASE,
     ),
     "dance_pop": re.compile(

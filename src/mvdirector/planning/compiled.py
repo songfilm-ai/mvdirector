@@ -33,6 +33,7 @@ from mvdirector.models import (
     CameraMove,
     FaceVisibilityMode,
     Framing,
+    LightingChange,
     Manifest,
     MouthStateMode,
     PlateAngle,
@@ -41,6 +42,8 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     StrictModel,
+    SubjectLocomotion,
+    VideoRole,
     utc_now,
 )
 from mvdirector.planning.renderer import (
@@ -251,6 +254,18 @@ class CompiledAttempt(StrictModel):
     supports_camera_motion: bool = True
     look_direction: str = ""
     user_owned: bool = False
+    still_matches_spec: bool = True
+    motion_matches_spec: bool = True
+    mirror_staging: bool = False
+    contains_people: bool | None = None
+    subject_locomotion: SubjectLocomotion | None = None
+    lighting_change: LightingChange | None = None
+    expected_open_mouth: bool | None = None
+    expected_oscillation: bool | None = None
+    expected_extra_faces: bool | None = None
+    ensemble_stage: bool | None = None
+    video_role: VideoRole | None = None
+    shot_intensity: float | None = None
     drop_plate: bool = False
     plate_angle: PlateAngle | None = None
     unbind_props: list[str] = Field(default_factory=list)
@@ -666,6 +681,7 @@ def migrate_legacy_shot(shot: Shot) -> ShotSpec:
         smile_intended=None,
         is_tight_insert=is_tight_insert,
         is_distant_subject=is_distant_subject,
+        is_flashback=shot.is_flashback,
     )
 
 
@@ -997,6 +1013,10 @@ def render_compiled_attempt(
     if pre_onset_silence is not None:
         digest_input["pre_onset_silence_seconds"] = pre_onset_silence
 
+    spec = shot.spec
+    still_ok = resolved.still_matches_spec
+    motion_ok = resolved.motion_matches_spec
+
     return CompiledAttempt(
         shot_id=shot.id,
         kind=kind,
@@ -1012,6 +1032,27 @@ def render_compiled_attempt(
         supports_camera_motion=supports_cam,
         look_direction=resolved.look_direction,
         user_owned=resolved.user_owned,
+        still_matches_spec=resolved.still_matches_spec,
+        motion_matches_spec=resolved.motion_matches_spec,
+        mirror_staging=bool(
+            spec is not None
+            and still_ok
+            and spec.mirror_staging
+            and shot.composited_surface != "mirror"
+        ),
+        contains_people=spec.contains_people if (spec is not None and still_ok) else None,
+        subject_locomotion=spec.subject_locomotion if (spec is not None and motion_ok) else None,
+        lighting_change=spec.lighting_change if (spec is not None and motion_ok) else None,
+        expected_open_mouth=(
+            spec.expected_open_mouth if (spec is not None and still_ok and motion_ok) else None
+        ),
+        expected_oscillation=(
+            spec.expected_oscillation if (spec is not None and still_ok and motion_ok) else None
+        ),
+        expected_extra_faces=spec.expected_extra_faces if (spec is not None and still_ok) else None,
+        ensemble_stage=spec.ensemble_stage if (spec is not None and still_ok) else None,
+        video_role=shot.video_role,
+        shot_intensity=resolved.shot_intensity,
         drop_plate=eff_drop_plate,
         plate_angle=eff_plate_angle,
         unbind_props=eff_unbind_props,
