@@ -630,20 +630,20 @@ def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
     import time
 
     from mvdirector.qc.video import (
-        _INTENTIONAL_BRIGHTENING_RE,
-        _INTENTIONAL_DARKENING_RE,
-        _INTENTIONAL_OPEN_MOUTH_RE,
-        _INTENTIONAL_OSCILLATION_RE,
+        _LEGACY_BRIGHTENING_RE,
+        _LEGACY_DARKENING_RE,
+        _LEGACY_OPEN_MOUTH_RE,
+        _LEGACY_OSCILLATION_RE,
     )
 
     hostile = ("blinding glare extra walk fade laugh shake " + "a" * 500 + " ") * 80
     t0 = time.perf_counter()
     for pat in (
         prompts._HIGH_DRIFT_LOCOMOTION_RE,
-        _INTENTIONAL_DARKENING_RE,
-        _INTENTIONAL_BRIGHTENING_RE,
-        _INTENTIONAL_OPEN_MOUTH_RE,
-        _INTENTIONAL_OSCILLATION_RE,
+        _LEGACY_DARKENING_RE,
+        _LEGACY_BRIGHTENING_RE,
+        _LEGACY_OPEN_MOUTH_RE,
+        _LEGACY_OSCILLATION_RE,
     ):
         pat.search(hostile)
     assert time.perf_counter() - t0 < 0.25
@@ -1048,49 +1048,62 @@ def _exposure_clip(scale_end: float, n: int = 24) -> list[np.ndarray]:
 
 
 @pytest.mark.parametrize(
-    ("motion", "scale_end", "expected"),
+    ("motion", "lighting_change", "scale_end", "expected"),
     [
         # The adjective "dim" describes the scene; it must not waive exposure QC.
-        ("She walks down the dim neon hallway.", 3.5, CheckStatus.FAILED),
-        ("She walks down the dim neon hallway.", 0.05, CheckStatus.FAILED),
+        ("She walks down the dim neon hallway.", None, 3.5, CheckStatus.FAILED),
+        ("She walks down the dim neon hallway.", None, 0.05, CheckStatus.FAILED),
         # Scene words that describe the look, not a change, waive nothing either.
-        ("She walks along the beach at sunset.", 0.05, CheckStatus.FAILED),
-        ("Lens flares and lasers frame her as she sings.", 3.5, CheckStatus.FAILED),
-        # Motion-prompt lighting changes waive their own direction.
-        ("The sun sets behind her as she turns.", 0.25, CheckStatus.PASSED),
-        ("The lights dim slowly as she sings.", 0.05, CheckStatus.PASSED),
-        ("Slow fade to black.", 0.05, CheckStatus.PASSED),
-        ("A spotlight sweeps across the stage.", 3.5, CheckStatus.PASSED),
-        # ...but never the opposite direction.
-        ("The lights dim slowly as she sings.", 3.5, CheckStatus.FAILED),
-        ("A spotlight sweeps across the stage.", 0.05, CheckStatus.FAILED),
+        ("She walks along the beach at sunset.", None, 0.05, CheckStatus.FAILED),
+        ("Lens flares and lasers frame her as she sings.", None, 3.5, CheckStatus.FAILED),
+        # Typed ShotSpec.lighting_change waives only its own direction.
+        ("The sun sets behind her as she turns.", "darken", 0.25, CheckStatus.PASSED),
+        ("The lights dim slowly as she sings.", "darken", 0.05, CheckStatus.PASSED),
+        ("The lights dim slowly as she sings.", "darken", 3.5, CheckStatus.FAILED),
+        ("A spotlight sweeps across the stage.", "brighten", 3.5, CheckStatus.PASSED),
+        ("A spotlight sweeps across the stage.", "brighten", 0.05, CheckStatus.FAILED),
         # Strobes are bright spikes: they waive blowout, never a sustained crush to black.
-        ("Strobe lights pulse to the beat.", 3.5, CheckStatus.PASSED),
-        ("Strobe lights pulse to the beat.", 0.05, CheckStatus.FAILED),
-        # A light source that swings moves its pool away and back: both directions are expected.
-        ("The bare bulb swings in one slow arc on its cord.", 0.05, CheckStatus.PASSED),
-        ("The bare bulb sways in a gentle pendulum arc.", 3.5, CheckStatus.PASSED),
-        ("A lantern rocks on its hook as the boat rolls.", 0.05, CheckStatus.PASSED),
-        ("A swinging bare bulb casts shifting shadows across the room.", 0.05, CheckStatus.PASSED),
-        ("The swaying chandelier throws arcs of light across the hall.", 3.5, CheckStatus.PASSED),
-        ("Under a swinging bare bulb she dances slowly.", 0.05, CheckStatus.PASSED),
-        # ...but a fixed fixture, or a subject moving past/under one, waives nothing.
-        ("The warm bulb pool stays fixed and evenly bright.", 0.05, CheckStatus.FAILED),
-        ("She swings around. The lamp stays steady.", 0.05, CheckStatus.FAILED),
-        ("The lamp stays steady while she sways to the beat.", 0.05, CheckStatus.FAILED),
-        ("Beneath the bare bulb she swings her guitar.", 0.05, CheckStatus.FAILED),
-        ("Under the chandelier the dancers rock slowly.", 3.5, CheckStatus.FAILED),
-        ("She is swinging past the lamp in the corridor.", 0.05, CheckStatus.FAILED),
+        ("Strobe lights pulse to the beat.", "strobe", 3.5, CheckStatus.PASSED),
+        ("Strobe lights pulse to the beat.", "strobe", 0.05, CheckStatus.FAILED),
+        # Moving light sources waive both directions cleanly via lighting_change='moving_source'.
+        (
+            "The bare bulb swings in one slow arc on its cord.",
+            "moving_source",
+            0.05,
+            CheckStatus.PASSED,
+        ),
+        ("The bare bulb sways in a gentle pendulum arc.", "moving_source", 3.5, CheckStatus.PASSED),
+        # Explicit lighting_change='none' waives nothing even if legacy words appear.
+        ("Strobe lights pulse as shadows fade to black.", "none", 3.5, CheckStatus.FAILED),
+        ("Strobe lights pulse as shadows fade to black.", "none", 0.05, CheckStatus.FAILED),
+        # Legacy fallback (lighting_change=None) still handles direct transition verbs.
+        ("The lights dim slowly as she sings.", None, 0.05, CheckStatus.PASSED),
+        ("Slow fade to black.", None, 0.05, CheckStatus.PASSED),
+        ("Strobe lights pulse to the beat.", None, 3.5, CheckStatus.PASSED),
+        ("Strobe lights pulse to the beat.", None, 0.05, CheckStatus.FAILED),
+        ("The warm bulb pool stays fixed and evenly bright.", None, 0.05, CheckStatus.FAILED),
+        ("Beneath the bare bulb she swings her guitar.", None, 0.05, CheckStatus.FAILED),
     ],
 )
 def test_exposure_waivers_are_directional_and_ignore_scene_adjectives(
-    motion: str, scale_end: float, expected: CheckStatus
+    motion: str,
+    lighting_change: str | None,
+    scale_end: float,
+    expected: CheckStatus,
 ) -> None:
     cfg = ProjectConfig()
     gate = VideoQC(cfg.qc, cfg.video, None, None, None)
     shot = _make_shot()
     shot.motion_prompt = motion
     shot.still_prompt = "Medium shot on a terrace at sunset under spotlights."
+    if lighting_change is not None:
+        from mvdirector.models import ShotSpec
+
+        shot.spec = ShotSpec(
+            still_scene=shot.still_prompt,
+            motion_action=motion,
+            lighting_change=lighting_change,  # type: ignore[arg-type]
+        )
     result = gate._color_exposure_drift_check(_exposure_clip(scale_end), shot)
     assert result is not None
     assert result.status is expected

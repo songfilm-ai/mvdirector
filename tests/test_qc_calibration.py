@@ -1162,13 +1162,24 @@ def test_third_stopword_vehicle_anatomy_tells_and_missing_wardrobe_states() -> N
     from mvdirector.models import ReferenceSet, WardrobeState
     from mvdirector.qc.vision import _BLIND_OBSERVER_SYSTEM, _FORENSIC_TELLS_RUBRIC
 
-    # "third" (rule of thirds / upper third / right third) must not be flagged as a prop noun.
-    assert "third" in preflight._COVERAGE_STOPWORDS
-    cands, _, loose = preflight._extract_noun_candidates(
-        "Singer stands in the right third with empty space in the upper third."
+    # "third" (rule of thirds / upper third) is never flagged without any stopword dict.
+    assert not hasattr(preflight, "_COVERAGE_STOPWORDS")
+    third_findings = preflight.lint_reference_coverage(
+        {
+            "visual_bible": {},
+            "shots": [
+                {
+                    "id": f"s00{i}",
+                    "section": f"Section {i}",
+                    "still_prompt": (
+                        "Singer stands in the right third with empty space in the upper third."
+                    ),
+                }
+                for i in range(1, 5)
+            ],
+        }
     )
-    assert "third" not in cands
-    assert "third" not in loose
+    assert "third" not in {f.noun for f in third_findings}
 
     # Vehicle & anatomical semantic-sanity tells appear in single-pass and blind-observer prompts.
     for prompt_text in (_FORENSIC_TELLS_RUBRIC.lower(), _BLIND_OBSERVER_SYSTEM.lower()):
@@ -1452,13 +1463,26 @@ def test_framing_reconciliation_empty_repair_block_and_fraction_stopwords() -> N
     )
     assert policy.can_repair_still(empty_state) is False
 
-    # 5. Hyphenated fractional framing words ("two-thirds", "one-third") are ignored by preflight.
-    cands, _, loose = preflight._extract_noun_candidates(
-        "Subject occupies the lower two-thirds with empty sky in the upper one-third."
+    # 5. Hyphenated fractional framing ("two-thirds", "one-third") is ignored without stopwords.
+    frac_findings = preflight.lint_reference_coverage(
+        {
+            "visual_bible": {},
+            "shots": [
+                {
+                    "id": f"s00{i}",
+                    "section": f"Section {i}",
+                    "still_prompt": (
+                        "Subject occupies the lower two-thirds with empty sky in the "
+                        "upper one-third."
+                    ),
+                }
+                for i in range(1, 5)
+            ],
+        }
     )
+    flagged_frac = {f.noun for f in frac_findings}
     for tok in ("two-third", "two-thirds", "one-third", "third"):
-        assert tok not in cands
-        assert tok not in loose
+        assert tok not in flagged_frac
 
 
 def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path: Path) -> None:

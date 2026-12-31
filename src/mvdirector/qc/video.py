@@ -83,106 +83,56 @@ _LIPSYNC_CLOSED_MOUTH_P95_MAX = 0.045
 _LIPSYNC_CLOSED_MOUTH_MIN_FRAMES = 6
 _LIPSYNC_CLOSED_MOUTH_MIN_PRESENCE = 0.50
 _LIPSYNC_BACKGROUND_FACE_SCALE = 0.60
-# Directional intentional-lighting cues, matched against the motion prompt only (static still
-# words such as "sunset" or "spotlights" describe frame 1, not a change). Each cue waives only its
-# own direction, so an unrequested blowout or color cast in the same clip is still caught. Only
-# change phrasing counts: scene words such as "a dim hallway", "at sunset" or "lens flares"
-# describe the look, not a transition, and waive nothing.
-_INTENTIONAL_DARKENING_RE = re.compile(
-    r"\b(?:fade(?:s|ing)?\s+(?:to\s+black|out)|"
-    r"(?:lights?|lamps?|candles?|neon|glow|screens?)\s+(?:slowly\s+|gradually\s+)?"
-    r"(?:dim(?:s|med)?|fade(?:s|d)?|die(?:s|d)?|go(?:es)?\s+(?:out|off|dark)|"
-    r"(?:turn|switch|cut)(?:s|ed)?\s+(?:off|out))|"
-    r"blackout|darken(?:s|ing|ed)?|dims|dimming|goes\s+dark|"
-    r"(?:plung(?:e|es|ing)|fall(?:s|ing)?|sink(?:s|ing)?|slip(?:s|ping)?|melt(?:s|ing)?|"
-    r"dissolv(?:e|es|ing)|vanish(?:es|ing)?|fade(?:s|d|ing)?)\s+into\s+(?:darkness|shadow(?:s)?|black)|"
-    r"shadows?\s+(?:sweep(?:s|ing)?|swallow(?:s|ing)?|engulf(?:s|ing)?|descend(?:s|ing)?|fall(?:s|ing)?)|"
-    r"sun\s+(?:sets|setting|goes\s+down|sinks)|nightfall\s+(?:falls|comes|descends)|"
-    r"dusk\s+falls)\b",
+# Minimal non-dictionary legacy fallbacks used ONLY when ShotSpec typed fields
+# (lighting_change, expected_open_mouth, expected_oscillation) are unset or overridden by
+# raw prompt_override prose.
+_LEGACY_DARKENING_RE = re.compile(
+    r"\b(?:fade(?:s|ing)?\s+(?:to\s+black|out)|blackout|darken(?:s|ing|ed)?|"
+    r"lights?\s+dim\b|dims|dimming|goes?\s+dark|"
+    r"(?:fade(?:s|ing)?|sink(?:s|ing)?|melt(?:s|ing)?|vanish(?:es|ing)?|"
+    r"plung(?:e|es|ing)|fall(?:s|ing)?)\s+into\s+(?:darkness|shadows?|black))\b",
     re.IGNORECASE,
 )
-_INTENTIONAL_BRIGHTENING_RE = re.compile(
-    r"\b(?:fade(?:s|ing)?\s+in|flash(?:es|ing)?|color\s+shift|"
-    r"(?:lights?|lamps?|neon|screens?)\s+(?:flick(?:s|ed)?\s+|switch(?:es|ed)?\s+|"
-    r"turn(?:s|ed)?\s+|come(?:s)?\s+|blink(?:s|ed)?\s+)on|"
-    r"brighten(?:s|ing|ed)?|headlights?\s+sweep(?:s|ing)?|"
-    r"spotlights?\s+(?:sweep|swing|snap|hit|land)(?:s|ing)?|lasers?\s+(?:sweep|cut|fire|flash)|"
-    r"lens\s+flares?\s+(?:bloom|burst|streak|flash|sweep)(?:s|ing)?|flares?\s+up|explosions?|"
-    r"sun\s+(?:rises|rising|comes\s+up|breaks\s+through)|dawn\s+breaks|"
-    # Strobes, flicker and lightning are brief bright spikes: they waive blowout only, never a
-    # sustained crush to black.
-    r"strobe|strobing|strobes|lightning|flicker(?:s|ing)?|neon\s+pulse|pulsing\s+lights?)\b",
+_LEGACY_BRIGHTENING_RE = re.compile(
+    r"\b(?:fade(?:s|ing)?\s+in|brighten(?:s|ing|ed)?|flash(?:es|ing)?|"
+    r"strobe(?:s|ing)?|lightning|flicker(?:s|ing)?)\b",
     re.IGNORECASE,
 )
-# A light source that itself moves (a bulb swinging on its cord, a swaying lantern) sweeps its pool
-# away and back, so exposure legitimately rises *and* falls across the clip. Both pre-nominal
-# participles ("a swinging bare bulb") and post-nominal subject verbs ("the lamp sways") match,
-# while fixed fixtures ("the bulb stays fixed") and subjects moving beneath/past a fixture
-# ("beneath the bare bulb she swings", "the lamp stays steady while she sways") do not.
-_LIGHT_SOURCE_NOUN = (
-    r"(?:(?:light\s*)?bulbs?|lamps?|lanterns?|chandeliers?|lightbulbs?|"
-    r"pendant\s+lights?|hanging\s+lights?|overhead\s+lights?|ceiling\s+lights?)"
-)
-_MOVING_LIGHT_PRE_RE = re.compile(
-    r"\b(?:swinging|swaying|rocking|oscillating|bobbing|pendulum)\s+"
-    r"(?:(?!(?:the|a|an|this|that|these|those|my|his|her|their|our|its|"
-    r"past|under|underneath|beneath|below|beside|near|behind|around|by|"
-    r"toward|towards|into|from|at|to|on|in|with|over|through|across|against)\b)"
-    r"[a-z]+(?:-[a-z]+)?\s+){0,2}" + _LIGHT_SOURCE_NOUN + r"\b",
+_LEGACY_OPEN_MOUTH_RE = re.compile(
+    r"\b(?:laugh(?:s|ing)?|scream(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|"
+    r"gasp(?:s|ing)?|yawn(?:s|ing)?|open[\s-]+mouth)\b",
     re.IGNORECASE,
 )
-_LIGHT_SOURCE_NOUN_RE = re.compile(r"\b" + _LIGHT_SOURCE_NOUN + r"\b", re.IGNORECASE)
-_LOCATIVE_PREP_PREFIX_RE = re.compile(
-    r"\b(?:under|underneath|beneath|below|beside|near|past|behind|around|by|"
-    r"against|in\s+front\s+of)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,4}$",
+_LEGACY_OSCILLATION_RE = re.compile(
+    r"\b(?:headbang(?:s|ing)?|pendulum|danc(?:e|es|ing)|choreograph\w*)\b",
     re.IGNORECASE,
 )
-_MOVING_LIGHT_VERB_RE = re.compile(
-    r"\b(?:swing(?:s|ing)?|sway(?:s|ing)?|pendulum|rock(?:s|ing)?|"
-    r"oscillat(?:e|es|ing)|bob(?:s|bing)?)\b",
-    re.IGNORECASE,
-)
-_MOVING_LIGHT_CLAUSE_SWITCH_RE = re.compile(
-    r"\b(?:while|as|when|where|until|and|but|or|she|he|they|we|i|"
-    r"stays?|remains?|fixed|steady|still|unmoving|motionless)\b",
-    re.IGNORECASE,
-)
-_CLAUSE_BREAK_RE = re.compile(r"[.,;:!?]")
 
 
-def _has_moving_light_source(text: str) -> bool:
-    """True when ``text`` describes a moving light fixture that shifts exposure both ways."""
-    if _MOVING_LIGHT_PRE_RE.search(text):
-        return True
-    for match in _LIGHT_SOURCE_NOUN_RE.finditer(text):
-        prefix_window = text[max(0, match.start() - 64) : match.start()]
-        prefix = _CLAUSE_BREAK_RE.split(prefix_window)[-1]
-        if _LOCATIVE_PREP_PREFIX_RE.search(prefix):
-            continue
-        tail = _CLAUSE_BREAK_RE.split(text[match.end() : match.end() + 48], maxsplit=1)[0]
-        verb_match = _MOVING_LIGHT_VERB_RE.search(tail)
-        if verb_match is None:
-            continue
-        if _MOVING_LIGHT_CLAUSE_SWITCH_RE.search(tail[: verb_match.start()]):
-            continue
-        return True
-    return False
+def _spec_motion_is_current(shot: Shot, compiled: CompiledAttempt | None = None) -> bool:
+    """True when ``shot.spec`` exists and motion prose was not overridden or replaced."""
+    if shot.spec is None:
+        return False
+    if shot.raw_override is not None and shot.raw_override.bypass_structured_render:
+        return False
+    if compiled is not None and (compiled.user_owned or not compiled.motion_matches_spec):
+        return False
+    spec_motion = (shot.spec.motion_action or "").strip()
+    override = (shot.video.prompt_override or "").strip()
+    return not (override and override != spec_motion)
 
 
-_INTENTIONAL_OPEN_MOUTH_RE = re.compile(
-    r"\b(?:laugh(?:s|ing)?|gasp(?:s|ing)?|scream(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|"
-    r"yawn(?:s|ing)?|sigh(?:s|ing)?|speak(?:s|ing)?|talk(?:s|ing)?|whisper(?:s|ing)?|"
-    r"grin(?:s|ning)?\s+wide|wide\s+smile|open[\s-]+mouth|parted\s+lips|bite|biting|eat(?:s|ing)?|"
-    r"drink(?:s|ing)?|exhale\s+through\s+(?:the\s+)?mouth|blow(?:s|ing)?)\b",
-    re.IGNORECASE,
-)
-_INTENTIONAL_OSCILLATION_RE = re.compile(
-    r"\b(?:shake(?:s|ing)?\s+(?:head|body|hand)|headbang(?:s|ing)?|shiver(?:s|ing)?|"
-    r"trembl(?:e|es|ing)|vibrat(?:e|es|ing)|bounce(?:s|ing)?|bouncing|pendulum|swing(?:s|ing)?|"
-    r"rock(?:s|ing)?\s+back\s+and\s+forth|sway(?:s|ing)?\s+back\s+and\s+forth|"
-    r"choreograph(?:y|ed)|danc(?:e|es|ing))\b",
-    re.IGNORECASE,
-)
+def _spec_still_is_current(shot: Shot, compiled: CompiledAttempt | None = None) -> bool:
+    """True when ``shot.spec`` exists and still prose was not overridden or replaced."""
+    if shot.spec is None:
+        return False
+    if shot.raw_override is not None and shot.raw_override.bypass_structured_render:
+        return False
+    if compiled is not None and (compiled.user_owned or not compiled.still_matches_spec):
+        return False
+    spec_still = (shot.spec.still_scene or "").strip()
+    override = (shot.still.prompt_override or "").strip()
+    return not (override and override != spec_still)
 
 
 def _vision_skip_triggers(checks: list[CheckResult]) -> list[str]:
@@ -1302,20 +1252,29 @@ class VideoQC:
         """Flag nervous twitching, erratic jitter, or aimless back-and-forth pacing loops."""
         if shot.video_role is VideoRole.DANCE_SEQUENCE:
             return None
-        prompt_text = " ".join(
-            part
-            for part in (
-                (compiled.motion_action if compiled is not None else "")
-                or shot.video.prompt_override
-                or shot.motion_prompt,
-                (compiled.still_scene if compiled is not None else "")
-                or shot.still.prompt_override
-                or shot.still_prompt,
+        if (
+            shot.spec is not None
+            and shot.spec.expected_oscillation is not None
+            and _spec_motion_is_current(shot, compiled)
+            and _spec_still_is_current(shot, compiled)
+        ):
+            if shot.spec.expected_oscillation:
+                return None
+        else:
+            prompt_text = " ".join(
+                part
+                for part in (
+                    (compiled.motion_action if compiled is not None else "")
+                    or shot.video.prompt_override
+                    or shot.motion_prompt,
+                    (compiled.still_scene if compiled is not None else "")
+                    or shot.still.prompt_override
+                    or shot.still_prompt,
+                )
+                if part
             )
-            if part
-        )
-        if _INTENTIONAL_OSCILLATION_RE.search(prompt_text):
-            return None
+            if _LEGACY_OSCILLATION_RE.search(prompt_text):
+                return None
         report = continuity_mod.measure_motion_smoothness(
             frames,
             fps=fps,
@@ -1351,18 +1310,24 @@ class VideoQC:
         compiled: CompiledAttempt | None = None,
     ) -> CheckResult | None:
         """Flag unrequested mid-clip crush-to-black, exposure blowout, or severe color shift."""
-        # Evaluate intentional lighting transitions against motion_prompt only so static still
-        # terms (e.g. 'lens flares', 'sunset', 'spotlights') never disable clip exposure QC.
-        motion_text = (
-            (compiled.motion_action if compiled is not None else "")
-            or shot.video.prompt_override
-            or shot.motion_prompt
-            or ""
-        )
-        intentional_darkening = bool(_INTENTIONAL_DARKENING_RE.search(motion_text))
-        intentional_brightening = bool(_INTENTIONAL_BRIGHTENING_RE.search(motion_text))
-        if _has_moving_light_source(motion_text):
-            intentional_darkening = intentional_brightening = True
+        if (
+            shot.spec is not None
+            and shot.spec.lighting_change is not None
+            and _spec_motion_is_current(shot, compiled)
+        ):
+            lc = shot.spec.lighting_change
+            intentional_darkening = lc in ("darken", "moving_source")
+            intentional_brightening = lc in ("brighten", "strobe", "moving_source")
+        else:
+            # Legacy fallback: evaluate motion text only so static still terms never waive clip QC.
+            motion_text = (
+                (compiled.motion_action if compiled is not None else "")
+                or shot.video.prompt_override
+                or shot.motion_prompt
+                or ""
+            )
+            intentional_darkening = bool(_LEGACY_DARKENING_RE.search(motion_text))
+            intentional_brightening = bool(_LEGACY_BRIGHTENING_RE.search(motion_text))
         report = continuity_mod.measure_color_exposure_drift(
             frames,
             luma_shift_max=self._cfg.color_drift_luma_max,
@@ -1421,8 +1386,28 @@ class VideoQC:
             if compiled is not None
             else False
         )
-        if mouth_visually_hidden or _INTENTIONAL_OPEN_MOUTH_RE.search(f"{raw_still} {raw_motion}"):
+        if mouth_visually_hidden:
             return None
+        if (
+            shot.spec is not None
+            and shot.spec.expected_open_mouth is not None
+            and _spec_still_is_current(shot, compiled)
+            and _spec_motion_is_current(shot, compiled)
+        ):
+            if shot.spec.expected_open_mouth:
+                return None
+        else:
+            from mvdirector.models import current_motion_facts
+
+            facts = current_motion_facts(
+                shot.spec,
+                still_scene=(raw_still or "").strip(),
+                motion_action=(raw_motion or "").strip(),
+            )
+            if facts is not None and facts.speaks is True:
+                return None
+            if _LEGACY_OPEN_MOUTH_RE.search(f"{raw_still} {raw_motion}"):
+                return None
         if len(frames) < 6:
             return None
         series = self._mouth.track(frames)

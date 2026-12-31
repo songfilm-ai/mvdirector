@@ -1410,13 +1410,29 @@ def test_find_untranscribed_vocal_gaps_and_whisper_recovery(
 
 def test_preflight_ignores_abstract_mood_and_attitude_terms() -> None:
     """Abstract thematic terms (e.g. resolve, anonymous, resilience) are not undeclared props."""
-    from mvdirector.generation.preflight import _is_stopword_token
+    from mvdirector.generation import preflight
 
+    assert not hasattr(preflight, "_is_stopword_token")
+    raw_manifest = {
+        "visual_bible": {},
+        "shots": [
+            {
+                "id": f"s00{i}",
+                "section": f"Section {i}",
+                "still_prompt": (
+                    "An anonymous figure holds quiet resolve, resilience, solitude, "
+                    "determination, and stillness beside a lantern."
+                ),
+                "spec": {"focal_objects": ["lantern", "compass", "megaphone", "violin"]},
+            }
+            for i in range(1, 5)
+        ],
+    }
+    nouns = {f.noun for f in preflight.lint_reference_coverage(raw_manifest)}
     for term in ("anonymous", "resolve", "resilience", "solitude", "determination", "stillness"):
-        assert _is_stopword_token(term) is True
-    # Concrete physical props must remain non-stopwords.
+        assert term not in nouns
     for prop in ("lantern", "compass", "megaphone", "violin"):
-        assert _is_stopword_token(prop) is False
+        assert prop in nouns
 
 
 # ---------------------------------------------------------------------------
