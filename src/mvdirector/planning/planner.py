@@ -13489,13 +13489,13 @@ def _apply_doc2_guards(
             group_anchor_setting[grp] = s.setting.strip()
     for s in manifest.shots:
         grp = (s.coverage_group or "").strip()
-        if not grp:
-            continue
-        if grp in group_anchor_setup:
+        if grp and grp in group_anchor_setup:
             s.visual_setup = group_anchor_setup[grp]
         elif s.id in directed_synthetic and not s.visual_setup.strip():
+            # Synthetic companions (e.g. ``_pc`` splits) may carry no coverage_group; they still
+            # need a resolved setup, exactly as before multi-take group anchoring.
             s.visual_setup = _resolve_initial_setup(s, None, bible, duration)
-        if grp in group_anchor_setting:
+        if grp and grp in group_anchor_setting:
             s.setting = group_anchor_setting[grp]
 
     # 2. Setup A-E <= 45s early-burn rationing guard
