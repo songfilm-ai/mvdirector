@@ -332,16 +332,17 @@ def _effective_loop_blend(mix_cfg: MixConfig) -> str:
     return "smoothstep" if mix_cfg.visual_pacing == "living_scene" else mix_cfg.loop_blend
 
 
-def _resolve_own_chapter_sources(
-    project: Project,
+def _chapter_declared_shot_ids(
     manifest: Manifest,
     chapter: MixChapter,
     *,
-    draft: bool,
-) -> list[LoopUnitSource]:
-    stills_only = uses_stills_only(manifest, project.config)
-    sources: list[LoopUnitSource] = []
-    for shot_id in chapter.shot_ids:
+    stills_only: bool,
+    living_scene: bool,
+) -> list[str]:
+    """Return manifest-declared usable shot IDs for ``chapter`` independent of local disk state."""
+    raw_ids = chapter.shot_ids[:1] if living_scene else chapter.shot_ids
+    declared: list[str] = []
+    for shot_id in raw_ids:
         try:
             shot = manifest.shot(shot_id)
         except KeyError as exc:
@@ -351,72 +352,90 @@ def _resolve_own_chapter_sources(
         if not stills_only:
             video = shot.video.selected or shot.video.best_attempt()
             if video is not None and video.path:
-                rel = video.path
-                if (
-                    not draft
-                    and shot.video.upscaled_path
-                    and shot.video.upscaled_from_attempt == video.number
-                    and project.path(shot.video.upscaled_path).is_file()
-                ):
-                    rel = shot.video.upscaled_path
-                path = project.path(rel)
-                if path.is_file():
-                    raw_preroll = getattr(video, "preroll_seconds", 0.0)
-                    preroll = (
-                        float(raw_preroll)
-                        if (
-                            isinstance(raw_preroll, (int, float))
-                            and not isinstance(raw_preroll, bool)
-                            and math.isfinite(raw_preroll)
-                            and raw_preroll > 0.0
-                        )
-                        else 0.0
-                    )
-                    sources.append(
-                        LoopUnitSource(
-                            shot_id,
-                            path,
-                            True,
-                            round(shot.audio_slice.head_handle + preroll, 4),
-                        )
-                    )
-                    continue
+                declared.append(shot_id)
+                continue
         still = shot.still.selected or shot.still.best_attempt()
         if still is not None and still.path:
-            path = project.path(still.path)
+            declared.append(shot_id)
+    return declared
+
+
+def _materialize_shot_source(
+    project: Project,
+    manifest: Manifest,
+    shot_id: str,
+    *,
+    draft: bool,
+    stills_only: bool,
+) -> LoopUnitSource | None:
+    """Resolve one manifest shot ID to a concrete on-disk ``LoopUnitSource`` if present."""
+    shot = manifest.shot(shot_id)
+    if not stills_only:
+        video = shot.video.selected or shot.video.best_attempt()
+        if video is not None and video.path:
+            rel = video.path
+            if (
+                not draft
+                and shot.video.upscaled_path
+                and shot.video.upscaled_from_attempt == video.number
+                and project.path(shot.video.upscaled_path).is_file()
+            ):
+                rel = shot.video.upscaled_path
+            path = project.path(rel)
             if path.is_file():
-                sources.append(LoopUnitSource(shot_id, path, False, 0.0))
-    return sources
+                raw_preroll = getattr(video, "preroll_seconds", 0.0)
+                preroll = (
+                    float(raw_preroll)
+                    if (
+                        isinstance(raw_preroll, (int, float))
+                        and not isinstance(raw_preroll, bool)
+                        and math.isfinite(raw_preroll)
+                        and raw_preroll > 0.0
+                    )
+                    else 0.0
+                )
+                return LoopUnitSource(
+                    shot_id,
+                    path,
+                    True,
+                    round(shot.audio_slice.head_handle + preroll, 4),
+                )
+    still = shot.still.selected or shot.still.best_attempt()
+    if still is not None and still.path:
+        path = project.path(still.path)
+        if path.is_file():
+            return LoopUnitSource(shot_id, path, False, 0.0)
+    return None
 
 
-def _dedup_sources(items: Sequence[LoopUnitSource]) -> list[LoopUnitSource]:
+def _dedup_ids(items: Sequence[str]) -> list[str]:
     seen: set[str] = set()
-    out: list[LoopUnitSource] = []
-    for src in items:
-        if src.shot_id not in seen:
-            seen.add(src.shot_id)
-            out.append(src)
+    out: list[str] = []
+    for shot_id in items:
+        if shot_id not in seen:
+            seen.add(shot_id)
+            out.append(shot_id)
     return out
 
 
-def _anchor_and_shuffle_pool(
-    own_sources: Sequence[LoopUnitSource],
-    pool_sources: Sequence[LoopUnitSource],
+def _anchor_and_shuffle_ids(
+    own_ids: Sequence[str],
+    pool_ids: Sequence[str],
     *,
     seed_key: str,
     max_sources: int = _MAX_LOOP_POOL_SOURCES,
     cooldown_ids: Collection[str] = (),
-) -> list[LoopUnitSource]:
-    """Build a deterministic chapter loop anchored on ``own_sources[0]`` when available."""
-    deduped = _dedup_sources(pool_sources)
+) -> list[str]:
+    """Build a deterministic chapter loop ID list anchored on ``own_ids[0]`` when available."""
+    deduped = _dedup_ids(pool_ids)
     if not deduped:
         return []
-    anchor = own_sources[0] if own_sources else None
-    remaining = [s for s in deduped if anchor is None or s.shot_id != anchor.shot_id]
+    anchor = own_ids[0] if own_ids else None
+    remaining = [sid for sid in deduped if anchor is None or sid != anchor]
     rng = _seeded_rng(seed_key)
     cooldown_set = set(cooldown_ids)
-    fresh = [s for s in remaining if s.shot_id not in cooldown_set]
-    cooled = [s for s in remaining if s.shot_id in cooldown_set]
+    fresh = [sid for sid in remaining if sid not in cooldown_set]
+    cooled = [sid for sid in remaining if sid in cooldown_set]
     rng.shuffle(fresh)
     rng.shuffle(cooled)
     ordered = ([anchor] if anchor is not None else []) + fresh + cooled
@@ -429,56 +448,79 @@ def _resolve_all_chapter_sources(
     *,
     draft: bool,
 ) -> dict[str, list[LoopUnitSource]]:
-    """Resolve loop clip pools for every chapter according to ``config.mix.visual_pacing``."""
-    pacing = project.config.mix.visual_pacing
-    chapters = list(manifest.chapters)
-    own_by_id: dict[str, list[LoopUnitSource]] = {
-        ch.id: _resolve_own_chapter_sources(project, manifest, ch, draft=draft) for ch in chapters
-    }
-    if pacing == "per_track":
-        return own_by_id
-    if pacing == "living_scene":
-        return {ch_id: srcs[:1] for ch_id, srcs in own_by_id.items()}
+    """Resolve loop clip pools for every chapter according to ``config.mix.visual_pacing``.
 
-    seed_prefix = f"{manifest.title}:{pacing}"
-    if pacing == "visual_acts":
-        groups = compute_visual_act_groups(len(chapters))
-        resolved: dict[str, list[LoopUnitSource]] = {}
-        for act_members in groups:
+    Pooling, cooldown, and deterministic shuffling run over manifest-declared shot IDs first so
+    remote workers staging only one chapter's ``plan.source_rels`` compute the exact same clip
+    order and stamp as the host workspace.
+    """
+    pacing = project.config.mix.visual_pacing
+    stills_only = uses_stills_only(manifest, project.config)
+    living_scene = pacing == "living_scene"
+    chapters = list(manifest.chapters)
+    frame_counts = chapter_frame_counts(chapters, manifest.fps)
+    declared_by_id: dict[str, list[str]] = {
+        ch.id: _chapter_declared_shot_ids(
+            manifest, ch, stills_only=stills_only, living_scene=living_scene
+        )
+        for ch in chapters
+    }
+
+    chosen_ids_by_chapter: dict[str, list[str]] = {}
+    if pacing in ("per_track", "living_scene"):
+        chosen_ids_by_chapter = declared_by_id
+    elif pacing == "visual_acts":
+        seed_prefix = f"{manifest.title}:{pacing}"
+        for act_members in compute_visual_act_groups(len(chapters)):
             if len(act_members) <= 1:
                 for ch_idx in act_members:
                     ch = chapters[ch_idx]
-                    resolved[ch.id] = own_by_id[ch.id]
+                    chosen_ids_by_chapter[ch.id] = declared_by_id[ch.id]
                 continue
-            act_pool = _dedup_sources(
-                [src for ch_idx in act_members for src in own_by_id[chapters[ch_idx].id]]
+            act_pool = _dedup_ids(
+                [sid for ch_idx in act_members for sid in declared_by_id[chapters[ch_idx].id]]
             )
             prev_act_ids: set[str] = set()
             for ch_idx in act_members:
                 ch = chapters[ch_idx]
-                chosen = _anchor_and_shuffle_pool(
-                    own_by_id[ch.id],
+                chosen = _anchor_and_shuffle_ids(
+                    declared_by_id[ch.id],
                     act_pool,
                     seed_key=f"{seed_prefix}:{ch.id}",
                     cooldown_ids=prev_act_ids,
                 )
-                resolved[ch.id] = chosen
-                prev_act_ids = {s.shot_id for s in chosen}
-        return resolved
+                chosen_ids_by_chapter[ch.id] = chosen
+                if frame_counts[ch_idx] > 0:
+                    prev_act_ids = set(chosen)
+    else:
+        # unified_pool: shuffle across the entire mix with an adjacent-chapter cooldown.
+        seed_prefix = f"{manifest.title}:{pacing}"
+        all_pool = _dedup_ids([sid for ch in chapters for sid in declared_by_id[ch.id]])
+        prev_ids: set[str] = set()
+        for ch_idx, ch in enumerate(chapters):
+            chosen = _anchor_and_shuffle_ids(
+                declared_by_id[ch.id],
+                all_pool,
+                seed_key=f"{seed_prefix}:{ch.id}",
+                cooldown_ids=prev_ids,
+            )
+            chosen_ids_by_chapter[ch.id] = chosen
+            if frame_counts[ch_idx] > 0:
+                prev_ids = set(chosen)
 
-    # unified_pool: shuffle across the entire mix with an adjacent-chapter cooldown.
-    all_pool = _dedup_sources([src for ch in chapters for src in own_by_id[ch.id]])
-    resolved = {}
-    prev_ids: set[str] = set()
+    materialized_cache: dict[str, LoopUnitSource | None] = {}
+    resolved: dict[str, list[LoopUnitSource]] = {}
     for ch in chapters:
-        chosen = _anchor_and_shuffle_pool(
-            own_by_id[ch.id],
-            all_pool,
-            seed_key=f"{seed_prefix}:{ch.id}",
-            cooldown_ids=prev_ids,
-        )
-        resolved[ch.id] = chosen
-        prev_ids = {s.shot_id for s in chosen}
+        sources: list[LoopUnitSource] = []
+        for sid in chosen_ids_by_chapter.get(ch.id, ()):
+            if sid not in materialized_cache:
+                materialized_cache[sid] = _materialize_shot_source(
+                    project, manifest, sid, draft=draft, stills_only=stills_only
+                )
+            src = materialized_cache[sid]
+            if src is not None:
+                sources.append(src)
+        resolved[ch.id] = sources
     return resolved
 
 
@@ -492,8 +534,17 @@ def _resolve_chapter_sources(
     resolved = _resolve_all_chapter_sources(project, manifest, draft=draft)
     if chapter.id in resolved:
         return resolved[chapter.id]
-    own = _resolve_own_chapter_sources(project, manifest, chapter, draft=draft)
-    return own[:1] if project.config.mix.visual_pacing == "living_scene" else own
+    stills_only = uses_stills_only(manifest, project.config)
+    living_scene = project.config.mix.visual_pacing == "living_scene"
+    declared = _chapter_declared_shot_ids(
+        manifest, chapter, stills_only=stills_only, living_scene=living_scene
+    )
+    out: list[LoopUnitSource] = []
+    for sid in declared:
+        src = _materialize_shot_source(project, manifest, sid, draft=draft, stills_only=stills_only)
+        if src is not None:
+            out.append(src)
+    return out
 
 
 def _build_chapter_stamp(

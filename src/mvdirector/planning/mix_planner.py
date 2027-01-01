@@ -11,6 +11,7 @@ mixes require only a small pool of reusable loop clips (or hero stills) per trac
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -200,9 +201,27 @@ def quantize_loop_clip_seconds(
     return round(min(upper, max(lower, target_clip_seconds)), 3)
 
 
-_LIVING_SCENE_ANGLE = (
-    "Locked-off stationary atmospheric establishing composition in open space "
-    "with zero camera travel"
+_LIVING_SCENE_ANGLE = "Balanced wide architectural establishing composition in open space"
+
+_ACT_VANTAGES: tuple[str, ...] = (
+    "from the main central gallery",
+    "along a cantilevered side overlook",
+    "from a recessed lower terrace",
+    "across an outer reflective colonnade",
+    "from an upper perimeter walkway",
+)
+
+_LIVING_SCENE_CAMERA_TRAVEL_RE = re.compile(
+    r"\b(?:forward\s+drift|camera\s+(?:drift|travel|move|motion|glides?|sweeps?)|"
+    r"push(?:ing|es)?\s+in|pull(?:ing|s)?\s+back|pan(?:ning|s)?|tilt(?:ing|s)?|"
+    r"dolly(?:ing)?|orbit(?:ing|s)?|tracking\s+shot|crane\s+(?:rise|drop|sweep|up|down)|"
+    r"fly[- ]?through|glid(?:ing|es?)\s+(?:forward|through)|handheld)\b",
+    re.IGNORECASE,
+)
+
+_DEFAULT_LIVING_SCENE_MOTION = (
+    "Subtle continuous environmental motion: rippling reflections, drifting light, "
+    "and gentle atmospheric particles across the uninhabited space."
 )
 
 
@@ -229,33 +248,18 @@ def compute_visual_act_groups(num_chapters: int) -> list[list[int]]:
     return groups
 
 
-def chapter_act_index(chapter_index: int, num_chapters: int) -> tuple[int, int]:
-    """Return ``(act_index, total_acts)`` for ``chapter_index`` within ``num_chapters``."""
-    groups = compute_visual_act_groups(num_chapters)
-    for act_idx, members in enumerate(groups):
-        if chapter_index in members:
-            return act_idx, len(groups)
-    return 0, max(1, len(groups))
-
-
 def _motion_for_energy(
     energy: float, custom: str = "", *, visual_pacing: MixVisualPacing = "per_track"
 ) -> str:
     if visual_pacing == "living_scene":
-        base = custom.strip().rstrip(".")
-        if base:
-            low = base.lower()
-            prefix = (
-                ""
-                if ("locked" in low or "stationary" in low or "static camera" in low)
-                else "Locked-off stationary camera with zero pan, tilt, or forward travel; "
-            )
-            return f"{prefix}{base}. Seamless continuous ambient motion, uninhabited space."
-        return (
-            "Locked-off stationary camera with zero pan, tilt, or forward travel; "
-            "subtle continuous environmental motion (rippling reflections, drifting light, "
-            "and gentle atmospheric particles) in an uninhabited space."
-        )
+        raw = custom.strip().rstrip(".")
+        if raw:
+            from mvdirector.planning.prompt_repair import _strip_motion_trespass
+
+            cleaned = _strip_motion_trespass(raw).strip(" ,;.")
+            if cleaned and not _LIVING_SCENE_CAMERA_TRAVEL_RE.search(cleaned):
+                return f"{cleaned}. Seamless continuous ambient motion, uninhabited space."
+        return _DEFAULT_LIVING_SCENE_MOTION
     if custom.strip():
         base = custom.strip().rstrip(".")
         return f"{base}. Smooth continuous ambient motion, uninhabited space."
@@ -281,6 +285,7 @@ def _fallback_theme(
     *,
     visual_pacing: MixVisualPacing = "per_track",
     act_index: int | None = None,
+    act_member_pos: int = 0,
 ) -> _ChapterThemeReply:
     archetype_idx = act_index if act_index is not None else chapter.index
     arch_env, arch_palette, arch_light = _THEME_ARCHETYPES[archetype_idx % len(_THEME_ARCHETYPES)]
@@ -289,15 +294,21 @@ def _fallback_theme(
     env = (chapter.theme_prompt or f"{arch_env}{tag_clause}").strip()
     motion = _motion_for_energy(chapter.energy, visual_pacing=visual_pacing)
 
+    vantage = (
+        f" {_ACT_VANTAGES[act_member_pos % len(_ACT_VANTAGES)]}"
+        if act_index is not None and not chapter.theme_prompt
+        else ""
+    )
+    angle_offset = act_member_pos * clips_per_segment if act_index is not None else 0
     variants: list[str] = list(chapter.clip_prompts[:clips_per_segment])
     while len(variants) < clips_per_segment:
         v_idx = len(variants)
         angle = (
             _LIVING_SCENE_ANGLE
             if visual_pacing == "living_scene"
-            else _VARIANT_ANGLES[v_idx % len(_VARIANT_ANGLES)]
+            else _VARIANT_ANGLES[(angle_offset + v_idx) % len(_VARIANT_ANGLES)]
         )
-        variants.append(f"{angle} of {env.rstrip('.')}. Completely uninhabited space.")
+        variants.append(f"{angle} of {env.rstrip('.')}{vantage}. Completely uninhabited space.")
     return _ChapterThemeReply(
         id=chapter.id,
         environment=env,
@@ -367,17 +378,35 @@ def _request_llm_themes(
     brief = style_text.strip() or _DEFAULT_STYLE
     multi_track_acts = visual_pacing == "visual_acts" and 0 < len(act_groups) < len(chapters)
     act_by_chapter_idx: dict[int, int] = {}
+    act_by_chapter_id: dict[str, int] = {}
     if multi_track_acts:
         for act_idx, members in enumerate(act_groups):
             for ch_idx in members:
                 act_by_chapter_idx[ch_idx] = act_idx
+                act_by_chapter_id[chapters[ch_idx].id] = act_idx
 
     for offset in range(0, len(chapters), batch_size):
         batch = chapters[offset : offset + batch_size]
         prev_notes = [
-            f"- {cid}: palette={reply.palette!r}, env={reply.environment[:80]!r}"
+            f"- {cid}"
+            + (
+                f" (Act {act_by_chapter_id[cid] + 1}/{len(act_groups)})"
+                if cid in act_by_chapter_id
+                else ""
+            )
+            + f": palette={reply.palette!r}, env={reply.environment[:80]!r}"
             for cid, reply in list(by_id.items())[-3:]
         ]
+        if multi_track_acts and offset in act_by_chapter_idx:
+            first_act = act_by_chapter_idx[offset]
+            continuing = [
+                f"- {cid} (Act {first_act + 1}/{len(act_groups)}): "
+                f"palette={reply.palette!r}, env={reply.environment[:80]!r}"
+                for cid, reply in by_id.items()
+                if act_by_chapter_id.get(cid) == first_act
+            ]
+            if continuing and continuing[0] not in prev_notes:
+                prev_notes = [continuing[0], *prev_notes]
         chapter_lines: list[str] = []
         for idx_in_batch, ch in enumerate(batch):
             global_idx = offset + idx_in_batch
@@ -430,10 +459,18 @@ def _request_llm_themes(
                 "GLOBAL EXCLUSIONS (NEVER SHOW):\n" + "\n".join(f"- {item}" for item in exclusions)
             )
         if prev_notes:
-            prompt_parts.append(
-                "PREVIOUS CHAPTER LOOKS (avoid repeating exact compositions):\n"
-                + "\n".join(prev_notes)
+            prev_header = (
+                "PREVIOUS CHAPTER LOOKS (continue the active Act's world/palette and vary angles; "
+                "shift worlds cleanly between Acts):"
+                if multi_track_acts
+                else (
+                    "PREVIOUS CHAPTER LOOKS (stay harmonious under the unified aesthetic while "
+                    "varying compositions):"
+                    if visual_pacing == "unified_pool"
+                    else "PREVIOUS CHAPTER LOOKS (avoid repeating palette/environment):"
+                )
             )
+            prompt_parts.append(prev_header + "\n" + "\n".join(prev_notes))
         prompt_parts.append("CHAPTERS TO DIRECT:\n" + "\n".join(chapter_lines))
 
         try:
@@ -543,10 +580,12 @@ def build_mix_manifest(
         compute_visual_act_groups(len(chapters_in)) if visual_pacing == "visual_acts" else []
     )
     act_by_chapter_idx: dict[int, int] = {}
+    act_member_pos_by_idx: dict[int, int] = {}
     if visual_pacing == "visual_acts" and 0 < len(act_groups) < len(chapters_in):
         for act_idx, members in enumerate(act_groups):
-            for ch_idx in members:
+            for member_pos, ch_idx in enumerate(members):
                 act_by_chapter_idx[ch_idx] = act_idx
+                act_member_pos_by_idx[ch_idx] = member_pos
     clean_style = " ".join(style_text.split()) or _DEFAULT_STYLE
     merged_exclusions = normalize_exclusions(
         [
@@ -578,11 +617,14 @@ def build_mix_manifest(
     shots: list[Shot] = []
 
     for ch_pos, ch_in in enumerate(chapters_in):
+        ch_act_idx = act_by_chapter_idx.get(ch_pos)
+        act_member_pos = act_member_pos_by_idx.get(ch_pos, 0)
         fallback = _fallback_theme(
             ch_in,
             clips_per_seg,
             visual_pacing=visual_pacing,
-            act_index=act_by_chapter_idx.get(ch_pos),
+            act_index=ch_act_idx,
+            act_member_pos=act_member_pos,
         )
         item = directed.get(ch_in.id)
 
@@ -633,7 +675,10 @@ def build_mix_manifest(
             shot_id = f"{ch_in.id}_c{v_idx + 1:02d}"
             chapter_shot_ids.append(shot_id)
             sample_end = round(min(analysis.duration, sample_start + clip_dur), 3)
-            framing = _VARIANT_FRAMINGS[v_idx % len(_VARIANT_FRAMINGS)]
+            framing_idx = (
+                act_member_pos * clips_per_seg + v_idx if ch_act_idx is not None else v_idx
+            )
+            framing = _VARIANT_FRAMINGS[framing_idx % len(_VARIANT_FRAMINGS)]
 
             shots.append(
                 Shot(

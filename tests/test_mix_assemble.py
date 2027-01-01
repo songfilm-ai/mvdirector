@@ -842,3 +842,119 @@ def test_mix_assemble_unified_pool_caps_at_15_applies_cooldown_and_renders_15_cl
     info = media.probe(seg_path)
     assert info.width == 160 and info.height == 90
     assert abs(info.duration - 3.0) < 0.25
+
+
+def test_mix_assemble_remote_worker_partial_workspace_matches_host_order_and_stamp(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """A worker staging only plan.source_rels produces the exact same clip order and stamp."""
+    import shutil
+
+    for pacing, num_chapters, clips_per_seg, target_ch in (
+        ("unified_pool", 17, 3, "ch09"),
+        ("visual_acts", 10, 4, "ch03"),
+    ):
+        host_proj = _setup_multi_chapter_mix(
+            tmp_path / f"host_{pacing}",
+            num_chapters=num_chapters,
+            clips_per_segment=clips_per_seg,
+            chapter_seconds=2.0,
+            visual_pacing=pacing,
+        )
+        api.analyze(host_proj)
+        _, manifest = api.plan(host_proj)
+        for shot in manifest.shots:
+            _mark_passed(host_proj, shot, AssetKind.STILL, sample_png)
+            _mark_passed(host_proj, shot, AssetKind.VIDEO, sample_mp4)
+        host_proj.save_manifest(manifest)
+
+        host_plans = mix_assemble.plan_mix_chapters(host_proj, manifest, draft=True)
+        host_plan = next(p for p in host_plans if p.chapter_id == target_ch)
+        assert len(host_plan.sources) == 15
+
+        # Stage an isolated remote worker directory with ONLY project.yaml, manifest.json, and
+        # the target chapter's plan.source_rels (simulating RunPod/remote CPU worker offload).
+        worker_root = tmp_path / f"worker_{pacing}"
+        worker_root.mkdir(parents=True)
+        shutil.copy2(host_proj.path("project.yaml"), worker_root / "project.yaml")
+        shutil.copy2(host_proj.path("manifest.json"), worker_root / "manifest.json")
+        for rel in host_plan.source_rels:
+            dst = worker_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(host_proj.path(rel), dst)
+
+        worker_proj = Project.open(worker_root)
+        worker_manifest = worker_proj.load_manifest()
+        worker_plans = mix_assemble.plan_mix_chapters(worker_proj, worker_manifest, draft=True)
+        worker_plan = next(p for p in worker_plans if p.chapter_id == target_ch)
+
+        assert [s.shot_id for s in worker_plan.sources] == [s.shot_id for s in host_plan.sources]
+        assert worker_plan.source_rels == host_plan.source_rels
+        assert worker_plan.stamp == host_plan.stamp
+
+
+def test_mix_assemble_living_scene_secondary_isolation_empty_shots_and_mid_pool_cooldown(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """Verify living_scene isolates lead shots and mid-size unified pools prioritize fresh clips."""
+    # 1. living_scene secondary-shot isolation + empty shot_ids safety
+    proj_ls = _setup_multi_chapter_mix(
+        tmp_path / "ls",
+        num_chapters=3,
+        clips_per_segment=2,
+        chapter_seconds=2.0,
+        visual_pacing="per_track",
+    )
+    api.analyze(proj_ls)
+    _, manifest_ls = api.plan(proj_ls)
+    # Only populate ch01_c02 (unverified secondary) and ch02_c01 (lead); make ch03 have no shots.
+    _mark_passed(proj_ls, manifest_ls.shot("ch01_c02"), AssetKind.VIDEO, sample_mp4)
+    _mark_passed(proj_ls, manifest_ls.shot("ch02_c01"), AssetKind.VIDEO, sample_mp4)
+    manifest_ls.chapters[2].shot_ids = []
+    # Also make ch02 reference a missing secondary shot ID — living_scene must ignore it!
+    manifest_ls.chapters[1].shot_ids.append("nonexistent_secondary")
+    proj_ls.config.mix.visual_pacing = "living_scene"
+    proj_ls.save_manifest(manifest_ls)
+
+    plans_ls = mix_assemble.plan_mix_chapters(proj_ls, manifest_ls, force=True, draft=True)
+    by_id = {p.chapter_id: p for p in plans_ls}
+    assert by_id["ch01"].sources == ()  # Missing lead shot must NOT substitute ch01_c02!
+    assert [s.shot_id for s in by_id["ch02"].sources] == ["ch02_c01"]
+    assert by_id["ch03"].sources == ()  # Empty shot_ids handled safely without IndexError
+
+    # 2. Small (4 clips) and mid-range (18 clips) unified_pool cooldown behavior
+    proj_small = _setup_multi_chapter_mix(
+        tmp_path / "small",
+        num_chapters=2,
+        clips_per_segment=2,
+        chapter_seconds=2.0,
+        visual_pacing="unified_pool",
+    )
+    api.analyze(proj_small)
+    _, m_small = api.plan(proj_small)
+    for shot in m_small.shots:
+        _mark_passed(proj_small, shot, AssetKind.VIDEO, sample_mp4)
+    proj_small.save_manifest(m_small)
+    plans_small = mix_assemble.plan_mix_chapters(proj_small, m_small, draft=True)
+    assert all(len(p.sources) == 4 for p in plans_small)
+
+    proj_mid = _setup_multi_chapter_mix(
+        tmp_path / "mid",
+        num_chapters=6,
+        clips_per_segment=3,
+        chapter_seconds=2.0,
+        visual_pacing="unified_pool",
+    )
+    api.analyze(proj_mid)
+    _, m_mid = api.plan(proj_mid)
+    for shot in m_mid.shots:
+        _mark_passed(proj_mid, shot, AssetKind.VIDEO, sample_mp4)
+    proj_mid.save_manifest(m_mid)
+    plans_mid = mix_assemble.plan_mix_chapters(proj_mid, m_mid, draft=True)
+    ch1_ids = {s.shot_id for s in plans_mid[0].sources}
+    ch2_list = [s.shot_id for s in plans_mid[1].sources]
+    assert len(ch2_list) == 15
+    # With 18 total clips, all 3 clips absent from ch1 appear in ch2 (prioritized ahead of cooled).
+    fresh_expected = {s.id for s in m_mid.shots} - ch1_ids
+    assert len(fresh_expected) == 3
+    assert fresh_expected.issubset(set(ch2_list))

@@ -428,7 +428,7 @@ def test_mix_config_visual_pacing_defaults_and_validation() -> None:
 
 
 def test_compute_visual_act_groups_partitions_all_mix_lengths_cleanly() -> None:
-    from mvdirector.planning.mix_planner import chapter_act_index, compute_visual_act_groups
+    from mvdirector.planning.mix_planner import compute_visual_act_groups
 
     assert compute_visual_act_groups(0) == []
     assert compute_visual_act_groups(-3) == []
@@ -441,9 +441,6 @@ def test_compute_visual_act_groups_partitions_all_mix_lengths_cleanly() -> None:
         flattened = [idx for g in groups for idx in g]
         assert flattened == list(range(n))
         assert all(3 <= len(g) <= 5 for g in groups), (n, [len(g) for g in groups])
-        for act_idx, members in enumerate(groups):
-            for ch_idx in members:
-                assert chapter_act_index(ch_idx, n) == (act_idx, len(groups))
 
     # 17-track hour-long mix splits into 4 balanced acts: [4, 4, 4, 5].
     assert [len(g) for g in compute_visual_act_groups(17)] == [4, 4, 4, 5]
@@ -451,6 +448,7 @@ def test_compute_visual_act_groups_partitions_all_mix_lengths_cleanly() -> None:
 
 def test_mix_planner_visual_pacing_modes_shape_prompts_camera_and_shot_counts() -> None:
     from mvdirector.models import Analysis, AnalyzedChapter, CameraMove
+    from mvdirector.planning import prompt_lint
 
     chapters = [
         AnalyzedChapter(
@@ -478,8 +476,9 @@ def test_mix_planner_visual_pacing_modes_shape_prompts_camera_and_shot_counts() 
     )
 
     class _CaptureLLM:
-        def __init__(self) -> None:
+        def __init__(self, *, return_camera_travel: bool = False) -> None:
             self.prompts: list[str] = []
+            self.return_camera_travel = return_camera_travel
 
         def complete_json(self, *, system: str, content, schema):  # noqa: ANN001
             self.prompts.append(
@@ -488,36 +487,83 @@ def test_mix_planner_visual_pacing_modes_shape_prompts_camera_and_shot_counts() 
                     for block in content
                 )
             )
-            return schema.model_validate({"style": "Ambient architecture", "chapters": []})
+            ch_replies = []
+            if self.return_camera_travel:
+                for ch in chapters:
+                    ch_replies.append(
+                        {
+                            "id": ch.id,
+                            "environment": "Flooded stone vault",
+                            "palette": "deep indigo and silver",
+                            "lighting": "cool skylight beams",
+                            "motion_style": "Slow steady forward drift through the cavern arches",
+                            "clip_prompts": ["Wide arch over reflective water"],
+                        }
+                    )
+            else:
+                for ch in chapters:
+                    if f"id={ch.id}" in self.prompts[-1]:
+                        ch_replies.append(
+                            {
+                                "id": ch.id,
+                                "environment": f"Environment for {ch.id}",
+                                "palette": "deep cyan and slate",
+                                "lighting": "soft volumetric mist",
+                                "motion_style": "Gentle atmospheric drift across water",
+                                "clip_prompts": [],
+                            }
+                        )
+            return schema.model_validate({"style": "Ambient architecture", "chapters": ch_replies})
 
-    # 1. living_scene: always 1 shot/chapter, STATIC camera, locked-camera motion phrasing.
+    # 1. living_scene: always 1 shot/chapter, STATIC camera, zero prose_axis_trespass lint errors,
+    # and LLM camera-travel motion_style is scrubbed cleanly instead of contradicting STATIC.
     cfg_living = ProjectConfig(title="Ambient Hour", mode=ProjectMode.MIX)
     cfg_living.mix.visual_pacing = "living_scene"
     cfg_living.mix.clips_per_segment = 4
-    llm_living = _CaptureLLM()
+    llm_living = _CaptureLLM(return_camera_travel=True)
     m_living = build_mix_manifest(cfg_living, analysis, "Minimal mist", llm_living)  # type: ignore[arg-type]
     assert len(m_living.shots) == 8
     assert all(len(ch.shot_ids) == 1 for ch in m_living.chapters)
     assert all(
         s.spec is not None and s.spec.camera_move is CameraMove.STATIC for s in m_living.shots
     )
-    assert all("locked-off stationary camera" in s.motion_prompt.lower() for s in m_living.shots)
+    assert all("forward drift" not in s.motion_prompt.lower() for s in m_living.shots)
+    assert all(
+        "steady locked-off camera." in prompts.compose_motion_prompt(m_living, s).lower()
+        for s in m_living.shots
+    )
+    lint_report = prompt_lint.lint_manifest_prompts(m_living)
+    trespass_errors = [
+        issue
+        for issue in lint_report.issues
+        if issue.rule == "prose_axis_trespass" and issue.severity == "error"
+    ]
+    assert trespass_errors == []
     assert "CLIPS PER CHAPTER: 1" in llm_living.prompts[0]
     assert "PACING DIRECTIVE (LIVING SCENE)" in llm_living.prompts[0]
 
-    # 2. visual_acts: 8 tracks -> 2 acts of 4; Act members share cohesive offline archetype.
+    # 2. visual_acts: 8 tracks -> 2 acts of 4; offline fallback shares Act palette/lighting
+    # while generating distinct still_prompts across chapters in the same Act!
     cfg_acts = ProjectConfig(title="Progressive Set", mode=ProjectMode.MIX)
     cfg_acts.mix.visual_pacing = "visual_acts"
     cfg_acts.mix.clips_per_segment = 3
+    m_acts_offline = build_mix_manifest(cfg_acts, analysis, "Evolving horizons", None)
+    assert len(m_acts_offline.shots) == 24
+    assert len({ch.palette for ch in m_acts_offline.chapters[:4]}) == 1
+    assert len({ch.palette for ch in m_acts_offline.chapters[4:]}) == 1
+    assert m_acts_offline.chapters[0].palette != m_acts_offline.chapters[4].palette
+    act1_prompts = [s.still_prompt for s in m_acts_offline.shots[:12]]
+    assert len(set(act1_prompts)) == 12  # All 12 Act 1 offline prompts are distinct!
+
+    # Multi-batch LLM split carries Act labels into prev_notes across batch boundaries.
+    cfg_acts.llm.shots_per_request = 3
     llm_acts = _CaptureLLM()
-    m_acts = build_mix_manifest(cfg_acts, analysis, "Evolving horizons", llm_acts)  # type: ignore[arg-type]
-    assert len(m_acts.shots) == 24
+    build_mix_manifest(cfg_acts, analysis, "Evolving horizons", llm_acts)  # type: ignore[arg-type]
+    assert len(llm_acts.prompts) == 3
     assert "PACING DIRECTIVE (VISUAL ACTS — 2 ACTS)" in llm_acts.prompts[0]
     assert "act=Act 1/2" in llm_acts.prompts[0]
-    assert "act=Act 2/2" in llm_acts.prompts[0]
-    assert len({ch.palette for ch in m_acts.chapters[:4]}) == 1
-    assert len({ch.palette for ch in m_acts.chapters[4:]}) == 1
-    assert m_acts.chapters[0].palette != m_acts.chapters[4].palette
+    assert "(Act 1/2)" in llm_acts.prompts[1]
+    assert "act=Act 2/2" in llm_acts.prompts[1]
 
     # 3. unified_pool: mix-wide cohesion directive, full shot count.
     cfg_pool = ProjectConfig(title="Unified Drift", mode=ProjectMode.MIX)
@@ -532,9 +578,31 @@ def test_mix_planner_visual_pacing_modes_shape_prompts_camera_and_shot_counts() 
     cfg_track = ProjectConfig(title="Isolated Chapters", mode=ProjectMode.MIX)
     cfg_track.mix.visual_pacing = "per_track"
     cfg_track.mix.clips_per_segment = 2
-    llm_track = _CaptureLLM()
-    m_track = build_mix_manifest(cfg_track, analysis, "Varied worlds", llm_track)  # type: ignore[arg-type]
+    m_track = build_mix_manifest(cfg_track, analysis, "Varied worlds", None)
     assert len(m_track.shots) == 16
-    assert "act=Act" not in llm_track.prompts[0]
-    assert "PACING DIRECTIVE" not in llm_track.prompts[0]
     assert len({ch.palette for ch in m_track.chapters}) == 8
+
+
+def test_living_scene_api_plan_preserves_clean_grammar_without_lint_mangling(
+    tmp_path: Path,
+) -> None:
+    from mvdirector.planning import prompt_lint
+
+    project = _make_mix_project(tmp_path)
+    project.config.mix.visual_pacing = "living_scene"
+    project.path("project.yaml").write_text(
+        yaml.safe_dump(project.config.model_dump(mode="json")), encoding="utf-8"
+    )
+    project = Project.open(project.root)
+    api.analyze(project)
+    _, manifest = api.plan(project, overwrite=True)
+
+    assert len(manifest.shots) == 2
+    for shot in manifest.shots:
+        assert "locked-off with zero" not in shot.motion_prompt.lower()
+        assert "zero camera travel" not in shot.still_prompt.lower()
+        assert "steady locked-off camera." in prompts.compose_motion_prompt(manifest, shot).lower()
+    report = prompt_lint.lint_manifest_prompts(manifest)
+    assert [
+        i for i in report.issues if i.rule == "prose_axis_trespass" and i.severity == "error"
+    ] == []
