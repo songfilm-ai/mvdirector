@@ -2,9 +2,9 @@
 
 How the lip-synced music video pipeline works, how its code is organized, and how to change it.
 
-Version 2.18.0 (Stable Release, Manifest Schema v2). Updated January 2027\.
+Version 2.19.0 (Stable Release, Manifest Schema v2). Updated January 2027\.
 
-> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, [Pipeline, Assets, Quality Checks & Review](docs/pipeline-and-qc.md) for full v2.18.0 feature coverage, and [Architecture, System Internals & Development](docs/architecture.md) for the layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
+> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, [Pipeline, Assets, Quality Checks & Review](docs/pipeline-and-qc.md) for full v2.19.0 feature coverage, and [Architecture, System Internals & Development](docs/architecture.md) for the layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
 
 # **Summary**
 
@@ -22,7 +22,7 @@ Four design decisions shape the rest of the system:
 
 ## **Verification status**
 
-`mvdirector` `v2.18.0` is a **stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
+`mvdirector` `v2.19.0` is a **stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
 
 In addition, the repository includes an extensive automated test suite (`pytest`, `ruff`, `mypy`, JSON Schema checks, and security/QA regressions) covering full-pipeline execution against a fake ComfyUI server with real `ffmpeg`, socket-level tests against a fake multi-protocol LLM server (OpenAI, Ollama, Gemini), MCP server transport and security boundaries, and ComfyUI version-agnostic HTTP/workflow parsing. Default QC thresholds remain starting points that should be calibrated on your own labeled clips (`mvd calibrate`), and singing lip-sync quality depends on the ComfyUI video/lip-sync model you choose (for tight singing mouth sync, pair your workflow with a dedicated audio-conditioned lip-sync model).
 
@@ -590,7 +590,8 @@ flowchart LR
 | `identity` | Yes | Face-embedding cosine similarity to the reference sheet (`qc.face_backend: insightface`: hard `< 0.30`, full at `0.55`) or Vision LLM face-crop matching under default `mediapipe` when `qc.vision_identity: true` (hard `< 0.50`, full at `0.80`). | `mediapipe` with `vision_identity: false` or vision off, no reference/face, or b-roll. |
 | `lipsync_still_readiness` | Opt-in (`lipsync_still_readiness_hard`) | Deterministic mouth-openness (`<= 0.05`) and yaw (`<= 28 deg`) check before pre-onset silence (`>= 0.15 s`) on `lipsync` stills. | Non-lipsync shot, short pre-onset silence, or no landmarker. |
 | `hand_anatomy_crop` | Opt-in (`hand_crop_check` + `hand_crop_hard`) | Batched native-resolution hand-crop VLM anatomy trace on MediaPipe-detected hands (weight 0). | Disabled or no hand detected. |
-| `vision_spec` | Yes | Vision LLM (`vision_spec_hard_min`: `0.70`): framing, set, action, `direction_beats`, rules, and exclusions. API errors record hard `vision unverified` instead of `skipped`. | `qc.vision_enabled: false` or text-only model. |
+| `edge_border` | Opt-in (`edge_border_hard`) | Deterministic full-bleed border check (v2.19.0): letterbox/pillarbox bars, uniform frames, rounded-corner masks, sprocket strips, chromatic edge bars. Advisory (weight 0) by default; border-only hard failures are repaired in place. | `edge_border_check: false`, `video.letterbox_aspect` set, or `ShotSpec.framing_device`. |
+| `vision_spec` | Yes | Vision LLM (`vision_spec_hard_min`: `0.70`): framing, set, action, `direction_beats` (since v2.19.0 only hard beats cap the score; soft acting beats cost at most `0.06`), rules, and exclusions. API errors record hard `vision unverified` instead of `skipped`. | `qc.vision_enabled: false` or text-only model. |
 | `vision_artifacts` | Yes | Vision LLM (`vision_hard_min`: `0.50` stills): hands, limbs, faces, proportions, prop fusion, text/watermarks. | Same as `vision_spec`. |
 | `vision_character` | Yes | Vision LLM (`vision_character_hard_min`: `0.40` stills), shown the reference sheet: same person, correct wardrobe/accessories, asymmetric marks. | Same as `vision_spec`, or b-roll. |
 | `vision_trademark` | Opt-in (`trademark_bleed_hard`) | Advisory (weight 0) unrequested brand/network logos or watermarks from the same Vision LLM call. | Same as `vision_spec`. |
@@ -601,6 +602,7 @@ flowchart LR
 | :---- | :---- | :---- | :---- |
 | `dimensions`, `duration` | Yes | Same size rule as stills. The clip must be at least head handle plus shot duration, minus 0.3 s. | Never. |
 | `temporal` | Static, cut, or jitter: Yes | Median frame difference below `0.0008` is static; peak above `0.25` is a cut (relaxed on `allow_cuts`); flicker from 95th percentile (`0.03` good, `0.12` bad); motion-jitter reversal/jerk checks. | Single-frame clip. |
+| `temporal_dissolve` | Yes | Deterministic mid-clip crossfade, dip-to-black/white or scene-morph detector (v2.19.0), robust to pans, zooms and lighting changes; `dissolve_struct_sim_max` (`0.45`) bounds scene similarity. | `allow_cuts` shots, or `dissolve_detection_enabled: false`. |
 | `color_exposure_drift` / `mouth_leak` | Yes (when enabled) | Exposure/chroma collapse or pop across the clip (waived by typed `lighting_change`), and unexpected mouth motion on non-singing shots. | Disabled, waived, or no tracked face (`mouth_leak`). |
 | `face_presence` | Yes | A face is tracked in at least 90 percent of frames. | Non-lip-sync shot, wide framing, no mouth tracker, or silent slice. |
 | `lipsync` | Advisory (`lipsync_blocking: false`) | MediaPipe mouth-vs-loudness correlation or `stable_syncnet` cosine similarity (scored `0.25` to `0.65`, advisory threshold `0.40`; `stable_syncnet` hard-fails below `lipsync_severe_hard_min: 0.35`). | Same as `face_presence`, mouth-hidden routing, or low active vocal ratio (`< 0.25`). |
@@ -793,6 +795,7 @@ Configuration lives in `project.yaml` and is validated by pydantic models in `co
 | `--state` | `reference generate`, `reference lock` | Wardrobe state id (defaults to the first state). |
 | `--character`, `-c` | `reference generate`, `reference lock` | Character id (for duets or groups; defaults to the primary character). |
 | `--single` | `reference lock` | Lock a single portrait instead of splitting a four-panel sheet. |
+| `--layout` | `reference lock` | Sheet layout override: `row`, `grid`, `columns`, `headless_3panel` or `auto`. Defaults to the candidate's `<image>.layout.json` sidecar, then `reference.layout`. |
 | `--set` | `plates generate`, `plates lock`, `plates edit` | Target set name in the visual bible. |
 | `--count` | `reference generate`, `plates generate`, `plates edit` | Number of candidate images to render. |
 | `--skip-image` | `llm-check` | Test JSON output only; skip the test image probe. |
