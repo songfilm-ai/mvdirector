@@ -2814,6 +2814,13 @@ class RetryOverride(StrictModel):
         default=False,
         description="Pin end_image to start still on video retry for drifted locked-off shots.",
     )
+    vocal_effort_boost: bool = Field(
+        default=False,
+        description=(
+            "Escalate hands-free vocal effort tier on video retry after flat or frozen vocal "
+            "delivery."
+        ),
+    )
 
     @field_validator("unbind_props")
     @classmethod
@@ -2847,6 +2854,7 @@ class RetryOverride(StrictModel):
             or self.face_visibility is not None
             or self.camera_move is not None
             or self.flf2v_static_pin
+            or self.vocal_effort_boost
         )
 
     def merge(self, patch: RetryOverride) -> RetryOverride:
@@ -2871,6 +2879,7 @@ class RetryOverride(StrictModel):
             ),
             camera_move=patch.camera_move if patch.camera_move is not None else self.camera_move,
             flf2v_static_pin=bool(self.flf2v_static_pin or patch.flf2v_static_pin),
+            vocal_effort_boost=bool(self.vocal_effort_boost or patch.vocal_effort_boost),
         )
 
 
@@ -3453,6 +3462,7 @@ class SubCutBlock(StrictModel):
 
 
 VocalDeliveryRegime = Literal["whisper", "normal", "belt"]
+VocalEffortTier = Literal["intimate", "moderate", "belt_peak"]
 
 
 class VocalDynamics(StrictModel):
@@ -3463,6 +3473,21 @@ class VocalDynamics(StrictModel):
     """
 
     delivery_regime: VocalDeliveryRegime = "normal"
+    effort_tier: VocalEffortTier | None = Field(
+        default=None,
+        description=(
+            "Normalized per-shot stem/RMS vocal energy tier ('intimate', 'moderate', or "
+            "'belt_peak') persisted from structured audio analysis."
+        ),
+    )
+    minor_key_somber: bool = Field(
+        default=False,
+        description=(
+            "True when structured Analysis.musical_features indicates minor mode with a "
+            "non-bright-club tonal profile, informing the somber vocal peak smile guard "
+            "unless ShotSpec.smile_intended is True."
+        ),
+    )
     breath_intake: bool = False
     vulnerability_peak: bool = False
     intensity: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -3489,7 +3514,13 @@ class VocalDynamics(StrictModel):
             return None
         return _reject_bool_number(value, info)
 
-    @field_validator("breath_intake", "vulnerability_peak", "sustained_vowel", mode="before")
+    @field_validator(
+        "breath_intake",
+        "vulnerability_peak",
+        "sustained_vowel",
+        "minor_key_somber",
+        mode="before",
+    )
     @classmethod
     def _strict_bool_flags(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_non_bool(value, info)
@@ -3497,11 +3528,38 @@ class VocalDynamics(StrictModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
+        if self.effort_tier is None:
+            data.pop("effort_tier", None)
+        if not self.minor_key_somber:
+            data.pop("minor_key_somber", None)
         if self.pre_onset_silence_seconds is None:
             data.pop("pre_onset_silence_seconds", None)
         if not self.sustained_vowel:
             data.pop("sustained_vowel", None)
         return data
+
+
+def effective_vocal_effort_tier(
+    vd: VocalDynamics | None,
+    fallback_intensity: float = 0.5,
+) -> VocalEffortTier:
+    """Resolve the active vocal effort tier from typed ``VocalDynamics`` and fallback intensity."""
+    if vd is not None:
+        if vd.delivery_regime == "belt":
+            return "belt_peak"
+        if vd.delivery_regime == "whisper":
+            return "intimate"
+        if vd.effort_tier is not None:
+            return vd.effort_tier
+        intensity = vd.intensity
+    else:
+        intensity = fallback_intensity
+    eff = max(0.0, min(1.0, float(intensity))) if math.isfinite(float(intensity)) else 0.5
+    if eff >= 0.72:
+        return "belt_peak"
+    if eff < 0.32:
+        return "intimate"
+    return "moderate"
 
 
 class Shot(StrictModel):
@@ -4904,6 +4962,15 @@ class PropDesign(StrictModel):
             "(e.g. 'fits in one palm, roughly 5 cm wide' or 'shoulder-height standing frame')."
         ),
     )
+    condition_invariant: str = Field(
+        default="",
+        description=(
+            "Locked surface/maintenance condition of a recurring instrument or hero set-piece "
+            "that must hold across shots unless states[] explicitly transforms it (e.g. 'intact "
+            "polished finish and taut hardware'). Prevents surrounding set decay from mutating "
+            "the prop's material state."
+        ),
+    )
     is_plural: bool = Field(
         default=False,
         description="Whether this prop is naturally plural (e.g. gloves, boots) for clean grammar.",
@@ -4942,6 +5009,13 @@ class PropDesign(StrictModel):
     def _normalize_prop_scale_anchor(cls, value: Any) -> str:
         return _normalize_scale_text(value, max_len=160, field_name="PropDesign.scale_anchor")
 
+    @field_validator("condition_invariant", mode="before")
+    @classmethod
+    def _normalize_prop_condition_invariant(cls, value: Any) -> str:
+        return _normalize_scale_text(
+            value, max_len=160, field_name="PropDesign.condition_invariant"
+        )
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
@@ -4949,6 +5023,8 @@ class PropDesign(StrictModel):
             data.pop("states", None)
         if not data.get("scale_anchor"):
             data.pop("scale_anchor", None)
+        if not data.get("condition_invariant"):
+            data.pop("condition_invariant", None)
         return data
 
 

@@ -34,6 +34,7 @@ from mvdirector.models import (
     VideoRole,
     VisualBible,
     current_motion_facts,
+    effective_vocal_effort_tier,
     motion_facts_rule_out_travel,
     sanitize_prompt_text,
 )
@@ -126,27 +127,26 @@ Structured fields you MUST populate accurately:
     mixing outer hull and full interior of an enclosed vehicle/building), lock room/fixture
     proportions in scale_bounds, and describe empty architecture and fixed dressing only — never
     people, crowds, performers, or character blocking.
-- props[]: up to 3 concrete, physically grounded hero props with material and comparative
-  scale_anchor (size vs. hand/body). Keep paper/books unmarked (no child-like scribbles or text)
+- props[]: up to 3 concrete, physically grounded hero props with material, scale_anchor (size vs.
+  hand/body), and condition_invariant (locked surface state for recurring instruments/set pieces so
+  set weathering never mutates them). Keep paper/books unmarked (no child-like scribbles or text)
   unless text is central. Set is_plural=true for pairs/sets (gloves, boots, earrings, drumsticks,
   glasses). Transforming props list states[] earliest first (e.g. intact, igniting, ash).
-- dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
-- rules: short, affirmative visual, camera, and continuity rules (<= 20 words each); translate
-  negative acting, posture, or eyeline bans from director guidance into positive visual staging
-  rather than repeating negative micro-bans.
-- exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
-  policy-trigger phrasing).
-- characters: original fictional personas with consistent appearance, comparative
-  scale_anchor (stature vs. doorway/co-stars), ONE locked apparent age (never a real living or
-  historical person; never span decades on one sheet), invariants (ONLY permanent physical traits
-  across ALL wardrobe states — scars, freckles, eye color, tattoos, base hair/build; never habitual
-  gestures; put rings, hand tattoos and nail art in hand_invariants), wearable wardrobe states
-  (wearable clothing/accessories only — never furniture, beds, or staging; removable items worn in
-  only some states in wardrobe[].accessories, never in invariants; chest-up look + chest-up
-  accessories in wardrobe[].upper_body), role_aliases (1-2 unique role nouns), and
-  is_nonhuman_or_stylized=true when non-human/masked/stylized. List lead vocalist FIRST and match
-  cast count to vocalists (use anonymous crowds rather than extra named characters unless needed).
-- section_beats: mark flashback or memory beats with is_flashback=true where appropriate.
+- dominant_hues: 2-3 clear color names (never hex codes).
+- rules: short affirmative visual/camera/continuity rules (<= 20 words each); translate negative
+  acting/posture/eyeline bans from director guidance into positive visual staging rather than
+  repeating negative micro-bans.
+- exclusions: short visual nouns to omit (<= 20 words each; avoid graphic/policy-trigger phrasing).
+- characters: original fictional personas with consistent appearance, scale_anchor (stature vs.
+  doorway/co-stars), ONE locked apparent age (no real people; never span decades on one sheet),
+  invariants (ONLY permanent traits across ALL wardrobe states — scars, freckles, eye color,
+  tattoos, base hair/build; no habitual gestures; put rings, hand tattoos and nail art in
+  hand_invariants), wearable wardrobe states (wearable clothing/accessories only —
+  never furniture, beds, or staging; state-only removable items in wardrobe[].accessories, never
+  invariants; chest-up look/accessories in wardrobe[].upper_body), role_aliases (1-2 unique nouns),
+  and is_nonhuman_or_stylized=true when non-human/masked/stylized. List lead vocalist FIRST and
+  match cast count to vocalists (use anonymous crowds instead of extra named cast unless needed).
+- section_beats: mark flashbacks with is_flashback=true where appropriate.
 - Keep descriptions tight (1-2 sentences/field, 1-2 wardrobe states/character) in English.
 - Never stage instruments or musicians absent from track-wide stem constraints.
 
@@ -159,7 +159,8 @@ medium, stock, lens, and texture craft (no performer framing or action verbs), a
 strictly to color and tonal relationships (no cast garments or specific props/instruments).
 Populate is_realistic_style, per-set is_exterior, scale_bounds, lighting, lighting_polarity and
 (exterior) weather, the exact sections each set stages, and up to 3 concrete hero
-props (with scale_anchor and is_plural where appropriate). Keep every description tight and concrete
+props (with scale_anchor, condition_invariant for recurring instruments/set pieces, and is_plural
+where appropriate). Keep every description tight and concrete
 (1-2 sentences per field) so the JSON stays compact. Never force dark or gothic motifs onto upbeat,
 non-gothic songs. Never introduce instruments or musicians absent from track-wide stem constraints.
 Return strictly valid JSON matching the requested schema."""
@@ -212,21 +213,20 @@ Hard ShotSpec rules:
    micro-bans verbatim. Align travel with Frame-1 facing unless turning; keep singular props
    singular; avoid single-take liquid pouring/splashing or multi-stage sequences; keep resting props
    stationary on locked-off B-roll; align mood with section emotion.
-7. Omit bracketed tags, snake_case ids, or text overlays unless setting diegetic_text for in-world
-   signage. Set composited_surface ("screen", "mirror", or "sign") ONLY for blank planar-replacement
-   surfaces (never with diegetic_text/mirror_staging). Set is_flashback=true on flashbacks,
-   character_wardrobes for multi-cast, forward-only prop_states {prop: state}, prop_placements
-   {prop: carried|mounted|resting} held steady across same-set shots unless moved, list distinct
-   physical hero objects in focal_objects (omit characters, wardrobe, architecture, lighting), leave
-   smile_intended null unless intending a visible (true) or suppressed (false) smile; write
+7. Never emit bracketed tags, snake_case IDs, or text overlays unless setting diegetic_text. Set
+   composited_surface ("screen", "mirror", or "sign") ONLY for blank planar replacement (never with
+   diegetic_text/mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for
+   multi-cast, forward-only prop_states {prop: state}, steady prop_placements {prop:
+   carried|mounted|resting}, honor hero props' condition_invariant across PERFORMANCE/BROLL unless
+   states[] changes it, list hero objects in focal_objects (omit characters/wardrobe/sets/lighting),
+   leave smile_intended null unless intending (true) or suppressing (false) a smile, and write
    descriptions in English.
 8. Semantics & motion_facts: set contains_people, subject_locomotion
    (stationary|in_place|traveling), optional QC hints (lighting_change:
    none|darken|brighten|strobe|moving_source, expected_open_mouth, expected_oscillation,
-   expected_extra_faces, ensemble_stage) when relevant, and truthful motion_facts.
-9. Instrument Grounding: align visible performance with present_stems/absent_stems — never show
-   active drumming when drums are absent, keep silent-band breakdowns vocal/atmospheric, and
-   reserve percussion peaks for shots with active drums.
+   expected_extra_faces, ensemble_stage), and truthful motion_facts.
+9. Instrument Grounding: match present_stems/absent_stems — no drumming when drums are absent, keep
+   silent-band breakdowns vocal/atmospheric, and reserve percussion peaks for active drums.
 
 Return strictly valid JSON matching the requested schema."""
 
@@ -243,7 +243,9 @@ the camera through narrow doorways/archways, and keep shot mood aligned with the
 emotion. Set composited_surface ("screen", "mirror", or "sign") ONLY when reserving a prominent
 display, mirror, or sign cleanly blank for planar replacement (leave null otherwise). Honor
 present_stems/absent_stems: forbid active drumming or band performance when those stems are absent,
-and align percussion peaks with active drums. List distinct physical hero objects in focal_objects
+and align percussion peaks with active drums. Honor every hero prop's condition_invariant across
+PERFORMANCE and BROLL shots so set weathering never mutates locked instruments or set pieces. List
+distinct physical hero objects in focal_objects
 (omit characters, wardrobe, architecture, lighting). Populate contains_people, subject_locomotion
 (stationary|in_place|traveling), lighting_change (none|darken|brighten|strobe|moving_source),
 optional expected_open_mouth/expected_oscillation/expected_extra_faces/ensemble_stage hints when
@@ -1896,6 +1898,13 @@ def resolve_somber_vocal_mood(
         mood_parts.append(tone_clean)
     if _SOMBER_MOOD_RE.search(" ".join(mood_parts)):
         return True, "interpretation.tone"
+    vd = shot.vocal_dynamics
+    if (
+        vd is not None
+        and vd.minor_key_somber
+        and effective_vocal_effort_tier(vd, shot.intensity) == "belt_peak"
+    ):
+        return True, "vocal_dynamics.minor_key_peak"
     return False, "default"
 
 
