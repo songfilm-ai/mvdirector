@@ -452,19 +452,34 @@ def test_preflight_listener_bleed_has_zero_false_positives_on_safe_or_non_solo_s
     )
     assert check_solo_lipsync_listener_bleed_risk(solo_manifest) == []
 
-    # Contrast: 3-person solo LIPSYNC with OTS alone (NO side-profile/background staging for 2nd
-    # listener) MUST still flag risk because OTS only hides 1 foreground shoulder!
+    # Contrast: 3-person solo LIPSYNC with OTS alone (including OTS phrasing in still_scene,
+    # with NO side-profile/background staging for the 2nd listener) MUST still flag risk because
+    # OTS only hides 1 foreground shoulder!
     crowded_ots = _make_shot(
         "s010",
         characters=["lead", "co_lead", "synth"],
         singers=["lead"],
         camera_angle=CameraAnglePreset.OVER_THE_SHOULDER,
         ots_shoulder="left",
-        still_scene="Sora stands with Nadia in the loft facing forward.",
+        still_scene="Over-the-shoulder past Mateo toward Sora and Nadia facing forward.",
     )
+    assert not has_safe_silent_listener_staging(crowded_ots, silent_listener_count=2)
     m_crowded = _make_manifest([crowded_ots], cast_size=3)
     flagged = check_solo_lipsync_listener_bleed_risk(m_crowded)
     assert len(flagged) == 1 and flagged[0].shot_id == "s010"
+
+    # Legacy shot.still.prompt_override with safe listener staging is respected cleanly.
+    override_safe = _make_shot(
+        "s011",
+        characters=["lead", "co_lead"],
+        singers=["lead"],
+        still_scene="Sora and Mateo face the camera side by side.",
+    )
+    override_safe.still.prompt_override = "Sora sings forward while Mateo is in soft profile."
+    assert has_safe_silent_listener_staging(override_safe, silent_listener_count=1)
+    assert (
+        check_solo_lipsync_listener_bleed_risk(_make_manifest([override_safe], cast_size=2)) == []
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -508,6 +523,27 @@ def test_ots_still_prompt_anchors_foreground_shoulder_without_cloning_or_lint_is
         )
         == []
     )
+
+    # 2-person OTS shot where the silent listener appears first in shot.characters still anchors
+    # the foreground shoulder to the silent listener (never turning the active singer away).
+    ots_reordered = _make_shot(
+        "s001b",
+        character="co_lead",
+        characters=["co_lead", "lead"],
+        singers=["lead"],
+        camera_angle=CameraAnglePreset.OVER_THE_SHOULDER,
+        ots_shoulder="left",
+        still_scene="Sora sings softly under amber lamps across the rehearsal room.",
+    )
+    manifest_reordered = _make_manifest([ots_reordered], cast_size=2, style=style)
+    reordered_prompt = prompts.compose_still_prompt(manifest_reordered, ots_reordered)
+    assert "back of Mateo's head and shoulder at the foreground left edge" in reordered_prompt
+    assert "toward Sora in the midground" in reordered_prompt
+    reordered_spec = VisionJudge.specification(
+        ots_reordered, manifest_reordered, kind=AssetKind.STILL
+    )
+    assert "foreground OTS shoulder belongs solely to Mateo" in reordered_spec
+    assert "toward Sora in the midground" in reordered_spec
 
     # 1-person OTS shot: foreground shoulder anchored to anonymous distinct silhouette.
     ots_solo = _make_shot(

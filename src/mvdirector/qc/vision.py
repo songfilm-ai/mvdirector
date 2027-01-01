@@ -2059,9 +2059,26 @@ def _build_shot_dynamic_spec(
         )
         if is_ots_shot and not hands_detail and not approved_frame1_video and visible:
             if len(visible) >= 2:
-                fg_id, fg_char, _ = visible[-1]
+                active_singers = (
+                    manifest.active_singer_ids(shot) if shot.type is ShotType.LIPSYNC else set()
+                )
+                fg_idx = next(
+                    (
+                        idx
+                        for idx in range(len(visible) - 1, -1, -1)
+                        if visible[idx][0] not in active_singers
+                    ),
+                    len(visible) - 1,
+                )
+                fg_id, fg_char, _ = visible[fg_idx]
                 fg_label = fg_char.name or fg_id or "foreground listener"
-                mg_names = join_names([c.name or cid or "performer" for cid, c, _ in visible[:-1]])
+                mg_names = join_names(
+                    [
+                        c.name or cid or "performer"
+                        for idx, (cid, c, _) in enumerate(visible)
+                        if idx != fg_idx
+                    ]
+                )
                 lines.append(
                     f"Over-the-shoulder anti-cloning check: verify EXACTLY {len(visible)} "
                     f"distinct people appear in frame — the foreground OTS shoulder belongs "

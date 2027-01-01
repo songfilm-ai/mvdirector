@@ -2370,10 +2370,12 @@ def allows_receding_rear_crowd(
     )
 
 
-_SAFE_LISTENER_STAGING_PHRASES = (
+_OTS_LISTENER_STAGING_PHRASES = (
     "over-the-shoulder",
     "over the shoulder",
     "over_the_shoulder",
+)
+_SAFE_LISTENER_STAGING_PHRASES = (
     "from behind",
     "back turned",
     "back of",
@@ -2403,9 +2405,7 @@ def has_safe_silent_listener_staging(shot: Shot, *, silent_listener_count: int =
         if shot.spec is not None and shot.spec.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER:
             return True
         angle = (shot.camera_angle or "").casefold()
-        if any(
-            tok in angle for tok in ("over-the-shoulder", "over the shoulder", "over_the_shoulder")
-        ):
+        if any(tok in angle for tok in _OTS_LISTENER_STAGING_PHRASES):
             return True
     if (
         shot.raw_override is not None
@@ -2413,6 +2413,8 @@ def has_safe_silent_listener_staging(shot: Shot, *, silent_listener_count: int =
         and shot.raw_override.still
     ):
         scene = shot.raw_override.still
+    elif shot.still.prompt_override and shot.still.prompt_override.strip():
+        scene = shot.still.prompt_override
     else:
         scene = (
             shot.spec.still_scene
@@ -2420,6 +2422,10 @@ def has_safe_silent_listener_staging(shot: Shot, *, silent_listener_count: int =
             else shot.still_prompt
         )
     scene_low = (scene or "").casefold()
+    if silent_listener_count <= 1 and any(
+        phrase in scene_low for phrase in _OTS_LISTENER_STAGING_PHRASES
+    ):
+        return True
     return any(phrase in scene_low for phrase in _SAFE_LISTENER_STAGING_PHRASES)
 
 

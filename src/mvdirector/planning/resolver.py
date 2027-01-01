@@ -234,6 +234,7 @@ class CharacterRenderInfo(StrictModel):
     invariants: str = ""
     demeanor: str = ""
     scale_anchor: str = ""
+    is_singer: bool = False
 
 
 class PropRenderInfo(StrictModel):
@@ -1412,6 +1413,7 @@ def _resolve_characters(
     if not shot.type.shows_singer:
         return []
     visible = manifest.visible_characters(shot)
+    active_singers = manifest.active_singer_ids(shot) if shot.type is ShotType.LIPSYNC else set()
     out: list[CharacterRenderInfo] = []
     from mvdirector.planning.wardrobe import (
         resolve_character_state,
@@ -1445,6 +1447,7 @@ def _resolve_characters(
                 invariants=invariants,
                 demeanor=(demeanor_override or "").strip(),
                 scale_anchor=char.scale_anchor.strip(),
+                is_singer=bool(cid is not None and cid in active_singers),
             )
         )
     return out

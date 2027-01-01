@@ -2227,8 +2227,17 @@ def ots_anti_cloning_clause(resolved: ResolvedShotIntent) -> str:
             f"{side} in distinct silhouette and clothing from {mg_name}, looking past it toward "
             f"{mg_name} in the midground as the sole named subject."
         )
-    fg_name = (resolved.characters[-1].name or "").strip() or "the foreground listener"
-    mg_names = [(c.name or "").strip() for c in resolved.characters[:-1] if (c.name or "").strip()]
+    chars = resolved.characters
+    fg_idx = next(
+        (idx for idx in range(len(chars) - 1, -1, -1) if not chars[idx].is_singer),
+        len(chars) - 1,
+    )
+    fg_name = (chars[fg_idx].name or "").strip() or "the foreground listener"
+    mg_names = [
+        (c.name or "").strip()
+        for idx, c in enumerate(chars)
+        if idx != fg_idx and (c.name or "").strip()
+    ]
     if not mg_names:
         mg_label = "the midground subject"
     elif len(mg_names) == 1:
