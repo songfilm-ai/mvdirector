@@ -65,6 +65,7 @@ from mvdirector.planning.resolver import (
     PromptOverlayHook,
     ResolveContext,
     ResolvedShotIntent,
+    is_manifest_realistic_style,
     resolve_shot_intent,
 )
 from mvdirector.planning.resolver import filter_lighting_for_set as _filter_lighting_for_set
@@ -130,7 +131,9 @@ Structured fields you MUST populate accurately:
   unless text is central. Set is_plural=true for pairs/sets (gloves, boots, earrings, drumsticks,
   glasses). Transforming props list states[] earliest first (e.g. intact, igniting, ash).
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
-- rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
+- rules: short, affirmative visual, camera, and continuity rules (<= 20 words each); translate
+  negative acting, posture, or eyeline bans from director guidance into positive visual staging
+  rather than repeating negative micro-bans.
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
   policy-trigger phrasing).
 - characters: original fictional personas with consistent appearance, comparative
@@ -195,28 +198,28 @@ Hard ShotSpec rules:
    bystanders, facing crowds, or OTS shots). Set mirror_staging=true when a performer faces or
    touches a mirror/reflective surface; prefer three_quarter or rear on non-lipsync shots (keep
    frontal/three_quarter on lipsync shots); omit non-essential mirrors.
-5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
-   interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
-   lighting polarity inside still_scene.
+5. still_scene: <= 40 words for subject pose, expression, blocking, and prop interaction; never
+   repeat framing labels, camera moves, or lighting polarity.
 6. motion_action: <= 25 words describing ONE continuous physical action matching song energy
-   (dynamic for high-energy songs, restrained for ballads).
-   NEVER write camera moves ("camera orbits", "locked-off camera", "gentle lateral glide") or
-   mouth-state instructions inside motion_action. NEVER quote or cite lyric words inside
-   motion_action (cue timing by musical beat). On ultra-short clips (<= 1.5s, marked
-   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words, 1
-   sentence). On close_up/medium_close vocal shots default to composed stillness (hands relaxed out
-   of frame; no rhythmic hand chops/fiddling). Align travel with Frame-1 facing unless turning;
-   keep singular props singular; avoid single-take liquid pouring/splashing or multi-stage
-   sequences; keep resting props stationary on locked-off B-roll; align mood with section emotion.
-7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
-   diegetic_text for an in-world sign/note. Set composited_surface ("screen", "mirror", or "sign")
-   ONLY to reserve a blank display/mirror/sign for planar replacement (never with diegetic_text or
-   mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for multi-cast,
-   forward-only prop_states {prop: state}, prop_placements {prop: carried|mounted|resting} held
-   steady across same-set shots unless moved, list distinct physical hero objects in focal_objects
-   (omit characters, wardrobe, architecture, lighting), leave smile_intended null unless a vocal
-   shot intends a visible smile (true) or a suppressed one (false), and write visual descriptions
-   in English.
+   (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
+   orbits", "locked-off camera", "gentle lateral glide") or mouth-state notes;
+   NEVER quote or cite lyrics (cue by musical beat). On ultra-short clips (<= 1.5s, marked
+   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words,
+   1 sentence). On close_up/medium_close vocal shots default to composed stillness (hands
+   relaxed out of frame; no rhythmic hand chops/fiddling). Translate dense
+   negative acting/eyeline bans from director guidance into positive visual direction (composed
+   posture and natural vocal phrasing on stationary lip-sync shots) rather than copying negative
+   micro-bans verbatim. Align travel with Frame-1 facing unless turning; keep singular props
+   singular; avoid single-take liquid pouring/splashing or multi-stage sequences; keep resting props
+   stationary on locked-off B-roll; align mood with section emotion.
+7. Omit bracketed tags, snake_case ids, or text overlays unless setting diegetic_text for in-world
+   signage. Set composited_surface ("screen", "mirror", or "sign") ONLY for blank planar-replacement
+   surfaces (never with diegetic_text/mirror_staging). Set is_flashback=true on flashbacks,
+   character_wardrobes for multi-cast, forward-only prop_states {prop: state}, prop_placements
+   {prop: carried|mounted|resting} held steady across same-set shots unless moved, list distinct
+   physical hero objects in focal_objects (omit characters, wardrobe, architecture, lighting), leave
+   smile_intended null unless intending a visible (true) or suppressed (false) smile; write
+   descriptions in English.
 8. Semantics & motion_facts: set contains_people, subject_locomotion
    (stationary|in_place|traveling), optional QC hints (lighting_change:
    none|darken|brighten|strobe|moving_source, expected_open_mouth, expected_oscillation,
@@ -2611,17 +2614,53 @@ def uses_fallback_wardrobe_sheet(character: Character, wardrobe_id: str | None) 
 # =============================================================================
 
 
-def _sheet_studio(layout: str, background: str, band: AgeBand = AgeBand.UNKNOWN) -> str:
+def _sheet_style_clause(manifest: Manifest) -> str:
+    style = sanitize_prompt_text(manifest.visual_bible.style or "", max_chars=0).rstrip(" .,:;")
+    if not style:
+        return ""
+    return f"Style: {style}" if style[-1] in "!?" else f"Style: {style}."
+
+
+def _join_sheet_clauses(*clauses: str) -> str:
+    parts: list[str] = []
+    for raw in clauses:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if cleaned[-1] not in "!?":
+            cleaned = cleaned.rstrip(" .,:;")
+            if not cleaned:
+                continue
+            cleaned = f"{cleaned}."
+        parts.append(cleaned)
+    return " ".join(parts)
+
+
+def _sheet_studio(
+    layout: str,
+    background: str,
+    band: AgeBand = AgeBand.UNKNOWN,
+    *,
+    is_realistic: bool = True,
+) -> str:
     del band
     bg = _SHEET_BACKGROUNDS.get(background, _SHEET_BACKGROUNDS["white"])
     if layout == "headless_3panel":
+        surface = (
+            "" if is_realistic else " Consistent stylized surface rendering across all panels."
+        )
         return (
-            f"{bg} Three neck-down full-body panels. No face appears in any panel. "
+            f"{bg} Three neck-down full-body panels. No face appears in any panel.{surface} "
             "No text, no labels, no captions, no watermarks."
         )
+    surface_clause = (
+        "Natural skin texture."
+        if is_realistic
+        else "Consistent stylized rendering and surface finish across all panels."
+    )
     return (
         f"{bg} Calm, neutral, relaxed facial expression across all panels. "
-        "Natural skin texture. No text, no labels, no captions, no watermarks."
+        f"{surface_clause} No text, no labels, no captions, no watermarks."
     )
 
 
@@ -2673,12 +2712,19 @@ def sheet_prompt(
     background: str = "white",
 ) -> str:
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     desc = _character_sheet_desc(character, state_id, pin_details=True)
-    studio = _sheet_studio(layout, background, character_age_band(character))
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
     layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
     panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
-    style = manifest.visual_bible.style.strip().rstrip(".")
-    return f"{layout_label} ({panel_desc}). {desc}. Style: {style}. {studio}".strip()
+    return _join_sheet_clauses(
+        f"{layout_label} ({panel_desc})",
+        desc,
+        _sheet_style_clause(manifest),
+        studio,
+    )
 
 
 def derived_sheet_prompt(
@@ -2690,13 +2736,27 @@ def derived_sheet_prompt(
     background: str = "white",
 ) -> str:
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     desc = _character_sheet_desc(character, state_id, pin_details=False)
-    studio = _sheet_studio(layout, background, character_age_band(character))
-    return (
-        f"Edit reference into {PANEL_LAYOUT.get(layout, PANEL_LAYOUT['grid'])} "
-        f"({_PANEL_DESCRIPTIONS.get(layout, '')}) preserving exact face and hair. "
-        f"{desc}. {studio}"
-    ).strip()
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
+    layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
+    panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
+    if is_realistic:
+        lead = f"Edit reference into {layout_label} ({panel_desc}) preserving exact face and hair."
+    elif layout == "headless_3panel":
+        lead = (
+            f"Edit reference into {layout_label} ({panel_desc}), preserving structural build and "
+            "proportions while rendering clothing surfaces consistently in the target visual style."
+        )
+    else:
+        lead = (
+            f"Edit reference into {layout_label} ({panel_desc}), preserving structural facial "
+            "identity (bone structure, proportions, eye color, hair silhouette) while rendering "
+            "skin, hair, and clothing surfaces consistently in the target visual style."
+        )
+    return _join_sheet_clauses(lead, desc, _sheet_style_clause(manifest), studio)
 
 
 def state_sheet_prompt(
@@ -2708,19 +2768,38 @@ def state_sheet_prompt(
     background: str = "white",
 ) -> str:
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     state = character.state(state_id)
     wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
     if state is not None and state.accessories:
         wear = merge_active_accessories_into_description(wear, state.accessories).rstrip(".")
-    studio = _sheet_studio(layout, background, character_age_band(character))
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
     sheet_inv = _sheet_invariants(character.all_invariants)
-    invariants = f" Keep {sheet_inv}." if sheet_inv else ""
+    invariants = f"Keep {sheet_inv}." if sheet_inv else ""
     layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
     panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
-    return (
-        f"Preserve exact face, hair, and build across {layout_label} ({panel_desc}), "
-        f"changing outfit to: {wear}.{invariants} {studio}"
-    ).strip()
+    outfit_clause = f"changing outfit to: {wear}" if wear else "updating outfit state"
+    if is_realistic:
+        lead = (
+            f"Preserve exact face, hair, and build across {layout_label} ({panel_desc}), "
+            f"{outfit_clause}."
+        )
+    elif layout == "headless_3panel":
+        lead = (
+            f"Preserve structural build and proportions across {layout_label} ({panel_desc}), "
+            f"{outfit_clause} while rendering clothing surfaces consistently in the target "
+            "visual style."
+        )
+    else:
+        lead = (
+            "Preserve structural facial identity (bone structure, proportions, eye color, "
+            f"hair silhouette) and build across {layout_label} ({panel_desc}), "
+            f"{outfit_clause} while rendering skin, hair, and clothing surfaces consistently "
+            "in the target visual style."
+        )
+    return _join_sheet_clauses(lead, invariants, _sheet_style_clause(manifest), studio)
 
 
 def seed_sheet_prompt(
@@ -2735,8 +2814,11 @@ def seed_sheet_prompt(
     include_grid_back: bool = False,
 ) -> str:
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     desc = _character_sheet_desc(character, state_id, pin_details=True)
-    studio = _sheet_studio(layout, background, character_age_band(character))
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
     src = f"{photo_count} reference photos" if photo_count > 1 else "a reference photo"
     has_back_panel = include_back and (
         layout == "columns" or (layout == "grid" and include_grid_back)
@@ -2751,11 +2833,21 @@ def seed_sheet_prompt(
             "head-and-shoulders close-up portrait "
             "(arms relaxed at sides, hands out of frame)"
         )
-    return (
-        f"Synthesize {PANEL_LAYOUT.get(layout, PANEL_LAYOUT['grid'])} "
-        f"({views}) from {src}, matching exact identity. "
-        f"{desc}. {studio}"
-    ).strip()
+    layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
+    if is_realistic:
+        lead = f"Synthesize {layout_label} ({views}) from {src}, matching exact identity."
+    elif layout == "headless_3panel":
+        lead = (
+            f"Synthesize {layout_label} ({views}) from {src}, preserving structural build and "
+            "proportions while rendering clothing surfaces consistently in the target visual style."
+        )
+    else:
+        lead = (
+            f"Synthesize {layout_label} ({views}) from {src}, preserving structural facial "
+            "identity (bone structure, proportions, eye color, hair silhouette) while rendering "
+            "skin, hair, and clothing surfaces consistently in the target visual style."
+        )
+    return _join_sheet_clauses(lead, desc, _sheet_style_clause(manifest), studio)
 
 
 def reference_video_prompt(
@@ -2769,17 +2861,86 @@ def reference_video_prompt(
 ) -> str:
     del chained_from_base
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     desc = _character_sheet_desc(character, state_id, pin_details=True)
-    studio = _sheet_studio(layout, background, character_age_band(character))
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
     if layout == "headless_3panel":
-        return (
-            "Silent wardrobe turnaround reference video matching three neck-down full-body "
-            f"panels. {desc}. Subtle fabric movement and posture shift. {studio}"
-        ).strip()
-    return (
-        f"Silent character turnaround reference video matching the reference sheet layout. "
-        f"{desc}. Subtle natural head turns and posture shift. {studio}"
-    ).strip()
+        lead = (
+            "Silent wardrobe turnaround reference video matching three neck-down full-body panels."
+        )
+        motion = "Subtle fabric movement and posture shift."
+    else:
+        lead = "Silent character turnaround reference video matching the reference sheet layout."
+        motion = "Subtle natural head turns and posture shift."
+    return _join_sheet_clauses(lead, desc, motion, _sheet_style_clause(manifest), studio)
+
+
+_SHEET_STUDIO_PREFIXES: tuple[str, ...] = tuple(dict.fromkeys(_SHEET_BACKGROUNDS.values()))
+
+
+def _find_balanced_paren_end(text: str, open_idx: int) -> int | None:
+    """Return the index of the matching ')' for '(' at ``open_idx``, or None if unbalanced."""
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
+def _find_reference_directive_split(base_prompt: str) -> int | None:
+    """Find a safe front-loaded split index after a turnaround layout header (never mid-wardrobe).
+
+    Keeps the layout header sentence at token 1 while inserting A/B divergence directives ahead of
+    character/style boilerplate. Returns ``None`` for custom or single-sentence inputs so callers
+    append cleanly after ``base_prompt``.
+    """
+    for label in PANEL_LAYOUT.values():
+        marker = f"{label} ("
+        pos = base_prompt.find(marker)
+        if pos == -1:
+            continue
+        open_idx = pos + len(label) + 1
+        close_idx = _find_balanced_paren_end(base_prompt, open_idx)
+        if close_idx is None:
+            continue
+        after = close_idx + 1
+        # `sheet_prompt`: `{layout_label} ({panel_desc}). {desc}...`
+        if base_prompt[after : after + 2] == ". ":
+            return after + 1
+        # `derived_sheet_prompt`: `Edit reference into {layout_label} ({panel_desc}) ... {desc}`
+        if base_prompt.startswith("Edit reference into "):
+            scan = after
+            depth = 0
+            while scan < len(base_prompt):
+                ch = base_prompt[scan]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")" and depth > 0:
+                    depth -= 1
+                elif ch == "." and depth == 0 and base_prompt[scan : scan + 2] == ". ":
+                    return scan + 1
+                scan += 1
+            return None
+        # `state_sheet_prompt`: never split inside multi-sentence `wear`;
+        # insert before trailing `Style:` or studio background boilerplate.
+        tail_slice = base_prompt[after:]
+        if "changing outfit to:" in tail_slice or "updating outfit state" in tail_slice:
+            style_idx = base_prompt.rfind(" Style: ", after)
+            if style_idx != -1:
+                return style_idx
+            for bg_text in _SHEET_STUDIO_PREFIXES:
+                bg_idx = base_prompt.rfind(f" {bg_text}", after)
+                if bg_idx != -1:
+                    return bg_idx
+            return None
+    return None
 
 
 def reference_candidate_prompts(
@@ -2789,48 +2950,81 @@ def reference_candidate_prompts(
     preserve_identity: bool = False,
     headless: bool = False,
     has_locked_details: bool = False,
+    is_realistic: bool = True,
 ) -> list[str]:
-    base = base_prompt.rstrip(" .")
-    sep = "." if base_prompt and not base_prompt.rstrip().endswith((".", "!", "?")) else ""
-    prefix = f"{base}{sep}" if base else ""
+    if count <= 1:
+        return [base_prompt]
     if headless:
         variants = (
             "",
-            " Alternate wardrobe drape take: emphasize structured shoulders and clean fabric "
-            "fold, no head visible.",
-            " Alternate wardrobe texture take: emphasize crisp seam tailoring and silhouette, "
-            "no head visible.",
-            " Alternate wardrobe lighting take: even neutral studio falloff over garments, "
-            "no head visible.",
+            "Alternate wardrobe take: re-proportion the garment silhouette with sharper "
+            "structured tailoring, crisp collar and shoulder lines, and contrasting trim details "
+            "within the same visual style and turnaround layout, no head visible.",
+            "Alternate wardrobe take: interpret the outfit with a more relaxed layered drape, "
+            "softer volume and hem proportions, and contrasting textile weave and finish within "
+            "the same visual style and turnaround layout, no head visible.",
+            "Alternate wardrobe take: refine the outfit with sculptural seam construction, "
+            "contrasting material sheen and hardware accents, and balanced footwear proportions "
+            "within the same visual style and turnaround layout, no head visible.",
         )
     elif preserve_identity:
-        variants = (
-            "",
-            " Alternate styling take: keep the exact same face and identity locked while "
-            "refining garment drape.",
-            " Alternate styling take: keep the exact same face and identity locked with crisp "
-            "seam texture.",
-            " Alternate styling take: keep the exact same face and identity locked under even "
-            "studio light.",
-        )
+        if is_realistic:
+            variants = (
+                "",
+                "Alternate styling take: keep the exact same face and identity locked from the "
+                "reference while re-proportioning the outfit with a sharper tailored cut, "
+                "structured shoulders, and crisp seam lines within the same visual style and "
+                "turnaround layout.",
+                "Alternate styling take: keep the exact same face and identity locked from the "
+                "reference while giving the wardrobe a more relaxed layered drape, softer volume, "
+                "and textured fabric movement within the same visual style and turnaround layout.",
+                "Alternate styling take: keep the exact same face and identity locked from the "
+                "reference while introducing contrasting trim, material finish, and balanced "
+                "garment layering within the same visual style and turnaround layout.",
+            )
+        else:
+            variants = (
+                "",
+                "Alternate styling take: preserve structural facial identity (bone structure, "
+                "proportions, eye color, hair silhouette) rendered consistently in the target "
+                "visual style while re-proportioning the outfit with a sharper tailored cut, "
+                "structured shoulders, and crisp seam lines within the same turnaround layout.",
+                "Alternate styling take: preserve structural facial identity (bone structure, "
+                "proportions, eye color, hair silhouette) rendered consistently in the target "
+                "visual style while giving the wardrobe a more relaxed layered drape, softer "
+                "volume, and textured material rendering within the same turnaround layout.",
+                "Alternate styling take: preserve structural facial identity (bone structure, "
+                "proportions, eye color, hair silhouette) rendered consistently in the target "
+                "visual style while introducing contrasting trim, surface finish, and balanced "
+                "garment layering within the same turnaround layout.",
+            )
     else:
         variants = (
             "",
-            " Alternate casting and styling take: emphasize natural fabric drape and authentic "
-            "presence.",
-            " Alternate casting and styling take: emphasize distinct posture and crisp wardrobe "
-            "texture.",
-            " Alternate casting and styling take: emphasize balanced studio lighting and clean "
-            "silhouette.",
+            "Alternate casting and styling take: interpret the brief with a distinctly different "
+            "facial structure and feature proportions, an alternate hairstyle shape or drape "
+            "where unspecified, and a re-proportioned garment silhouette and layering within the "
+            "same visual style and turnaround layout.",
+            "Alternate casting and styling take: interpret the brief with a fresh facial "
+            "archetype and presence, contrasting hair texture or parting where unspecified, and "
+            "a sharper tailored or sculptural variation on the outfit cut, trim, and footwear "
+            "within the same visual style and turnaround layout.",
+            "Alternate casting and styling take: interpret the brief with contrasting facial "
+            "proportions and poise, distinct hair styling where unspecified, and a more relaxed, "
+            "textured layering variation of the wardrobe pieces within the same visual style and "
+            "turnaround layout.",
         )
-    guard = " Never alter any locked detail stated above." if has_locked_details else ""
-    out: list[str] = []
-    for i in range(max(1, count)):
-        if i == 0:
-            out.append(base_prompt)
+    guard = "Never alter any locked detail stated above." if has_locked_details else ""
+    split_idx = _find_reference_directive_split(base_prompt)
+    out: list[str] = [base_prompt]
+    for i in range(1, count):
+        directive = variants[1 + ((i - 1) % (len(variants) - 1))]
+        if split_idx is not None:
+            head = base_prompt[:split_idx]
+            tail = base_prompt[split_idx:]
+            out.append(_join_sheet_clauses(head, directive, tail, guard))
         else:
-            suffix = variants[1 + ((i - 1) % (len(variants) - 1))]
-            out.append(f"{prefix}{suffix}{guard}".strip())
+            out.append(_join_sheet_clauses(base_prompt, directive, guard))
     return out
 
 

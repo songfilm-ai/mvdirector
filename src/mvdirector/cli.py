@@ -1243,10 +1243,20 @@ def reference_lock(
     single: bool = typer.Option(
         False, "--single", help="The image is one portrait, not a four-panel sheet."
     ),
+    layout: Literal["row", "grid", "columns", "headless_3panel", "auto"] | None = typer.Option(
+        None,
+        "--layout",
+        help=(
+            "Sheet layout override ('row', 'grid', 'columns', 'headless_3panel', or 'auto'). "
+            "Defaults to candidate layout metadata or reference.layout in project.yaml."
+        ),
+    ),
 ) -> None:
     """Lock a reference sheet, cut it into panels, and use it for this wardrobe state."""
     try:
-        locked = api.lock_reference(project_dir, image, state, character, single=single)
+        locked = api.lock_reference(
+            project_dir, image, state, character, single=single, layout=layout
+        )
     except MVDError as exc:
         raise _fail(exc) from exc
     typer.echo(f"Locked {locked.sheet} with {len(locked.panels)} panel(s).")

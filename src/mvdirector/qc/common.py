@@ -34,6 +34,7 @@ from mvdirector.models import (
     AssetKind,
     CheckResult,
     CheckStatus,
+    ContinuityMode,
     DefectTag,
     Manifest,
     MirrorDefect,
@@ -1085,13 +1086,20 @@ def vision_checks(
     if verdict is None:
         return _vision_unverified_results(str(last_exc or "unknown vision error"))
 
+    approved_frame1_video = (
+        kind is AssetKind.VIDEO
+        and shot.still.is_reviewer_approved
+        and shot.continuity is not ContinuityMode.CONTINUE
+    )
     effective_spec_match, merged_issues, beat_metrics = evaluate_direction_beats(
         verdict,
         kind=kind,
         spec_hard_min=effective_spec_min,
         supports_camera_motion=eff_supports_cam,
+        approved_frame1=approved_frame1_video,
     )
-    issues = "; ".join(merged_issues)
+    spec_issues = "; ".join(merged_issues)
+    verdict_issues = "; ".join(verdict.issues)
     scored = [
         ("vision_spec", effective_spec_match, True, effective_spec_min),
         ("vision_artifacts", verdict.artifact_free, True, hard_min),
@@ -1121,6 +1129,7 @@ def vision_checks(
             continue
         failed = value < minimum
         fallback_detail = f"{name} score {value:.2f} below threshold {minimum:.2f}"
+        check_issues = spec_issues if name == "vision_spec" else verdict_issues
         check_metrics: dict[str, float] = {name: round(value, 4)}
         if name == "vision_spec" and beat_metrics:
             check_metrics.update(beat_metrics)
@@ -1137,14 +1146,25 @@ def vision_checks(
             # whether to salvage, once every other check is known.
             check_metrics["grade_only_mismatch"] = 1.0
             check_metrics["spec_min"] = round(minimum, 4)
-        soft_warning = not failed and value < 0.85 and bool(issues)
+        soft_warning = (
+            not failed
+            and (
+                value < 0.85
+                or (name == "vision_spec" and beat_metrics.get("beats_soft_failed", 0.0) >= 0.5)
+            )
+            and bool(check_issues)
+        )
         results.append(
             CheckResult(
                 name=name,
                 status=CheckStatus.FAILED if failed else CheckStatus.PASSED,
                 hard=is_hard,
                 score=value,
-                detail=(issues or fallback_detail) if failed else (issues if soft_warning else ""),
+                detail=(
+                    (check_issues or fallback_detail)
+                    if failed
+                    else (check_issues if soft_warning else "")
+                ),
                 fix_hint=(verdict.fix or None) if (failed or soft_warning) else None,
                 metrics=check_metrics,
                 repair_scope=repair_scope if failed else None,

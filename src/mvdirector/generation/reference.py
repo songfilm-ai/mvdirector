@@ -14,6 +14,7 @@ edits of the first, changing only the clothes, so it is the same person in every
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -23,7 +24,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
@@ -47,9 +48,11 @@ from mvdirector.models import (
     PANEL_NAMES,
     Character,
     Manifest,
+    ReferenceLayout,
     ReferenceSet,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.resolver import is_manifest_realistic_style
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.planning.wardrobe import compute_state_sheet_negative_terms
 from mvdirector.project import Project, require_safe_id
@@ -70,7 +73,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # Allowed width/height ratios, to catch an image that is not a sheet in the configured layout.
-_ASPECT_RANGE = {
+REFERENCE_LAYOUTS: tuple[ReferenceLayout, ...] = ("row", "grid", "columns", "headless_3panel")
+_LOCK_LAYOUT_CHOICES: frozenset[str] = frozenset((*REFERENCE_LAYOUTS, "auto"))
+_ASPECT_RANGE: dict[str, tuple[float, float]] = {
     "row": (1.6, 10.0),
     "grid": (0.75, 1.35),
     "columns": (1.1, 2.2),
@@ -79,12 +84,27 @@ _ASPECT_RANGE = {
 _ALLOWED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 SEED_ANGLE_NAMES = ("front", "profile", "side", "three_quarter", "face", "back")
 SEED_GRID_PANEL_NAMES = ("front", "profile", "back", "face")
+_ALLOWED_SHEET_PANEL_NAMES: frozenset[str] = frozenset(
+    (*PANEL_NAMES, *COLUMNS_PANEL_NAMES, *HEADLESS_3PANEL_NAMES, *SEED_GRID_PANEL_NAMES)
+)
 MAX_SEED_PHOTOS = 10
 _TURNAROUND_ANGLES = ("0°", "90°", "180°", "270°", "360°")
 _DEFAULT_TURNAROUND_BORDER_FRACTION = 0.08
 _DEFAULT_TURNAROUND_MAX_BORDER_DIFF = 12.0
 _DEFAULT_TURNAROUND_MIN_VISION_SCORE = 0.70
 _MAX_TURNAROUND_SIDECAR_BYTES = 256 * 1024
+_MAX_SHEET_META_SIDECAR_BYTES = 16 * 1024
+
+
+@dataclass(frozen=True)
+class _SheetMetadata:
+    layout: ReferenceLayout
+    panel_names: tuple[str, ...] | None = None
+
+
+def sheet_metadata_sidecar_path(image_path: Path) -> Path:
+    """Return the ``<image>.layout.json`` sidecar path recording a sheet's layout metadata."""
+    return image_path.with_name(f"{image_path.name}.layout.json")
 
 
 @dataclass(frozen=True)
@@ -815,13 +835,14 @@ def generate_candidates(
                 preserve_identity=preserve_identity,
                 headless=config.layout == "headless_3panel",
                 has_locked_details=bool(character.pinned()),
+                is_realistic=is_manifest_realistic_style(manifest),
             )
         ]
         if count > 1
         else None
     )
     offset = _seed_offset(manifest, char_id, character, key)
-    return render_candidate_batch(
+    candidates = render_candidate_batch(
         comfy=comfy,
         template=template,
         base_params=params,
@@ -835,6 +856,9 @@ def generate_candidates(
         cancel_event=cancel_event,
         budget=budget,
     )
+    for candidate in candidates:
+        _write_sheet_metadata_sidecar(candidate, config.layout)
+    return candidates
 
 
 def _existing_reference(
@@ -937,69 +961,73 @@ def _turnaround_qc_score(
     return round(max(0.0, min(1.0, raw)), 4)
 
 
-def _read_turnaround_sidecar(
-    sidecar: Path, *, force: bool
+def _read_json_sidecar(
+    sidecar: Path,
+    *,
+    label: str,
+    max_bytes: int,
+    strict: bool,
+    error_cls: type[MVDError] = MVDError,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Safely read a regular, bounded turnaround ``.qc.json`` sidecar, rejecting symlinks.
-
-    Returns ``(raw_text, parsed_dict)`` when a valid regular JSON object file exists and is
-    within ``_MAX_TURNAROUND_SIDECAR_BYTES``, or ``(None, None)`` when absent/ignored.
-    """
-    if sidecar.is_symlink():
-        raise MVDError(f"Refusing to read symlinked turnaround QC sidecar: {sidecar}")
+    """Safely read a regular, bounded JSON object sidecar, always refusing symlinks."""
     try:
         st = os.lstat(sidecar)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
-        if not force:
-            raise MVDError(f"Could not inspect turnaround QC sidecar {sidecar}: {exc}") from exc
+        if strict:
+            raise error_cls(f"Could not inspect {label} {sidecar}: {exc}") from exc
         return None, None
 
     if stat.S_ISLNK(st.st_mode):
-        raise MVDError(f"Refusing to read symlinked turnaround QC sidecar: {sidecar}")
+        raise error_cls(f"Refusing to read symlinked {label}: {sidecar}")
     if not stat.S_ISREG(st.st_mode):
-        if not force:
-            raise MVDError(f"Turnaround QC sidecar is not a regular file: {sidecar}")
+        if strict:
+            raise error_cls(f"{label.capitalize()} is not a regular file: {sidecar}")
         return None, None
-    if st.st_size > _MAX_TURNAROUND_SIDECAR_BYTES:
-        if not force:
-            raise MVDError(
-                f"Turnaround QC sidecar exceeds {_MAX_TURNAROUND_SIDECAR_BYTES} byte limit "
+    if st.st_size > max_bytes:
+        if strict:
+            raise error_cls(
+                f"{label.capitalize()} exceeds {max_bytes} byte limit "
                 f"({st.st_size} bytes): {sidecar}"
             )
-        log.warning("Skipping oversized turnaround QC sidecar (%d bytes): %s", st.st_size, sidecar)
+        log.warning("Skipping oversized %s (%d bytes): %s", label, st.st_size, sidecar)
         return None, None
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(sidecar, flags)
+    except FileNotFoundError:
+        return None, None
     except OSError as exc:
-        if sidecar.is_symlink():
-            raise MVDError(f"Refusing to read symlinked turnaround QC sidecar: {sidecar}") from exc
-        if not force:
-            raise MVDError(f"Could not read turnaround QC sidecar {sidecar}: {exc}") from exc
+        is_symlink = exc.errno == errno.ELOOP
+        if not is_symlink:
+            try:
+                is_symlink = sidecar.is_symlink()
+            except OSError:
+                is_symlink = False
+        if is_symlink:
+            raise error_cls(f"Refusing to read symlinked {label}: {sidecar}") from exc
+        if strict:
+            raise error_cls(f"Could not read {label} {sidecar}: {exc}") from exc
         return None, None
     try:
         fd_st = os.fstat(fd)
         if not stat.S_ISREG(fd_st.st_mode):
-            if not force:
-                raise MVDError(f"Turnaround QC sidecar is not a regular file: {sidecar}")
+            if strict:
+                raise error_cls(f"{label.capitalize()} is not a regular file: {sidecar}")
             return None, None
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            raw_bytes = fh.read(_MAX_TURNAROUND_SIDECAR_BYTES + 1)
+            raw_bytes = fh.read(max_bytes + 1)
     finally:
         if fd >= 0:
             os.close(fd)
 
-    if len(raw_bytes) > _MAX_TURNAROUND_SIDECAR_BYTES:
-        if not force:
-            raise MVDError(
-                f"Turnaround QC sidecar exceeds {_MAX_TURNAROUND_SIDECAR_BYTES} byte limit: "
-                f"{sidecar}"
-            )
-        log.warning("Skipping oversized turnaround QC sidecar: %s", sidecar)
+    if len(raw_bytes) > max_bytes:
+        if strict:
+            raise error_cls(f"{label.capitalize()} exceeds {max_bytes} byte limit: {sidecar}")
+        log.warning("Skipping oversized %s: %s", label, sidecar)
         return None, None
 
     try:
@@ -1010,6 +1038,210 @@ def _read_turnaround_sidecar(
     if not isinstance(parsed, dict):
         return None, None
     return raw_text, parsed
+
+
+def _read_turnaround_sidecar(
+    sidecar: Path, *, force: bool
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Safely read a regular, bounded turnaround ``.qc.json`` sidecar, rejecting symlinks."""
+    return _read_json_sidecar(
+        sidecar,
+        label="turnaround QC sidecar",
+        max_bytes=_MAX_TURNAROUND_SIDECAR_BYTES,
+        strict=not force,
+        error_cls=MVDError,
+    )
+
+
+def _read_sheet_metadata_sidecar(image_path: Path) -> _SheetMetadata | None:
+    """Read validated sheet layout metadata from ``<image>.layout.json`` if present."""
+    sidecar = sheet_metadata_sidecar_path(image_path)
+    _, parsed = _read_json_sidecar(
+        sidecar,
+        label="reference layout sidecar",
+        max_bytes=_MAX_SHEET_META_SIDECAR_BYTES,
+        strict=False,
+        error_cls=ConfigError,
+    )
+    if parsed is None:
+        return None
+    raw_layout = parsed.get("layout")
+    if not isinstance(raw_layout, str) or raw_layout not in _ASPECT_RANGE:
+        log.warning(
+            "Ignoring reference layout sidecar %s with unrecognized layout %r",
+            sidecar,
+            raw_layout,
+        )
+        return None
+    layout = cast(ReferenceLayout, raw_layout)
+    expected_count = 3 if layout == "headless_3panel" else 4
+    panel_names: tuple[str, ...] | None = None
+    raw_names = parsed.get("panel_names")
+    if raw_names is not None:
+        if (
+            isinstance(raw_names, list)
+            and len(raw_names) == expected_count
+            and all(isinstance(n, str) and n in _ALLOWED_SHEET_PANEL_NAMES for n in raw_names)
+            and len(set(raw_names)) == expected_count
+        ):
+            panel_names = tuple(raw_names)
+        else:
+            log.warning(
+                "Ignoring invalid panel_names in reference layout sidecar %s: %r",
+                sidecar,
+                raw_names,
+            )
+    return _SheetMetadata(layout=layout, panel_names=panel_names)
+
+
+def recorded_sheet_layout(image_path: Path) -> ReferenceLayout | None:
+    """Return the layout recorded in ``<image>.layout.json`` for a candidate sheet, if any."""
+    meta = _read_sheet_metadata_sidecar(image_path)
+    return meta.layout if meta is not None else None
+
+
+def _check_writable_sheet_sidecar(image_path: Path) -> Path:
+    """Return ``<image>.layout.json`` after verifying it is neither a symlink nor a non-file."""
+    sidecar = sheet_metadata_sidecar_path(image_path)
+    try:
+        st = os.lstat(sidecar)
+    except FileNotFoundError:
+        return sidecar
+    except OSError as exc:
+        raise ConfigError(f"Could not inspect reference layout sidecar {sidecar}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ConfigError(f"Refusing to overwrite symlinked reference layout sidecar: {sidecar}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ConfigError(f"Reference layout sidecar is not a regular file: {sidecar}")
+    return sidecar
+
+
+def _write_sheet_metadata_sidecar(
+    image_path: Path,
+    layout: ReferenceLayout,
+    *,
+    panel_names: tuple[str, ...] | None = None,
+) -> Path:
+    """Atomically persist ``<image>.layout.json`` next to a reference sheet or candidate."""
+    sidecar = _check_writable_sheet_sidecar(image_path)
+    payload: dict[str, Any] = {"layout": layout}
+    if panel_names is not None:
+        payload["panel_names"] = list(panel_names)
+    atomic_write(sidecar, json.dumps(payload, indent=2) + "\n")
+    return sidecar
+
+
+def _remove_sheet_metadata_sidecar(image_path: Path) -> None:
+    """Remove any stale ``<image>.layout.json`` sidecar, refusing symlinks."""
+    sidecar = _check_writable_sheet_sidecar(image_path)
+    try:
+        sidecar.unlink(missing_ok=True)
+    except OSError as exc:
+        raise ConfigError(f"Could not remove reference layout sidecar {sidecar}: {exc}") from exc
+
+
+def _manifest_sheet_metadata(
+    project: Project,
+    image: Path,
+    existing: ReferenceSet | None,
+) -> _SheetMetadata | None:
+    """Return persisted manifest layout metadata when re-locking an already-locked sheet."""
+    if existing is None or not existing.sheet or existing.layout is None:
+        return None
+    try:
+        same_sheet = image.resolve() == project.path(existing.sheet).resolve()
+    except (OSError, ConfigError):
+        return None
+    if not same_sheet:
+        return None
+    expected_count = 3 if existing.layout == "headless_3panel" else 4
+    keys = tuple(existing.panels)
+    panel_names = (
+        keys
+        if len(keys) == expected_count and all(k in _ALLOWED_SHEET_PANEL_NAMES for k in keys)
+        else None
+    )
+    return _SheetMetadata(layout=existing.layout, panel_names=panel_names)
+
+
+def _validate_lock_layout(layout: str | None) -> str | None:
+    """Validate an optional ``layout`` argument passed to ``lock_reference``."""
+    if layout is None:
+        return None
+    if not isinstance(layout, str) or layout not in _LOCK_LAYOUT_CHOICES:
+        allowed = ", ".join((*REFERENCE_LAYOUTS, "auto"))
+        raise ConfigError(f"Unknown sheet layout {layout!r}. Use one of: {allowed}.")
+    return layout
+
+
+def _resolve_lock_layout(
+    *,
+    requested_layout: str | None,
+    config_layout: ReferenceLayout,
+    sheet_size: tuple[int, int],
+    image_name: str,
+    sidecar: _SheetMetadata | None,
+    panel_bounds: Mapping[str, tuple[int, int, int, int]] | None,
+) -> tuple[ReferenceLayout, tuple[str, ...] | None]:
+    """Resolve effective sheet layout and optional panel names, validating aspect ratio."""
+    width, height = sheet_size
+    ratio = width / height
+
+    def _sidecar_names(target_layout: ReferenceLayout) -> tuple[str, ...] | None:
+        if sidecar is None or sidecar.layout != target_layout or sidecar.panel_names is None:
+            return None
+        if panel_bounds is not None and set(panel_bounds) != set(sidecar.panel_names):
+            return None
+        return sidecar.panel_names
+
+    if requested_layout != "auto":
+        effective = (
+            cast(ReferenceLayout, requested_layout)
+            if requested_layout is not None
+            else (sidecar.layout if sidecar is not None else config_layout)
+        )
+        low, high = _ASPECT_RANGE[effective]
+        if not low <= ratio <= high:
+            raise ConfigError(
+                f"{image_name} is {width}x{height}, which does not look like a "
+                f"'{effective}' sheet. Check reference.layout in project.yaml, pass "
+                "--layout, or pass --single if this is one portrait and not a four-panel sheet."
+            )
+        return effective, _sidecar_names(effective)
+
+    # requested_layout == "auto"
+    if sidecar is not None:
+        low, high = _ASPECT_RANGE[sidecar.layout]
+        if low <= ratio <= high:
+            return sidecar.layout, _sidecar_names(sidecar.layout)
+        raise ConfigError(
+            f"{image_name} is {width}x{height}, which does not look like its recorded "
+            f"'{sidecar.layout}' sheet layout. Pass an explicit --layout, or pass --single "
+            "if this is one portrait and not a four-panel sheet."
+        )
+
+    cfg_low, cfg_high = _ASPECT_RANGE[config_layout]
+    if cfg_low <= ratio <= cfg_high:
+        return config_layout, None
+
+    matches = [
+        name
+        for name in REFERENCE_LAYOUTS
+        if _ASPECT_RANGE[name][0] <= ratio <= _ASPECT_RANGE[name][1]
+    ]
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        choices = ", ".join(f"'{m}'" for m in matches)
+        raise ConfigError(
+            f"{image_name} is {width}x{height} (aspect {ratio:.2f}), which matches multiple "
+            f"sheet layouts ({choices}) and does not match project layout '{config_layout}'. "
+            "Pass an explicit --layout, or pass --single if this is one portrait."
+        )
+    raise ConfigError(
+        f"{image_name} is {width}x{height}, which does not look like any supported reference "
+        "sheet layout. Pass --single if this is one portrait and not a multi-panel sheet."
+    )
 
 
 def evaluate_turnaround_candidate(
@@ -1178,7 +1410,7 @@ def generate_video_candidates(
         manifest,
         state_id=key,
         character_id=char_id,
-        layout=project.config.reference.layout,
+        layout=ref_set.layout or project.config.reference.layout,
         background=project.config.reference.background,
         chained_from_base=chained,
     )
@@ -1286,42 +1518,56 @@ def lock_reference(
     *,
     panel_bounds: Mapping[str, tuple[int, int, int, int]] | None = None,
     inset: float | None = None,
+    layout: str | None = None,
 ) -> ReferenceSet:
     """Copy the chosen sheet into the project, cut it into panels and record it.
 
     With ``split`` false the image is kept whole and used as the front reference, for a single
     portrait or photo that is not a four-panel sheet. Optional ``panel_bounds`` and ``inset``
-    allow explicit UI recropping without altering default behavior.
+    allow explicit UI recropping without altering default behavior. Optional ``layout`` overrides
+    the sheet layout (``'row'``, ``'grid'``, ``'columns'``, ``'headless_3panel'``, or ``'auto'``);
+    when omitted, uses the candidate's ``<image>.layout.json`` sidecar if present or falls back to
+    ``project.config.reference.layout``.
     """
+    requested_layout = _validate_lock_layout(layout)
     sheet = load_rgb_candidate(image, "Reference")
     char_id, character, key, prefix = target_state(manifest, state_id, character_id)
     config = project.config.reference
-    if split:
-        low, high = _ASPECT_RANGE[config.layout]
-        ratio = sheet.width / sheet.height
-        if not low <= ratio <= high:
-            raise ConfigError(
-                f"{image.name} is {sheet.width}x{sheet.height}, which does not look like a "
-                f"'{config.layout}' sheet. Check reference.layout in project.yaml, or pass "
-                "--single if this is one portrait and not a four-panel sheet."
-            )
+    existing = character.references.get(key)
 
+    effective_layout: ReferenceLayout | None = None
+    effective_panel_names: tuple[str, ...] | None = None
     cropped_panels: dict[str, Image.Image] = {}
     if split:
+        sidecar = _read_sheet_metadata_sidecar(image) or _manifest_sheet_metadata(
+            project, image, existing
+        )
+        effective_layout, effective_panel_names = _resolve_lock_layout(
+            requested_layout=requested_layout,
+            config_layout=config.layout,
+            sheet_size=sheet.size,
+            image_name=image.name,
+            sidecar=sidecar,
+            panel_bounds=panel_bounds,
+        )
         effective_inset = config.panel_inset if inset is None else inset
         cropped_panels = split_sheet(
             sheet,
-            config.layout,
+            effective_layout,
             effective_inset,
+            panel_names=effective_panel_names,
             panel_bounds=panel_bounds,
         )
 
-    project.reference_dir.mkdir(parents=True, exist_ok=True)
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
+    _check_writable_sheet_sidecar(sheet_path)
+
+    project.reference_dir.mkdir(parents=True, exist_ok=True)
     atomic_save_png(sheet, sheet_path)
     remove_derived_cutout(project.root, sheet_path)
     panels: dict[str, str] = {}
     if split:
+        assert effective_layout is not None
         panel_dir = project.path(Path("assets") / "reference" / prefix)
         panel_dir.mkdir(parents=True, exist_ok=True)
         for name, crop in cropped_panels.items():
@@ -1329,11 +1575,16 @@ def lock_reference(
             atomic_save_png(crop, path)
             remove_derived_cutout(project.root, path)
             panels[name] = project.rel(path)
-    existing = character.references.get(key)
+        _write_sheet_metadata_sidecar(
+            sheet_path, effective_layout, panel_names=effective_panel_names
+        )
+    else:
+        _remove_sheet_metadata_sidecar(sheet_path)
     reference = ReferenceSet(
         sheet=project.rel(sheet_path),
         panels=panels,
         video=existing.video if existing else None,
+        layout=effective_layout if split else None,
     )
     character.references[key] = reference
     if (char_id is None or char_id == manifest.primary_character_id()) and (
@@ -1585,6 +1836,8 @@ def seed_from_photos(
             default_order = ("front", "profile", "face", "back", "three_quarter")
         else:
             default_order = ("front", "profile", "three_quarter", "face", "back")
+        sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
+        _check_writable_sheet_sidecar(sheet_path)
         project.reference_dir.mkdir(parents=True, exist_ok=True)
         panel_dir = project.path(Path("assets") / "reference" / prefix)
         panel_dir.mkdir(parents=True, exist_ok=True)
@@ -1606,6 +1859,7 @@ def seed_from_photos(
             panel_paths[angle_name] = dst
 
         grid: tuple[int, int] | None = None
+        direct_sheet_layout: ReferenceLayout | None = None
         if effective_layout == "headless_3panel" and len(loaded_images) <= 3:
             sheet_size = (
                 config.size()
@@ -1613,19 +1867,24 @@ def seed_from_photos(
                 else ReferenceConfig(layout="headless_3panel").size()
             )
             grid = (3, 1)
+            direct_sheet_layout = "headless_3panel"
         elif len(loaded_images) <= 4:
             sheet_size = (
                 config.size() if config.layout == "grid" else ReferenceConfig(layout="grid").size()
             )
+            direct_sheet_layout = "grid"
         else:
             cols = (len(loaded_images) + 1) // 2
             sheet_size = (cols * 512, 1024)
         sheet_img = _compose_photo_grid(
             loaded_images, sheet_size, background=config.background, grid=grid
         )
-        sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
         atomic_save_png(sheet_img, sheet_path)
         remove_derived_cutout(project.root, sheet_path)
+        if direct_sheet_layout is not None:
+            _write_sheet_metadata_sidecar(sheet_path, direct_sheet_layout)
+        else:
+            _remove_sheet_metadata_sidecar(sheet_path)
 
         reference: ReferenceSet | None = None
         if lock:
@@ -1634,6 +1893,7 @@ def seed_from_photos(
                 sheet=project.rel(sheet_path),
                 panels=panel_rel_map,
                 video=existing.video if existing else None,
+                layout=direct_sheet_layout,
             )
             character.references[key] = reference
             _mirror_primary_reference(manifest, char_id, character, key, reference)
@@ -1721,6 +1981,11 @@ def seed_from_photos(
         budget=budget,
     )
 
+    panel_names = SEED_GRID_PANEL_NAMES if (effective_layout == "grid" and include_back) else None
+    typed_layout = cast(ReferenceLayout, effective_layout)
+    for candidate in candidates:
+        _write_sheet_metadata_sidecar(candidate, typed_layout, panel_names=panel_names)
+
     if not lock:
         return SeedReferenceResult(
             reference=None,
@@ -1739,16 +2004,8 @@ def seed_from_photos(
             f"{candidates[0].name} is {chosen.width}x{chosen.height}, which does not match "
             f"'{effective_layout}' layout aspect ratio ({low}..{high})."
         )
-    project.reference_dir.mkdir(parents=True, exist_ok=True)
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
-    atomic_save_png(chosen, sheet_path)
-    remove_derived_cutout(project.root, sheet_path)
-
-    panel_names = SEED_GRID_PANEL_NAMES if (effective_layout == "grid" and include_back) else None
-    panel_dir = project.path(Path("assets") / "reference" / prefix)
-    panel_dir.mkdir(parents=True, exist_ok=True)
-    panel_rel_map = {}
-    panel_paths = {}
+    _check_writable_sheet_sidecar(sheet_path)
     split_panels = split_sheet(
         chosen, effective_layout, config.panel_inset, panel_names=panel_names
     )
@@ -1756,6 +2013,16 @@ def seed_from_photos(
         split_panels, panel_warnings = assign_grid_panels_by_content(split_panels)
         for warning in panel_warnings:
             log.warning("Seeded reference %s: %s", prefix, warning)
+
+    project.reference_dir.mkdir(parents=True, exist_ok=True)
+    atomic_save_png(chosen, sheet_path)
+    remove_derived_cutout(project.root, sheet_path)
+    _write_sheet_metadata_sidecar(sheet_path, typed_layout, panel_names=panel_names)
+
+    panel_dir = project.path(Path("assets") / "reference" / prefix)
+    panel_dir.mkdir(parents=True, exist_ok=True)
+    panel_rel_map = {}
+    panel_paths = {}
     for name, crop in split_panels.items():
         path = project.path(Path("assets") / "reference" / prefix / f"{prefix}_{name}.png")
         atomic_save_png(crop, path)
@@ -1768,6 +2035,7 @@ def seed_from_photos(
         sheet=project.rel(sheet_path),
         panels=panel_rel_map,
         video=existing.video if existing else None,
+        layout=typed_layout,
     )
     character.references[key] = reference
     _mirror_primary_reference(manifest, char_id, character, key, reference)

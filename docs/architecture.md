@@ -246,7 +246,9 @@ src/mvdirector/
                       previz.py, draft_grid.py, upscale.py (chunked + handle-trimmed upscaling),
                       preflight.py (asset checks + structured lint_reference_coverage),
                       cutout.py (BackgroundRemovalHook, neutral-grey cutouts bound to source digest)
-  qc/                 scoring.py, common.py, image.py, video.py, continuity.py, color_drift.py,
+  qc/                 scoring.py, common.py, image.py, borders.py (deterministic full-bleed
+                      perimeter border, rounded-mask, sprocket & chromatic edge-bar detector),
+                      video.py, continuity.py, color_drift.py,
                       dedup.py (128-bit dHash advisory duplicate-clip guard), lipsync.py,
                       syncnet.py (LatentSync StableSyncNet + MediaPipe), tiebreaker.py
                       (`PreEscalationTieBreaker` lip-sync tie-breaker hook), faces.py,

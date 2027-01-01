@@ -50,7 +50,12 @@ from mvdirector.llm.base import is_refusal_error
 from mvdirector.llm.factory import build_llm
 from mvdirector.models import AssetKind, Manifest, Shot
 from mvdirector.project import Project
-from mvdirector.qc.vision import DirectionBeatCheck, VisionJudge, evaluate_direction_beats
+from mvdirector.qc.vision import (
+    DirectionBeatCheck,
+    VisionJudge,
+    direction_beat_is_hard,
+    evaluate_direction_beats,
+)
 from mvdirector.store import atomic_write
 
 log = logging.getLogger(__name__)
@@ -126,6 +131,7 @@ class QCItemVerdict(BaseModel):
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
     beats_missed: int = Field(default=0, ge=0)
     beats_reversed: int = Field(default=0, ge=0)
+    beats_soft_failed: int = Field(default=0, ge=0)
     issues: list[str] = Field(default_factory=list)
     fix: str = ""
     refused: bool = False
@@ -235,7 +241,9 @@ def _verdict_passes_gate(
         v.beats_missed > 0
         or v.beats_reversed > 0
         or any(
-            b.status in ("missed", "reversed") and b.aspect != "camera_move"
+            b.status in ("missed", "reversed")
+            and b.aspect != "camera_move"
+            and direction_beat_is_hard(b, kind=AssetKind.STILL, supports_camera_motion=True)
             for b in v.direction_beats
         )
     )
@@ -587,6 +595,7 @@ def run_vision_qc_arm(
             direction_beats: list[DirectionBeatCheck] = []
             beats_missed = 0
             beats_reversed = 0
+            beats_soft_failed = 0
             issues: list[str] = []
             fix = ""
             refused = False
@@ -617,6 +626,7 @@ def run_vision_qc_arm(
                 direction_beats = list(verdict.direction_beats)
                 beats_missed = int(beat_metrics.get("beats_missed", 0))
                 beats_reversed = int(beat_metrics.get("beats_reversed", 0))
+                beats_soft_failed = int(beat_metrics.get("beats_soft_failed", 0))
                 issues = merged_issues
                 fix = verdict.fix
             except ImagesNotSupportedError as exc:
@@ -672,6 +682,7 @@ def run_vision_qc_arm(
                 direction_beats=direction_beats,
                 beats_missed=beats_missed,
                 beats_reversed=beats_reversed,
+                beats_soft_failed=beats_soft_failed,
                 issues=issues,
                 fix=fix,
                 refused=refused,
