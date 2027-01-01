@@ -3917,6 +3917,20 @@
           "description": "True when this shot overlaps a sustained held vocal note in Analysis.vocal_sustains.",
           "title": "Sustained Vowel",
           "type": "boolean"
+        },
+        "tempo_bpm": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Track tempo in beats per minute persisted from structured audio analysis so lip-sync motion prompts match rhythmic energy without reloading analysis.",
+          "title": "Tempo Bpm"
         }
       },
       "title": "VocalDynamics",

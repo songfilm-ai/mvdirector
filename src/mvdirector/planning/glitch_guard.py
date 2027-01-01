@@ -834,9 +834,9 @@ def _lint_motion_facts(shot: Shot) -> list[GlitchFinding]:
                     "garment fiddling) renders as jerky fist-pumping on short clips."
                 ),
                 rewrite_guidance=(
-                    "Rewrite motion_prompt as composed stillness: hands relaxed and out of frame, "
-                    "emotion carried by the face and breath, with at most one deliberate accent "
-                    "gesture."
+                    "Rewrite motion_prompt with grounded, open-eyed upper-body rhythm and hands "
+                    "relaxed out of frame: carry emotion through facial phrasing, breath, and "
+                    "natural head poise rather than rigid stillness or repeated hand chops."
                 ),
             )
         )

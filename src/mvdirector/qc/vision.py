@@ -2219,6 +2219,14 @@ def _build_shot_dynamic_spec(
                         "clothing strictly against the Wardrobe state description for this shot."
                     )
         visible = manifest.visible_characters(shot)
+        is_ots_shot = (
+            bool(shot.ots_shoulder)
+            or eff_compiled.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER
+            or any(
+                tok in (shot.camera_angle or "").casefold()
+                for tok in ("over-the-shoulder", "over the shoulder", "over_the_shoulder")
+            )
+        )
         if len(visible) >= 2 and not hands_detail:
             from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
 
@@ -2250,14 +2258,35 @@ def _build_shot_dynamic_spec(
                     "named performer is missing, duplicated/cloned onto two bodies, or replaced "
                     "by an unrequested extra person."
                 )
-        is_ots_shot = (
-            bool(shot.ots_shoulder)
-            or eff_compiled.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER
-            or any(
-                tok in (shot.camera_angle or "").casefold()
-                for tok in ("over-the-shoulder", "over the shoulder", "over_the_shoulder")
-            )
-        )
+        elif (
+            len(visible) == 1
+            and shot.type.shows_singer
+            and not hands_detail
+            and not is_ots_shot
+            and eff_compiled.expected_extra_faces is not True
+            and not (shot.spec is not None and shot.spec.background_crowd_receding)
+        ):
+            from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
+
+            if not _BACKGROUND_CROWD_RE.search(active_still):
+                solo_id, solo_char, _ = visible[0]
+                solo_name = solo_char.name or solo_id or "performer"
+                if approved_frame1_video:
+                    lines.append(
+                        f"Temporal solo parity (frames 2 -> N only): keep ONLY {solo_name} in "
+                        "frame — HARD-FAIL spec_match <= 0.35 and artifact_free <= 0.40 "
+                        "(defect_tags: ['subject_count']) if a blurred foreground head, extra "
+                        f"partial shoulder/figure, or cloned copy of {solo_name} newly appears "
+                        "after Frame 1."
+                    )
+                else:
+                    lines.append(
+                        f"Solo cast parity: ONLY 1 performer ({solo_name}) should appear in "
+                        "frame — HARD-FAIL spec_match <= 0.35 and artifact_free <= 0.40 "
+                        "(defect_tags: ['subject_count']) if any unrequested blurred foreground "
+                        f"head, partial extra shoulder, or duplicated/cloned background figure "
+                        f"of {solo_name} appears."
+                    )
         if is_ots_shot and not hands_detail and not approved_frame1_video and visible:
             if len(visible) >= 2:
                 active_singers = (

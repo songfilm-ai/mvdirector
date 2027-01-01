@@ -46,6 +46,7 @@ from mvdirector.models import (
     StrictModel,
     VocalDynamics,
     allows_receding_rear_crowd,
+    ascii_fold,
     bound_prose,
     current_motion_facts,
     effective_vocal_effort_tier,
@@ -1454,6 +1455,121 @@ def _clean_character_name(raw: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _plain_alnum_tokens(text: str) -> tuple[str, ...]:
+    folded = ascii_fold(text.replace("'s", " ").replace("\u2019s", " ")).casefold()
+    return tuple("".join(ch if ch.isalnum() else " " for ch in folded).split())
+
+
+def _contains_token_seq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    n = len(needle)
+    if n == 0 or n > len(haystack):
+        return False
+    return any(haystack[i : i + n] == needle for i in range(len(haystack) - n + 1))
+
+
+def _strip_uncast_close_up_characters(
+    still_text: str,
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    framing: Framing,
+    camera_angle: CameraAnglePreset,
+    spec: ShotSpec | None,
+) -> str:
+    """Drop clauses naming uncast ``manifest.characters`` on solo ``close_up`` stills.
+
+    Uses only declared roster names and role aliases (zero regexes or English crowd-noun lists).
+    Skips multi-character shots, OTS framing, and shots opting into ``expected_extra_faces`` or
+    ``background_crowd_receding``.
+    """
+    if (
+        not still_text
+        or not shot.type.shows_singer
+        or framing is not Framing.CLOSE_UP
+        or len(manifest.characters) < 2
+        or shot.ots_shoulder
+        or camera_angle is CameraAnglePreset.OVER_THE_SHOULDER
+        or (
+            spec is not None
+            and (spec.expected_extra_faces is True or spec.background_crowd_receding)
+        )
+    ):
+        return still_text
+    visible = manifest.visible_characters(shot)
+    if len(visible) != 1 or not visible[0][0]:
+        return still_text
+    active_cid, active_char, _ = visible[0]
+    active_phrases: list[tuple[str, ...]] = []
+    active_tokens: set[str] = set()
+    for raw in (active_char.name, active_cid, *active_char.role_aliases):
+        toks = _plain_alnum_tokens(raw or "")
+        if toks:
+            active_phrases.append(toks)
+            active_tokens.update(toks)
+            if len(toks) >= 2 and len(toks[0]) >= 3:
+                active_phrases.append((toks[0],))
+
+    uncast_phrases: list[tuple[str, ...]] = []
+    for cid, char in manifest.characters.items():
+        if cid == active_cid:
+            continue
+        name_toks = _plain_alnum_tokens(char.name or "")
+        if name_toks and not all(t in active_tokens for t in name_toks):
+            uncast_phrases.append(name_toks)
+            if len(name_toks) >= 2 and len(name_toks[0]) >= 3 and name_toks[0] not in active_tokens:
+                uncast_phrases.append((name_toks[0],))
+        for alias in char.role_aliases:
+            alias_toks = _plain_alnum_tokens(alias)
+            if alias_toks and not all(t in active_tokens for t in alias_toks):
+                uncast_phrases.append(alias_toks)
+    if not uncast_phrases:
+        return still_text
+
+    def _has_uncast_only(fragment: str) -> bool:
+        toks = _plain_alnum_tokens(fragment)
+        if not toks:
+            return False
+        if not any(_contains_token_seq(toks, p) for p in uncast_phrases):
+            return False
+        return not any(_contains_token_seq(toks, p) for p in active_phrases)
+
+    raw_sentences: list[tuple[str, str]] = []
+    buf: list[str] = []
+    for idx, ch in enumerate(still_text):
+        buf.append(ch)
+        if ch in ".!?" and (idx + 1 == len(still_text) or still_text[idx + 1].isspace()):
+            raw_sentences.append(("".join(buf[:-1]).strip(), ch))
+            buf = []
+    tail = "".join(buf).strip()
+    if tail:
+        raw_sentences.append((tail, ""))
+
+    kept_sentences: list[str] = []
+    changed = False
+    for body, punct in raw_sentences:
+        if not body:
+            continue
+        if _has_uncast_only(body):
+            changed = True
+            continue
+        clauses = [c.strip() for c in body.replace(";", ",").split(",") if c.strip()]
+        kept_clauses = [c for c in clauses if not _has_uncast_only(c)]
+        if len(kept_clauses) != len(clauses):
+            changed = True
+            if not kept_clauses:
+                continue
+            rebuilt = ", ".join(kept_clauses).strip(" ,;:")
+            if rebuilt and body[0].isupper() and rebuilt[0].islower():
+                rebuilt = rebuilt[0].upper() + rebuilt[1:]
+            kept_sentences.append(f"{rebuilt}{punct}" if punct else rebuilt)
+        else:
+            kept_sentences.append(f"{body}{punct}" if punct else body)
+
+    if not changed or not kept_sentences:
+        return still_text
+    return " ".join(kept_sentences).strip()
+
+
 def _resolve_characters(
     manifest: Manifest,
     shot: Shot,
@@ -2189,6 +2305,14 @@ def resolve_shot_intent(
         framing=framing,
         pin_character_details=ctx.pin_character_details,
         hands_in_frame=hands_in_frame,
+    )
+    still_base = _strip_uncast_close_up_characters(
+        still_base,
+        manifest,
+        shot,
+        framing=framing,
+        camera_angle=camera_angle,
+        spec=spec,
     )
     drop_plate = bool(eff_override.drop_plate) if eff_override is not None else False
     plate_angle = (

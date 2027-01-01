@@ -3565,11 +3565,20 @@ class VocalDynamics(StrictModel):
             "True when this shot overlaps a sustained held vocal note in Analysis.vocal_sustains."
         ),
     )
+    tempo_bpm: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Track tempo in beats per minute persisted from structured audio analysis so lip-sync "
+            "motion prompts match rhythmic energy without reloading analysis."
+        ),
+    )
 
-    @field_validator("intensity", "pre_onset_silence_seconds", mode="before")
+    @field_validator("intensity", "pre_onset_silence_seconds", "tempo_bpm", mode="before")
     @classmethod
     def _no_bool_intensity(cls, value: Any, info: ValidationInfo) -> Any:
-        if value is None and info.field_name == "pre_onset_silence_seconds":
+        if value is None and info.field_name in ("pre_onset_silence_seconds", "tempo_bpm"):
             return None
         return _reject_bool_number(value, info)
 

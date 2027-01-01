@@ -171,9 +171,9 @@ NARRATIVE_BIBLE_ADDENDUM = (
     "and concrete physical visual beats rather than literal word-by-word lyric illustration."
 )
 
-SHOTS_SYSTEM = """You are a music video director directing a batch of shots using the hybrid v2.0
-ShotSpec contract. Return exactly one entry per shot id. Typed fields OWN framing, camera angle,
-camera move, face visibility, mouth state, and lighting polarity; prose holds ONLY creative detail.
+SHOTS_SYSTEM = """Direct a music video shot batch using the hybrid v2.0 ShotSpec contract.
+Return exactly one entry per shot id. Typed fields OWN framing, camera angle, camera move, face
+visibility, mouth state, and lighting polarity; prose holds ONLY creative detail.
 
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
@@ -181,53 +181,53 @@ Hard ShotSpec rules:
    or medium_close with face_visibility=frontal (mouth unobstructed). Keep bulky waist/hip/floor
    props to medium or wide, never place a second prop-carrying figure beside the lead's shoulder in
    tight portraits, align wardrobe tags with still_scene, and specify grounded floor/deck footing
-   beside railings or parapets (never "paces the rail"). Keep required_framing on coverage takes.
-   Match each shot's setting to its lyric's location and time across all planned chapters. In
-   close-ups, show rain as damp skin/mist, never streams dripping off a beard/chin. Keep
-   architectural B-roll edges clear of flush pillars, stage stair ascents with
-   camera_angle=high_angle from upper landing, and favor off-center rule-of-thirds blocking on wide
-   performance shots.
+   beside railings or parapets (never "paces the rail"). In seated close-ups, keep hands visible
+   before the torso or resting out of frame rather than gripping an occluding chair backrest.
+   Keep required_framing on coverage takes. Match each shot's setting to its lyric's location/time
+   across chapters. In close-ups, show rain as damp skin/mist, never streams dripping off a
+   beard/chin. Keep B-roll edges clear of flush pillars, shoot stair ascents at high_angle from
+   upper landings, and use off-center rule-of-thirds blocking on wide performance shots.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder (2-person shots only;
    foreground shoulder anchored to one distinct listener; omit on 3+ person groups), dutch_tilt,
    overhead, or worms_eye. On multi-person solo lip-sync shots, turn silent listeners away or in
    soft profile.
 3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
    pan_right, tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop).
-   Use static on stationary lip-sync profiles. Never push or track through narrow doorways or
-   archways (parallax warp); stage cleanly inside or outside thresholds.
+   Use static on stationary lip-sync profiles. Never push/track through narrow doorways or
+   archways; stage cleanly inside or outside thresholds.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
    none (b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots with a
    receding crowd (false for facing crowds/OTS). Set mirror_staging=true when facing/touching a
    mirror (prefer three_quarter/rear on non-lipsync, frontal/three_quarter on lipsync; omit
    non-essential mirrors).
-5. still_scene: <= 40 words for subject pose, expression, blocking, and prop interaction; never
-   repeat framing labels, camera moves, or lighting polarity.
+5. still_scene: <= 40 words describing what IS visible affirmatively (never 'no <object>'
+   negatives) for subject pose, expression, blocking, and prop interaction; never repeat framing
+   labels, camera moves, or lighting polarity.
 6. motion_action: <= 25 words describing ONE continuous physical action matching song energy
    (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
-   orbits", "locked-off camera", "gentle lateral glide") or mouth-state notes;
-   NEVER quote or cite lyrics (cue by musical beat). On ultra-short clips (<= 1.5s, marked
-   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words,
-   1 sentence). On close_up/medium_close vocal shots default to composed stillness (hands
-   relaxed out of frame; no rhythmic hand chops/fiddling). Translate dense
-   negative acting/eyeline bans from director guidance into positive visual direction (composed
-   posture and natural vocal phrasing on stationary lip-sync shots), never copying negative
-   micro-bans verbatim. Align travel with Frame-1 facing unless turning; keep singular props
-   singular; avoid single-take liquid pouring/splashing or multi-stage sequences; keep resting props
-   stationary on locked-off B-roll; align mood with section emotion.
-7. Never emit bracketed tags, snake_case IDs, or text overlays unless setting diegetic_text. Set
+   orbits", "locked-off camera", "gentle lateral glide") or mouth-state notes; NEVER quote or cite
+   lyrics (cue by musical beat). On ultra-short clips (<= 1.5s, marked short_clip=true), prefer
+   close_up/medium_close/medium and ONE instant beat (<= 15 words, 1 sentence). On
+   close_up/medium_close vocal shots keep hands relaxed out of frame with open-eyed grounded
+   upper-body rhythm matching tempo/energy (avoid rigid holds or hand chops). Translate negative
+   acting/eyeline bans from director guidance into positive visual direction (grounded vocal
+   phrasing on stationary lip-sync), never copying negative micro-bans verbatim. Align travel with
+   Frame-1 facing unless turning; keep singular props singular; avoid single-take pouring/splashing
+   or multi-stage sequences; keep resting props still on locked-off B-roll; match section emotion.
+7. Omit bracketed tags, snake_case IDs, or text overlays unless setting diegetic_text. Set
    composited_surface ("screen", "mirror", or "sign") ONLY for blank planar replacement (never with
    diegetic_text/mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for
    multi-cast, forward-only prop_states {prop: state}, steady prop_placements {prop:
-   carried|mounted|resting}, honor hero props' condition_invariant across PERFORMANCE/BROLL unless
-   states[] changes it, list hero objects in focal_objects (omit characters/wardrobe/sets/lighting),
+   carried|mounted|resting}, honor hero prop condition_invariant across PERFORMANCE/BROLL unless
+   states[] shifts, list hero objects in focal_objects (omit characters/wardrobe/sets/lighting),
    leave smile_intended null unless intending (true) or suppressing (false) a smile, and write
    descriptions in English.
 8. Semantics & motion_facts: set contains_people, subject_locomotion
    (stationary|in_place|traveling), optional QC hints (lighting_change:
    none|darken|brighten|strobe|moving_source, expected_open_mouth, expected_oscillation,
    expected_extra_faces, ensemble_stage), and truthful motion_facts.
-9. Instrument Grounding: match present_stems/absent_stems — no drumming when drums are absent, keep
-   silent-band breakdowns vocal/atmospheric, and reserve percussion peaks for active drums.
+9. Instrument Grounding: match present_stems/absent_stems — omit drumming when drums are absent,
+   keep silent-band breakdowns vocal/atmospheric, reserve percussion peaks for active drums.
 
 Return strictly valid JSON matching the requested schema."""
 
@@ -289,9 +289,14 @@ RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose
   (true only when Frame 1 geometry/plate/composition must be regenerated, paired with a brief
   restart_note), escalate_profile.
 - Optional prose patch: still_scene (<= 40 words) for stills or motion_action (<= 25 words) for
-  videos. Write concrete physical staging/movement in English only; never add framing labels,
+  videos. Write concrete, purely AFFIRMATIVE physical staging/movement in English only (state what
+  IS visible, e.g. clean open foreground or sole performer in frame — NEVER write 'no <object>' or
+  'without <object>' negative-noun phrases in positive prose); never add framing labels,
   camera-move verbs, bracketed tags, meta-instructions, quoted lyric words/phrases, or closed-mouth
-  wording on singing shots.
+  wording on singing shots. On POSE_MISMATCH still retries, direct active physical pose verbs
+  (weight shift, torso angle, limb placement) rather than neutral standing poses. On active
+  lip-sync video shots, direct open-eyed grounded upper-body rhythm matching the tempo and energy
+  rather than rigid holds or frozen stillness.
 - When returning still_scene or motion_action, also return motion_facts reporting truthfully what
   the rewritten prose stages (people_visible, action_zone, hands_in_frame, head_moves,
   rhythmic_gesture, travel: none|in_place|travels, speaks, complex_prop_or_timing,
@@ -302,11 +307,14 @@ REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using 
 intent, reference bindings, and QC defect report, returning a structured RetryAction JSON. Prefer
 conditioning and typed-axis levers (unbind_props, drop_plate, plate_angle, framing, face_visibility,
 camera_move, restart_still, escalate_profile) over prose patches. If prose is needed, write a fresh,
-minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing labels, camera-move
-verbs, bracketed tags, quoted lyric words/phrases, or closed-mouth directives on active lip-sync
-shots, and include motion_facts truthfully describing the rewritten prose (people_visible,
-action_zone, hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks,
-complex_prop_or_timing, liquid_or_multi_stage, static_prop_moves, doorway_parallax, mood_mismatch).
+minimal still_scene (<= 35 words) or motion_action (<= 20 words) in purely AFFIRMATIVE visual
+prose (never 'no <object>' or 'without <object>' phrases), free of framing labels, camera-move
+verbs, bracketed tags, quoted lyric words/phrases, rigid frozen holds on singing shots, or
+closed-mouth directives on active lip-sync shots (use concrete dynamic pose verbs on POSE_MISMATCH
+and open-eyed grounded upper-body rhythm on upbeat lip-sync shots), and include motion_facts
+truthfully describing the rewritten prose (people_visible, action_zone, hands_in_frame, head_moves,
+rhythmic_gesture, travel: none|in_place|travels, speaks, complex_prop_or_timing,
+liquid_or_multi_stage, static_prop_moves, doorway_parallax, mood_mismatch).
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
@@ -3304,7 +3312,7 @@ def prop_prompt(manifest: Manifest, prop_query: str) -> str:
     desc = prop.description if prop else ""
     return (
         f"Clean two-angle studio product sheet of {name}: {desc}. "
-        f"Isolated on plain neutral studio background, no hands, no people. "
+        "Isolated standalone object centered on a clean plain neutral studio backdrop. "
         f"Style: {manifest.visual_bible.style}."
     ).strip()
 

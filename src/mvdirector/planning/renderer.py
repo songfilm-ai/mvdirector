@@ -1920,16 +1920,18 @@ def _render_character_clause_detailed(
             )
         elif face_hidden:
             prefix = (
-                f"Exactly {len(resolved.characters)} distinct performers ({names_str}, no extras): "
+                f"Exactly {len(resolved.characters)} distinct performers "
+                f"({names_str}, sole figures in frame): "
                 if names_str
-                else f"Exactly {len(resolved.characters)} distinct performers (no extras): "
+                else f"Exactly {len(resolved.characters)} distinct performers "
+                "(sole figures in frame): "
             )
         else:
             prefix = (
                 f"Exactly {len(resolved.characters)} performers "
-                f"({names_str}, no duplicates/extras): "
+                f"({names_str}, sole figures in frame): "
                 if names_str
-                else (f"Exactly {len(resolved.characters)} performers (no duplicates/extras): ")
+                else f"Exactly {len(resolved.characters)} performers (sole figures in frame): "
             )
         return prefix + joined, any_inv_compacted
     return joined, any_inv_compacted
@@ -1962,7 +1964,7 @@ CLOSE_UP_BACKGROUND_CUE = "background softly out of focus behind the subject"
 # One weather/wetness state per set, worded the same on wide shots and close-ups so a rainy wide
 # never cuts to a dry-haired close-up. ``people`` adds what the weather does to the performer.
 _WEATHER_TEXT: dict[SetWeather, tuple[str, str]] = {
-    SetWeather.DRY: ("dry weather, no rain or wet surfaces", ""),
+    SetWeather.DRY: ("dry weather with crisp dry surfaces", ""),
     SetWeather.POST_RAIN_WET: (
         "just after rain: wet reflective ground under an overcast sky, no falling rain",
         "hair and shoulders lightly damp",
@@ -2304,30 +2306,30 @@ def _should_align_receding_rear_crowd(resolved: ResolvedShotIntent) -> bool:
 def composited_surface_clause(
     surface: Literal["screen", "mirror", "sign"] | None, *, video: bool = False
 ) -> str:
-    """Keep a designated surface blank/neutral using purely visual, diegetic wording."""
+    """Keep a designated surface blank/neutral using purely affirmative visual wording."""
     if surface == "screen":
         return (
-            "Keep the display or screen surface cleanly blank and unlit (smooth dark neutral "
-            "glass with no text, UI, or graphics) throughout the shot."
+            "Keep the display or screen surface powered off, smoothly blank, and unlit "
+            "(uniform dark neutral glass) throughout the shot."
             if video
-            else "The visible monitor, phone, or display glass is powered off, cleanly blank, "
-            "and unlit (smooth dark neutral glass with no text, UI, or graphics)."
+            else "The visible monitor, phone, or display glass is powered off, smoothly blank, "
+            "and unlit (uniform dark neutral glass)."
         )
     if surface == "mirror":
         return (
-            "Keep the mirror glass smooth, clean, and blank with no painted figure or baked "
-            "reflection inside the frame throughout the shot."
+            "Keep the mirror glass smooth, clean, and blank as a uniform matte-dark empty "
+            "surface inside the frame throughout the shot."
             if video
-            else "The visible mirror glass is clean, smooth, and neutral dark glass with no "
-            "painted figure or visible reflection inside the frame."
+            else "The visible mirror glass is clean, smooth, plain neutral dark glass showing "
+            "a uniform matte-dark empty surface inside the frame."
         )
     if surface == "sign":
         return (
-            "Keep the sign or board surface cleanly blank and unmarked with no letters or "
-            "graphics appearing throughout the shot."
+            "Keep the sign or board surface cleanly blank and unmarked (plain solid empty "
+            "surface) throughout the shot."
             if video
             else "The visible sign, placard, or board surface is completely blank and unmarked "
-            "(plain empty background with no letters, symbols, or graphics)."
+            "(plain solid empty surface)."
         )
     return ""
 
@@ -3103,6 +3105,39 @@ def _render_vocal_effort_clause(resolved: ResolvedShotIntent) -> str:
     return "Active jaw phrasing, subtle brow lift, steady shoulder breath."
 
 
+def _render_vocal_rhythm_clause(resolved: ResolvedShotIntent) -> str:
+    """Grounded open-eyed upper-body rhythm cue driven strictly by structured tempo/energy/facts.
+
+    Uses ``VocalDynamics.tempo_bpm``, ``shot_intensity``, ``effective_vocal_effort_tier()``, and
+    typed ``MotionFacts`` (zero stillness-verb dictionaries or genre keyword lists) so upbeat or
+    rigidly held lip-sync shots stay alive without forcing bounce onto intimate ballads.
+    """
+    if (
+        resolved.shot_type is not ShotType.LIPSYNC
+        or resolved.mouth_state is not MouthStateMode.SINGING
+        or resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES
+    ):
+        return ""
+    vd = resolved.vocal_dynamics
+    tier = effective_vocal_effort_tier(vd, resolved.shot_intensity)
+    if tier == "intimate":
+        return ""
+    bpm = vd.tempo_bpm if vd is not None else None
+    is_upbeat_rhythmic = bpm is not None and (
+        (bpm >= 105.0 and resolved.shot_intensity >= 0.45)
+        or (bpm >= 118.0 and resolved.shot_intensity >= 0.35)
+    )
+    if is_upbeat_rhythmic:
+        return (
+            "Eyes open and engaged with grounded, beat-locked upper-body rhythm and natural "
+            "head phrasing."
+        )
+    facts = resolved.motion_facts
+    if facts is not None and facts.head_moves is False and facts.travel == "none":
+        return "Eyes open with natural breath phrasing and living upper-body poise."
+    return ""
+
+
 def render_motion_prompt_detailed(
     resolved: ResolvedShotIntent,
     *,
@@ -3159,6 +3194,9 @@ def render_motion_prompt_detailed(
         effort_cue = _render_vocal_effort_clause(resolved)
         if effort_cue:
             clauses.append(BudgetClause(text=effort_cue, tier="action", label="vocal_effort"))
+        rhythm_cue = _render_vocal_rhythm_clause(resolved)
+        if rhythm_cue:
+            clauses.append(BudgetClause(text=rhythm_cue, tier="action", label="vocal_rhythm"))
         if resolved.lyrics and (
             has_audio_video
             or include_lyrics
