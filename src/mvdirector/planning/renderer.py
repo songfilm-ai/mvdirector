@@ -1108,6 +1108,7 @@ def _render_character_clause(
     resolved: ResolvedShotIntent,
     *,
     scene_text: str = "",
+    fallback_wardrobe: bool = False,
 ) -> str:
     if not resolved.characters or resolved.identity_anchor_mode is IdentityAnchorMode.NONE:
         return ""
@@ -1117,6 +1118,7 @@ def _render_character_clause(
     )
     is_silhouette = resolved.face_visibility is FaceVisibilityMode.SILHOUETTE
     max_app_words = 14 if len(resolved.characters) == 1 else 12
+    max_wardrobe_words = 20 if len(resolved.characters) == 1 else 16
     segments: list[str] = []
     display_names: list[str] = []
     for char in resolved.characters:
@@ -1159,15 +1161,20 @@ def _render_character_clause(
             short_app = (
                 _condense_appearance_anchor(clean_app, max_words=max_app_words) if clean_app else ""
             )
-            if short_app and clean_wardrobe:
+            short_wardrobe = (
+                _condense_appearance_anchor(clean_wardrobe, max_words=max_wardrobe_words)
+                if (clean_wardrobe and not fallback_wardrobe)
+                else clean_wardrobe
+            )
+            if short_app and short_wardrobe:
                 pieces.append(
-                    f"{label} ({short_app}), wearing {clean_wardrobe}"
+                    f"{label} ({short_app}), wearing {short_wardrobe}"
                     if label
-                    else f"{short_app}, wearing {clean_wardrobe}"
+                    else f"{short_app}, wearing {short_wardrobe}"
                 )
-            elif clean_wardrobe:
+            elif short_wardrobe:
                 pieces.append(
-                    f"{label} wearing {clean_wardrobe}" if label else f"wearing {clean_wardrobe}"
+                    f"{label} wearing {short_wardrobe}" if label else f"wearing {short_wardrobe}"
                 )
             elif short_app:
                 pieces.append(f"{label}: {short_app}" if label else short_app)
@@ -1674,7 +1681,9 @@ def render_still_prompt_with_report(
         framing_clause = f"{framing_clause}, uninhabited empty scene with no people"
 
     # 3. Character, props, setting, lighting, style/palette, references, diegetic, suffix, cue.
-    character_clause = _render_character_clause(resolved, scene_text=scene_text)
+    character_clause = _render_character_clause(
+        resolved, scene_text=scene_text, fallback_wardrobe=fallback_wardrobe
+    )
     props_unbound_on_closeup = (
         resolved.framing is Framing.CLOSE_UP
         and resolved.shot_type.shows_singer

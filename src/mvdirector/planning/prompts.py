@@ -817,6 +817,24 @@ def resolve_motion_intent(
     )
 
 
+def _has_character_ref(bound_references: Sequence[str] | None) -> bool:
+    """True when ``bound_references`` contains at least one character identity reference role."""
+    if not bound_references:
+        return False
+    return any(
+        role.startswith(
+            (
+                "reference_image",
+                "reference_face",
+                "reference_profile",
+                "reference_three_quarter",
+                "reference_video",
+            )
+        )
+        for role in bound_references
+    )
+
+
 def compose_still_clauses(
     manifest: Manifest,
     shot: Shot,
@@ -842,7 +860,7 @@ def compose_still_clauses(
         dialect=dialect,
         plate_attached=plate_attached,
         props_attached=props_attached,
-        reference_attached=bool(bound_references),
+        reference_attached=_has_character_ref(bound_references),
         pin_character_details=pin_character_details,
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
@@ -938,7 +956,7 @@ def compose_still_prompt_with_intent(
         dialect=dialect,
         plate_attached=plate_attached,
         props_attached=props_attached,
-        reference_attached=bool(eff_refs),
+        reference_attached=_has_character_ref(eff_refs),
         pin_character_details=pin_character_details,
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
@@ -1045,7 +1063,7 @@ def compose_motion_clauses(
     ctx = ResolveContext(
         capabilities=eff_caps,
         dialect=dialect,
-        reference_attached=bool(bound_references),
+        reference_attached=_has_character_ref(bound_references),
         pin_character_details=pin_character_details,
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
@@ -1136,7 +1154,7 @@ def compose_motion_prompt_with_intent(
     ctx = ResolveContext(
         capabilities=eff_caps,
         dialect=dialect,
-        reference_attached=bool(eff_refs),
+        reference_attached=_has_character_ref(eff_refs),
         pin_character_details=pin_character_details,
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
@@ -1225,7 +1243,7 @@ def compose_end_frame_prompt(
     ctx = ResolveContext(
         capabilities=capabilities,
         dialect=dialect,
-        reference_attached=bool(bound_references),
+        reference_attached=_has_character_ref(bound_references),
     )
     resolved = resolve_shot_intent(
         manifest,
@@ -1261,7 +1279,7 @@ def compile_shot_prompts(
     """Unified single-call entrypoint returning ``(resolved, still_prompt, motion_prompt)``."""
     ctx = context or ResolveContext(
         dialect=dialect,
-        reference_attached=bool(bound_references),
+        reference_attached=_has_character_ref(bound_references),
     )
     still_resolved = resolve_shot_intent(
         manifest,
@@ -3122,7 +3140,7 @@ def draft_grid_prompt(
             manifest,
             shot,
             context=ResolveContext(
-                reference_attached=bool(bound_references),
+                reference_attached=_has_character_ref(bound_references),
                 pin_character_details=pin_character_details,
             ),
         )
