@@ -23,7 +23,7 @@ Requires Python 3.11+ and `ffmpeg`. Installing the `mvdirector` package provides
 ```bash
 brew install ffmpeg                                         # or: sudo apt-get install ffmpeg
 python3 -m venv .venv && source .venv/bin/activate
-pip install -c constraints.txt -e ".[qc,align,ui,dev]"      # add "anthropic" to use llm.provider: anthropic
+pip install -c constraints.txt -e ".[qc,align,ui,dev]"      # drop "dev" for user installs (add "anthropic" if using llm.provider: anthropic without dev)
 ollama pull gemma3:12b                                      # default local LLM; or use any Ollama/OpenAI-compatible/cloud model
 export COMFY_URL=http://127.0.0.1:8188                      # local, home LAN/Tailscale, or remote cloud HTTPS URL
 ```
@@ -34,7 +34,7 @@ export COMFY_URL=http://127.0.0.1:8188                      # local, home LAN/Ta
 winget install Python.Python.3.12 Gyan.FFmpeg               # restart terminal after installing
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1                                # if blocked, run: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
-pip install -c constraints.txt -e ".[qc,align,ui,dev]"      # add "anthropic" to use llm.provider: anthropic
+pip install -c constraints.txt -e ".[qc,align,ui,dev]"      # drop "dev" for user installs (add "anthropic" if using llm.provider: anthropic without dev)
 ollama pull gemma3:12b                                      # default local LLM; or use any Ollama/OpenAI-compatible/cloud model
 $env:COMFY_URL = "http://127.0.0.1:8188"                    # local, home LAN/Tailscale, or remote cloud HTTPS URL
 ```
@@ -53,7 +53,8 @@ The extras let you install only what you use; by default `qc.on_missing_dependen
 | `stem-sep` | `audio-separator[cpu]` + `audioread` for BS-RoFormer / HTDemucs fallback stem sub-splitting | Uses Demucs (`stems`) or user-supplied stems. |
 | `prosody-gpl` | Optional GPLv3 Praat prosody / clinical vocal phonation metrics (`praat-parselmouth`: HNR, jitter, shimmer) | Skips Praat phonation metrics; omitted from default permissive installs. |
 | `ui` | Streamlit review UI | Use `mvd status`, `mvd approve`, `mvd reject`. |
-| `insightface` | InsightFace `buffalo_l` face-embedding similarity (`qc.face_backend: insightface`) | Identity is checked by the multimodal LLM (`vision_character`) against the reference sheet. |
+| `dev` | Test & lint tooling (`pytest`, `pytest-xdist`, `ruff`, `mypy`) plus `anthropic` for provider tests | Not needed for production CLI runs; omit for minimal installs. |
+| `insightface` | InsightFace `buffalo_l` face-embedding similarity (`qc.face_backend: insightface`) | Identity is checked by the multimodal LLM (`vision_character` / `vision_identity`) against the reference sheet. |
 
 **Commercial and monetized use (YouTube, client work):** By default (`qc.face_backend: mediapipe`), every library and model bundled or downloaded by the `qc`, `align` and `ui` extras is permissively licensed for commercial use (Apache-2.0 / MIT / BSD), and singer identity is verified by `vision_character` using your reference sheet. Do **not** enable the optional `insightface` extra (`qc.face_backend: insightface`) on commercial or monetized projects, as InsightFace's pretrained `buffalo_l` weights are licensed for non-commercial research only.
 
@@ -102,10 +103,11 @@ docker compose run --rm mvd validate -p /workspace/projects/my-song
 
 ## Choosing the Language Model
 
-By default, one top-level `llm:` model handles every LLM task: writing a Suno brief (`mvd brief`), planning the visual bible and shots (`mvd plan`), planning 3D blocking previz (`mvd previz generate`), judging stills and clips (`VisionJudge`), and rewriting failed prompts. You can also **split LLMs by role** using optional `qc.llm` (for Vision QC), `planning.audio_llm` (for native MP3 audio listening), `planning.shots_llm` (for batched shot direction), and `retry.llm` (for retry prompt rewrites).
+By default, one top-level `llm:` model handles every LLM task: writing a lyrics & style brief (`mvd brief`), planning the visual bible and shots (`mvd plan`), planning 3D blocking previz (`mvd previz generate`), judging stills and clips (`VisionJudge`), and rewriting failed prompts. You can also **split LLMs by role** using optional `qc.llm` (for Vision QC), `planning.audio_llm` (for native MP3 audio listening), `planning.shots_llm` (for batched shot direction), and `retry.llm` (for retry prompt rewrites).
 
 ```yaml
 llm:
+  enabled: true              # set false for rule-based planning without any LLM
   provider: ollama           # ollama (local) | anthropic | openai | gemini | openai_compatible
   model: gemma3:12b          # any model name your provider offers; required for every
                              #   provider except ollama
@@ -117,7 +119,7 @@ llm:
   json_mode: auto            # auto | off | object | schema
   context_tokens: null       # ollama: context window to request (default 16384)
   stream: false              # openai / openai_compatible: stream the reply over SSE
-  max_retries: null          # optional cap on transient HTTP retries (default: 3 total attempts)
+  max_retries: null          # transport retries after transient errors (null = backend default: 3 total attempts; N runs 1+N attempts; 0 disables retries)
 ```
 
 ### Split-LLM Routing (Planner vs. Shots vs. Vision QC vs. Audio Listen vs. Retries)
@@ -151,7 +153,7 @@ qc:
 
 - When `qc.llm` is omitted, `VisionJudge` uses the top-level `llm`.
 - When `planning.audio_listen` is `auto` (default) and the main planner does not accept audio input (e.g. Anthropic or OpenAI), `mvd plan` runs a single native-MP3 listening call using `planning.audio_llm` (falling back to `qc.llm` if audio-capable) to capture meter, timbre, and vocal delivery before writing the Visual Bible. Set `planning.audio_listen: never` to skip it.
-- Backends automatically receive provider-agnostic prompt-cache hints (`cache_system` and cacheable content blocks for static Visual Bible & rules prefixes), per-call `max_tokens` ceilings (widened for structured Vision QC verdicts), reasoning-effort hints, and cross-shot JPEG image-block caching to reduce latency and token cost without model-specific configuration.
+- Backends receive provider-agnostic prompt-cache hints (`cache_system` unconditionally on Vision QC, audit, repair, and glitch-guard calls, and on batched shot direction when opt-in `planning.stable_batch_cache_prefix: true` is enabled), per-call `max_tokens` ceilings (widened for structured Vision QC verdicts), reasoning-effort hints, and cross-shot JPEG image-block caching to reduce latency and token cost without model-specific configuration.
 
 Set `llm.stream: true` when an `openai` or `openai_compatible` server sits behind a reverse proxy that drops idle connections (for example Cloudflare's 100-second HTTP 524 in front of RunPod vLLM): the reply then arrives in chunks that keep the connection alive. The whole reply is still bounded by `llm.timeout_seconds` and capped at 16 MiB, and a server that ignores `stream: true` and answers with plain JSON is handled too. Other providers ignore the setting.
 
@@ -202,9 +204,9 @@ llm: {provider: openai_compatible, base_url: "http://localhost:1234/v1", model: 
 - A reply cut off at `max_tokens`: an error that tells you to raise `llm.max_tokens` or lower `llm.shots_per_request`. It is not retried, since another try would be cut off the same way.
 - A shot batch the model cannot direct: those shots get rule-based direction and a warning, and planning continues. A failed visual bible stops planning, because everything depends on it.
 - **API keys & project-local `.env`:** Never put API keys in `project.yaml`. You can either export them in your shell (`export OPENAI_API_KEY=...`) or let interactive `mvd setup` save them into `<project>/.env` (created atomically with `0600` owner-only permissions and added to `<project>/.gitignore`). Project `.env` files are loaded per-project (without mutating `os.environ`), accept only standard LLM key names, `COMFY_*`, and safe `MVD_*` variables, and shell exports always take precedence over `.env`.
-- **Quota & billing limits vs. transient rate limits:** Temporary per-minute rate limits (`429`) and transient 5xx/connection errors make up to three attempts by default (two retries with `Retry-After` backoff; configurable via `llm.max_retries`). Hard account quota or billing exhaustion (such as `insufficient_quota`, `credit balance is too low`, `exceeded your current quota`, or HTTP `402`) fails immediately without wasted retries (`LLMQuotaError`) and counts toward the unavailable circuit breaker so long runs do not hammer an exhausted account.
+- **Quota & billing limits vs. transient rate limits:** Temporary per-minute rate limits (`429`) and transient 5xx/connection errors default to 3 total attempts (`1` initial request + `2` retries with `Retry-After` backoff when `llm.max_retries` is `null`; setting `llm.max_retries: N` runs `1 + N` total attempts and `0` disables retries). Hard account quota or billing exhaustion (such as `insufficient_quota`, `credit balance is too low`, `exceeded your current quota`, or HTTP `402`) fails immediately without wasted retries (`LLMQuotaError`) and counts toward the unavailable circuit breaker so long runs do not hammer an exhausted account.
 - **Missing credentials:** A missing API key stops the command at the start and names the environment variable to set.
-- **Before a generation run** the app sends the model one tiny request. If the server is unreachable, the key is rejected or the model does not exist, `mvd stills` and `mvd run` stop before any GPU time is spent, and say how to fix it or to set `llm.enabled: false`.
+- **Before a generation run** the app sends the model one tiny request (`ping_llm`). If the server is unreachable, the key is rejected or the model does not exist, `mvd stills`, `mvd videos`, `mvd run`, `mvd repair-still`, and `mvd regenerate-still` stop before any GPU time is spent, and say how to fix it or to set `llm.enabled: false`.
 - **During a run**, short provider spikes (`429` rate limits, `502`/`503`/`504` gateway or overload errors, timeouts) are retried up to `qc.vision_transient_retries` times (default `2`) inside each vision check with jittered backoff and never count toward turning vision checks off. If the model is unavailable three times in a row for a lasting reason (unreachable, connection refused, key rejected, model not found, or quota/billing exhausted), the vision checks turn off for the rest of the run with one warning. An invalid reply from a working model never counts toward that: the next request may be fine.
 - **Unverified shots never pass silently.** Whenever the vision model could not check an asset, `vision_spec` is recorded as a hard failure with detail `vision unverified: <reason>` (and `metrics.vision_unverified: 1.0`), not as skipped. These failures never trigger in-place still repairs, prompt rewrites, profile escalations or model-limit stops. Once vision checks are off for the run, an asset whose only hard failure is `vision unverified` goes straight to review (`exhausted_reason: vision_unverified`) instead of spending more generations it could never pass. Generate those shots again once the model is fixed. Only `qc.vision_enabled: false` and a model that does not accept images record the vision checks as skipped.
 - A server that rejects `response_format` is asked again without it, once, and the app remembers.

@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from pathlib import Path
 
 import tomllib
 
+from mvdirector.comfy.provider import ShotAwareComfyProvider
 from mvdirector.comfy.workflow import WorkflowBindings
 from mvdirector.config import ProjectConfig
 from mvdirector.mcp.jobs import JobManager
@@ -234,3 +236,50 @@ def test_engineering_guide_key_defaults_match_code() -> None:
     ):
         assert field in security_text, f"{field} missing from SECURITY.md"
         assert field in template_yaml, f"{field} missing from templates/project.yaml"
+
+
+def test_setup_docs_match_llm_max_retries_and_dev_extra() -> None:
+    cfg = ProjectConfig()
+    assert cfg.llm.max_retries is None
+    setup_doc = (ROOT / "docs/setup.md").read_text(encoding="utf-8")
+    assert "max_retries: null" in setup_doc
+    assert "max_retries: 3" not in setup_doc
+
+    project_meta = _pyproject()["project"]
+    assert isinstance(project_meta, dict)
+    optional_deps = project_meta.get("optional-dependencies", {})
+    assert isinstance(optional_deps, dict)
+    dev_deps = optional_deps.get("dev", [])
+    assert isinstance(dev_deps, list)
+    dev_has_pip_audit = any("pip-audit" in str(dep) for dep in dev_deps)
+    dev_row_match = re.search(r"^\|\s*`dev`\s*\|[^\n]+$", setup_doc, re.MULTILINE)
+    assert dev_row_match is not None, "dev extra row missing from docs/setup.md"
+    assert ("pip-audit" in dev_row_match.group(0)) is dev_has_pip_audit
+
+
+def test_library_doc_matches_shot_aware_comfy_provider_signature() -> None:
+    sig = inspect.signature(ShotAwareComfyProvider.lease_for_shot)
+    shot_id_param = sig.parameters["shot_id"]
+    assert shot_id_param.kind is inspect.Parameter.KEYWORD_ONLY
+
+    lib_doc = (ROOT / "docs/library.md").read_text(encoding="utf-8")
+    assert "lease_for_shot(project, *, shot_id" in lib_doc
+    assert "lease_for_shot(project, shot" not in lib_doc
+
+
+def test_local_quickstart_cloud_setup_examples_pass_llm_provider() -> None:
+    quickstart_doc = (ROOT / "docs/local-quickstart.md").read_text(encoding="utf-8")
+    joined = re.sub(r"\\\n\s*", " ", quickstart_doc)
+
+    assert "## Track B: Cloud Mode" in joined
+    track_b = joined.split("## Track B: Cloud Mode", 1)[1].split("## Step 3:", 1)[0]
+    check_only_cmds = re.findall(r"mvd setup[^\n]*--check-only[^\n]*", track_b)
+    assert check_only_cmds, "Expected Cloud Mode mvd setup --check-only example in Track B"
+    for cmd in check_only_cmds:
+        assert "--llm-provider" in cmd, f"Cloud Mode --check-only missing --llm-provider: {cmd}"
+
+    cloud_non_interactive = re.search(
+        r"# Cloud Mode[^\n]*\n(mvd setup[^\n]*--non-interactive[^\n]*)", joined
+    )
+    assert cloud_non_interactive is not None, "Expected Cloud Mode --non-interactive example"
+    assert "--llm-provider" in cloud_non_interactive.group(1)

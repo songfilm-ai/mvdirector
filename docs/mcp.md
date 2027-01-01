@@ -48,7 +48,7 @@ Point your MCP client at `http://<gpu-host>:8765/mcp` with header `Authorization
 
 1. **Loopback by default:** `--http` binds to `127.0.0.1:8765` unless `--host` is explicitly changed.
 2. **Mandatory auth on non-loopback binds:** Binding to a non-loopback address (`0.0.0.0`, LAN IP) refuses to start without `--token` / `MVD_MCP_TOKEN` (unless `--allow-unauthenticated` is explicitly passed for a trusted private network). Tokens are verified with constant-time `hmac.compare_digest`.
-3. **Workspace containment:** In `--http` mode, all `project_dir` and file path arguments (`image`, `video`, `output`, `audio`, `tracklist`, `labels`, `style_ref`) are strictly confined to `--workspace` (or `--project`, or the current working directory if neither is passed). `..` traversal and symlink escapes are rejected.
+3. **Workspace containment:** In `--http` mode, all `project_dir`, `directory`, and file path arguments (`image`, `video`, `output`, `audio`, `tracklist`, `labels`, `style_ref`, `mask`, `markup`) are strictly confined to `--workspace` (or `--project`, or the current working directory if neither is passed). `..` traversal and symlink escapes are rejected.
 4. **DNS rebinding & CSRF guards:** Loopback binds reject non-loopback `Host` headers, and non-loopback `Origin` headers are rejected with `403 Forbidden`. Request bodies are capped at 1 MiB.
 
 ## Async Background Jobs
