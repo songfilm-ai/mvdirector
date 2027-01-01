@@ -134,6 +134,7 @@ from mvdirector.planning.planner import (
     direct_manifest_shots,
 )
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
+from mvdirector.planning.resolver import is_manifest_realistic_style, is_realistic_visual_style
 from mvdirector.planning.telemetry import PromptEventSink
 from mvdirector.post import (
     PostAssembleCallable,
@@ -231,6 +232,8 @@ __all__ = [
     "generate_reference_videos",
     "init_project",
     "inspect_environment",
+    "is_manifest_realistic_style",
+    "is_realistic_visual_style",
     "lint_assets",
     "list_bundled_profiles",
     "ProfileFilterHook",

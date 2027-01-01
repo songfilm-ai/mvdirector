@@ -2265,6 +2265,14 @@ class ShotSpec(StrictModel):
             "vision QC checks reflection physics."
         ),
     )
+    framing_device: bool = Field(
+        default=False,
+        description=(
+            "Typed flag marking an intentional in-frame framing device or decorative matte/"
+            "border overlay (such as a viewfinder, keyhole, archival border, or split frame); "
+            "exempts the shot from deterministic full-bleed edge_border checks."
+        ),
+    )
 
     @field_validator(
         "smile_intended",
@@ -2288,6 +2296,7 @@ class ShotSpec(StrictModel):
         "is_flashback",
         "background_crowd_receding",
         "mirror_staging",
+        "framing_device",
         "lighting_override_user_owned",
         mode="before",
     )
@@ -2320,6 +2329,8 @@ class ShotSpec(StrictModel):
             data.pop("background_crowd_receding", None)
         if not self.mirror_staging:
             data.pop("mirror_staging", None)
+        if not self.framing_device:
+            data.pop("framing_device", None)
         if not self.lighting_override_user_owned:
             data.pop("lighting_override_user_owned", None)
         if not self.focal_objects:

@@ -3355,6 +3355,12 @@
           "description": "Typed flag: the performer stands before, faces or touches a mirror or large reflective surface, so prompts pair the foreground pose with its reflection and vision QC checks reflection physics.",
           "title": "Mirror Staging",
           "type": "boolean"
+        },
+        "framing_device": {
+          "default": false,
+          "description": "Typed flag marking an intentional in-frame framing device or decorative matte/border overlay (such as a viewfinder, keyhole, archival border, or split frame); exempts the shot from deterministic full-bleed edge_border checks.",
+          "title": "Framing Device",
+          "type": "boolean"
         }
       },
       "title": "ShotSpec",

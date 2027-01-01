@@ -1334,27 +1334,78 @@ def _section_scoped_rules(manifest: Manifest, shot: Shot) -> list[str]:
     return matched
 
 
-def _infer_is_realistic(manifest: Manifest) -> bool:
-    if manifest.visual_bible.is_realistic_style is not None:
-        return manifest.visual_bible.is_realistic_style
-    style_l = (manifest.visual_bible.style or "").lower()
-    stylized_markers = (
-        "anime",
-        "cel animation",
-        "2d animation",
-        "hand-painted",
-        "cartoon",
-        "stop-motion",
-        "claymation",
-        "puppet",
-        "pixel art",
-        "watercolor",
-        "comic book",
-        "manga",
-        "3d render",
-        "stylized illustration",
+# Intentionally compact legacy fallback used only when typed `is_realistic_style` is None.
+# Callers should pass typed `VisualBible.is_realistic_style` rather than growing word lists.
+_LEGACY_STYLIZED_MARKERS: tuple[str, ...] = (
+    "anime",
+    "cel animation",
+    "2d animation",
+    "hand-painted",
+    "cartoon",
+    "stop-motion",
+    "claymation",
+    "puppet",
+    "pixel art",
+    "watercolor",
+    "comic book",
+    "manga",
+    "3d render",
+    "stylized illustration",
+)
+
+
+def is_realistic_visual_style(
+    *texts: str | None,
+    is_realistic_style: bool | None = None,
+) -> bool:
+    """Return True when a visual style is realistic/photographic rather than stylized.
+
+    Typed-first: when ``is_realistic_style`` is explicitly provided (``True`` or ``False``),
+    it always takes precedence over free-text style prose. Only when ``is_realistic_style``
+    is ``None`` (legacy manifests or pre-plan inputs without a typed flag) does this fall back
+    to the compact legacy substring check over ``texts``.
+    """
+    if is_realistic_style is not None:
+        return bool(is_realistic_style)
+    combined = " ".join(
+        " ".join(t.split()) for t in texts if isinstance(t, str) and t.strip()
+    ).lower()
+    if not combined:
+        return True
+    return not any(_has_unnegated_marker(combined, marker) for marker in _LEGACY_STYLIZED_MARKERS)
+
+
+# Closed-class negation words: "no anime", "avoid cartoon", "without claymation", "non-anime".
+_STYLE_NEGATION_WORDS = frozenset({"no", "not", "non", "never", "without", "avoid", "avoiding"})
+_STYLE_NEGATION_WINDOW = 4
+
+
+def _has_unnegated_marker(text: str, marker: str) -> bool:
+    """True when ``marker`` occurs in ``text`` at least once without a preceding negation."""
+    start = text.find(marker)
+    while start != -1:
+        head = text[:start]
+        clause = head
+        for boundary in ",;.!?":
+            clause = clause.rsplit(boundary, 1)[-1]
+        words = clause.replace("-", " ").split()[-_STYLE_NEGATION_WINDOW:]
+        if not any(w in _STYLE_NEGATION_WORDS for w in words):
+            return True
+        start = text.find(marker, start + len(marker))
+    return False
+
+
+def is_manifest_realistic_style(manifest: Manifest) -> bool:
+    """Return True when ``manifest`` uses a realistic/photographic visual style."""
+    bible = manifest.visual_bible
+    return is_realistic_visual_style(
+        bible.style,
+        is_realistic_style=bible.is_realistic_style,
     )
-    return not any(m in style_l for m in stylized_markers)
+
+
+def _infer_is_realistic(manifest: Manifest) -> bool:
+    return is_manifest_realistic_style(manifest)
 
 
 STILL_SCENE_MAX_CHARS = 480

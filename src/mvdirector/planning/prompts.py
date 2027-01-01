@@ -66,6 +66,7 @@ from mvdirector.planning.resolver import (
     PromptOverlayHook,
     ResolveContext,
     ResolvedShotIntent,
+    is_manifest_realistic_style,
     resolve_shot_intent,
 )
 from mvdirector.planning.resolver import filter_lighting_for_set as _filter_lighting_for_set
@@ -126,27 +127,26 @@ Structured fields you MUST populate accurately:
     mixing outer hull and full interior of an enclosed vehicle/building), lock room/fixture
     proportions in scale_bounds, and describe empty architecture and fixed dressing only — never
     people, crowds, performers, or character blocking.
-- props[]: up to 3 concrete, physically grounded hero props with material, comparative
-  scale_anchor (size vs. hand/body), and condition_invariant (locked surface/maintenance state for
-  recurring instruments or set pieces so surrounding set weathering or decay never mutates them).
-  Keep paper/books unmarked (no child-like scribbles or text) unless text is central. Set
-  is_plural=true for pairs/sets (gloves, boots, earrings, drumsticks, glasses). Transforming props
-  list states[] earliest first (e.g. intact, igniting, ash).
-- dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
-- rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
-- exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
-  policy-trigger phrasing).
-- characters: original fictional personas with consistent appearance, comparative
-  scale_anchor (stature vs. doorway/co-stars), ONE locked apparent age (never a real living or
-  historical person; never span decades on one sheet), invariants (ONLY permanent physical traits
-  across ALL wardrobe states — scars, freckles, eye color, tattoos, base hair/build; never habitual
-  gestures; put rings, hand tattoos and nail art in hand_invariants), wearable wardrobe states
-  (wearable clothing/accessories only — never furniture, beds, or staging; removable items worn in
-  only some states in wardrobe[].accessories, never in invariants; chest-up look + chest-up
-  accessories in wardrobe[].upper_body), role_aliases (1-2 unique role nouns), and
-  is_nonhuman_or_stylized=true when non-human/masked/stylized. List lead vocalist FIRST and match
-  cast count to vocalists (use anonymous crowds rather than extra named characters unless needed).
-- section_beats: mark flashback or memory beats with is_flashback=true where appropriate.
+- props[]: up to 3 concrete, physically grounded hero props with material, scale_anchor (size vs.
+  hand/body), and condition_invariant (locked surface state for recurring instruments/set pieces so
+  set weathering never mutates them). Keep paper/books unmarked (no child-like scribbles or text)
+  unless text is central. Set is_plural=true for pairs/sets (gloves, boots, earrings, drumsticks,
+  glasses). Transforming props list states[] earliest first (e.g. intact, igniting, ash).
+- dominant_hues: 2-3 clear color names (never hex codes).
+- rules: short affirmative visual/camera/continuity rules (<= 20 words each); translate negative
+  acting/posture/eyeline bans from director guidance into positive visual staging rather than
+  repeating negative micro-bans.
+- exclusions: short visual nouns to omit (<= 20 words each; avoid graphic/policy-trigger phrasing).
+- characters: original fictional personas with consistent appearance, scale_anchor (stature vs.
+  doorway/co-stars), ONE locked apparent age (no real people; never span decades on one sheet),
+  invariants (ONLY permanent traits across ALL wardrobe states — scars, freckles, eye color,
+  tattoos, base hair/build; no habitual gestures; put rings, hand tattoos and nail art in
+  hand_invariants), wearable wardrobe states (wearable clothing/accessories only —
+  never furniture, beds, or staging; state-only removable items in wardrobe[].accessories, never
+  invariants; chest-up look/accessories in wardrobe[].upper_body), role_aliases (1-2 unique nouns),
+  and is_nonhuman_or_stylized=true when non-human/masked/stylized. List lead vocalist FIRST and
+  match cast count to vocalists (use anonymous crowds instead of extra named cast unless needed).
+- section_beats: mark flashbacks with is_flashback=true where appropriate.
 - Keep descriptions tight (1-2 sentences/field, 1-2 wardrobe states/character) in English.
 - Never stage instruments or musicians absent from track-wide stem constraints.
 
@@ -199,22 +199,23 @@ Hard ShotSpec rules:
    bystanders, facing crowds, or OTS shots). Set mirror_staging=true when a performer faces or
    touches a mirror/reflective surface; prefer three_quarter or rear on non-lipsync shots (keep
    frontal/three_quarter on lipsync shots); omit non-essential mirrors.
-5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
-   interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
-   lighting polarity inside still_scene.
+5. still_scene: <= 40 words for subject pose, expression, blocking, and prop interaction; never
+   repeat framing labels, camera moves, or lighting polarity.
 6. motion_action: <= 25 words describing ONE continuous physical action matching song energy
-   (dynamic for high-energy songs, restrained for ballads).
-   NEVER write camera moves ("camera orbits", "locked-off camera", "gentle lateral glide") or
-   mouth-state instructions inside motion_action. NEVER quote or cite lyric words inside
-   motion_action (cue timing by musical beat). On ultra-short clips (<= 1.5s, marked
-   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words, 1
-   sentence). On close_up/medium_close vocal shots default to composed stillness (hands relaxed out
-   of frame; no rhythmic hand chops/fiddling). Align travel with Frame-1 facing unless turning;
-   keep singular props singular; avoid single-take liquid pouring/splashing or multi-stage
-   sequences; keep resting props stationary on locked-off B-roll; align mood with section emotion.
+   (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
+   orbits", "locked-off camera", "gentle lateral glide") or mouth-state notes;
+   NEVER quote or cite lyrics (cue by musical beat). On ultra-short clips (<= 1.5s, marked
+   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words,
+   1 sentence). On close_up/medium_close vocal shots default to composed stillness (hands
+   relaxed out of frame; no rhythmic hand chops/fiddling). Translate dense
+   negative acting/eyeline bans from director guidance into positive visual direction (composed
+   posture and natural vocal phrasing on stationary lip-sync shots) rather than copying negative
+   micro-bans verbatim. Align travel with Frame-1 facing unless turning; keep singular props
+   singular; avoid single-take liquid pouring/splashing or multi-stage sequences; keep resting props
+   stationary on locked-off B-roll; align mood with section emotion.
 7. Never emit bracketed tags, snake_case IDs, or text overlays unless setting diegetic_text. Set
    composited_surface ("screen", "mirror", or "sign") ONLY for blank planar replacement (never with
-   diegetic_text or mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for
+   diegetic_text/mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for
    multi-cast, forward-only prop_states {prop: state}, steady prop_placements {prop:
    carried|mounted|resting}, honor hero props' condition_invariant across PERFORMANCE/BROLL unless
    states[] changes it, list hero objects in focal_objects (omit characters/wardrobe/sets/lighting),
@@ -2622,17 +2623,50 @@ def uses_fallback_wardrobe_sheet(character: Character, wardrobe_id: str | None) 
 # =============================================================================
 
 
-def _sheet_studio(layout: str, background: str, band: AgeBand = AgeBand.UNKNOWN) -> str:
+def _sheet_style_clause(manifest: Manifest) -> str:
+    style = sanitize_prompt_text(manifest.visual_bible.style or "", max_chars=0).rstrip(" .,:;")
+    if not style:
+        return ""
+    return f"Style: {style}" if style[-1] in "!?" else f"Style: {style}."
+
+
+def _join_sheet_clauses(*clauses: str) -> str:
+    parts: list[str] = []
+    for raw in clauses:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if cleaned[-1] not in ".!?":
+            cleaned = f"{cleaned}."
+        parts.append(cleaned)
+    return " ".join(parts)
+
+
+def _sheet_studio(
+    layout: str,
+    background: str,
+    band: AgeBand = AgeBand.UNKNOWN,
+    *,
+    is_realistic: bool = True,
+) -> str:
     del band
     bg = _SHEET_BACKGROUNDS.get(background, _SHEET_BACKGROUNDS["white"])
     if layout == "headless_3panel":
+        surface = (
+            "" if is_realistic else " Consistent stylized surface rendering across all panels."
+        )
         return (
-            f"{bg} Three neck-down full-body panels. No face appears in any panel. "
+            f"{bg} Three neck-down full-body panels. No face appears in any panel.{surface} "
             "No text, no labels, no captions, no watermarks."
         )
+    surface_clause = (
+        "Natural skin texture."
+        if is_realistic
+        else "Consistent stylized rendering and surface finish across all panels."
+    )
     return (
         f"{bg} Calm, neutral, relaxed facial expression across all panels. "
-        "Natural skin texture. No text, no labels, no captions, no watermarks."
+        f"{surface_clause} No text, no labels, no captions, no watermarks."
     )
 
 
@@ -2684,12 +2718,19 @@ def sheet_prompt(
     background: str = "white",
 ) -> str:
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     desc = _character_sheet_desc(character, state_id, pin_details=True)
-    studio = _sheet_studio(layout, background, character_age_band(character))
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
     layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
     panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
-    style = manifest.visual_bible.style.strip().rstrip(".")
-    return f"{layout_label} ({panel_desc}). {desc}. Style: {style}. {studio}".strip()
+    return _join_sheet_clauses(
+        f"{layout_label} ({panel_desc})",
+        desc,
+        _sheet_style_clause(manifest),
+        studio,
+    )
 
 
 def derived_sheet_prompt(
@@ -2701,13 +2742,27 @@ def derived_sheet_prompt(
     background: str = "white",
 ) -> str:
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     desc = _character_sheet_desc(character, state_id, pin_details=False)
-    studio = _sheet_studio(layout, background, character_age_band(character))
-    return (
-        f"Edit reference into {PANEL_LAYOUT.get(layout, PANEL_LAYOUT['grid'])} "
-        f"({_PANEL_DESCRIPTIONS.get(layout, '')}) preserving exact face and hair. "
-        f"{desc}. {studio}"
-    ).strip()
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
+    layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
+    panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
+    if is_realistic:
+        lead = f"Edit reference into {layout_label} ({panel_desc}) preserving exact face and hair."
+    elif layout == "headless_3panel":
+        lead = (
+            f"Edit reference into {layout_label} ({panel_desc}), preserving structural build and "
+            "proportions while rendering clothing surfaces consistently in the target visual style."
+        )
+    else:
+        lead = (
+            f"Edit reference into {layout_label} ({panel_desc}), preserving structural facial "
+            "identity (bone structure, proportions, eye color, hair silhouette) while rendering "
+            "skin, hair, and clothing surfaces consistently in the target visual style."
+        )
+    return _join_sheet_clauses(lead, desc, _sheet_style_clause(manifest), studio)
 
 
 def state_sheet_prompt(
@@ -2719,19 +2774,38 @@ def state_sheet_prompt(
     background: str = "white",
 ) -> str:
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     state = character.state(state_id)
     wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
     if state is not None and state.accessories:
         wear = merge_active_accessories_into_description(wear, state.accessories).rstrip(".")
-    studio = _sheet_studio(layout, background, character_age_band(character))
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
     sheet_inv = _sheet_invariants(character.all_invariants)
-    invariants = f" Keep {sheet_inv}." if sheet_inv else ""
+    invariants = f"Keep {sheet_inv}." if sheet_inv else ""
     layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
     panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
-    return (
-        f"Preserve exact face, hair, and build across {layout_label} ({panel_desc}), "
-        f"changing outfit to: {wear}.{invariants} {studio}"
-    ).strip()
+    outfit_clause = f"changing outfit to: {wear}" if wear else "updating outfit state"
+    if is_realistic:
+        lead = (
+            f"Preserve exact face, hair, and build across {layout_label} ({panel_desc}), "
+            f"{outfit_clause}."
+        )
+    elif layout == "headless_3panel":
+        lead = (
+            f"Preserve structural build and proportions across {layout_label} ({panel_desc}), "
+            f"{outfit_clause} while rendering clothing surfaces consistently in the target "
+            "visual style."
+        )
+    else:
+        lead = (
+            "Preserve structural facial identity (bone structure, proportions, eye color, "
+            f"hair silhouette) and build across {layout_label} ({panel_desc}), "
+            f"{outfit_clause} while rendering skin, hair, and clothing surfaces consistently "
+            "in the target visual style."
+        )
+    return _join_sheet_clauses(lead, invariants, _sheet_style_clause(manifest), studio)
 
 
 def seed_sheet_prompt(
@@ -2746,8 +2820,11 @@ def seed_sheet_prompt(
     include_grid_back: bool = False,
 ) -> str:
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     desc = _character_sheet_desc(character, state_id, pin_details=True)
-    studio = _sheet_studio(layout, background, character_age_band(character))
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
     src = f"{photo_count} reference photos" if photo_count > 1 else "a reference photo"
     has_back_panel = include_back and (
         layout == "columns" or (layout == "grid" and include_grid_back)
@@ -2762,11 +2839,21 @@ def seed_sheet_prompt(
             "head-and-shoulders close-up portrait "
             "(arms relaxed at sides, hands out of frame)"
         )
-    return (
-        f"Synthesize {PANEL_LAYOUT.get(layout, PANEL_LAYOUT['grid'])} "
-        f"({views}) from {src}, matching exact identity. "
-        f"{desc}. {studio}"
-    ).strip()
+    layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
+    if is_realistic:
+        lead = f"Synthesize {layout_label} ({views}) from {src}, matching exact identity."
+    elif layout == "headless_3panel":
+        lead = (
+            f"Synthesize {layout_label} ({views}) from {src}, preserving structural build and "
+            "proportions while rendering clothing surfaces consistently in the target visual style."
+        )
+    else:
+        lead = (
+            f"Synthesize {layout_label} ({views}) from {src}, preserving structural facial "
+            "identity (bone structure, proportions, eye color, hair silhouette) while rendering "
+            "skin, hair, and clothing surfaces consistently in the target visual style."
+        )
+    return _join_sheet_clauses(lead, desc, _sheet_style_clause(manifest), studio)
 
 
 def reference_video_prompt(
@@ -2780,17 +2867,20 @@ def reference_video_prompt(
 ) -> str:
     del chained_from_base
     character = manifest.character_for(character_id)
+    is_realistic = is_manifest_realistic_style(manifest)
     desc = _character_sheet_desc(character, state_id, pin_details=True)
-    studio = _sheet_studio(layout, background, character_age_band(character))
+    studio = _sheet_studio(
+        layout, background, character_age_band(character), is_realistic=is_realistic
+    )
     if layout == "headless_3panel":
-        return (
-            "Silent wardrobe turnaround reference video matching three neck-down full-body "
-            f"panels. {desc}. Subtle fabric movement and posture shift. {studio}"
-        ).strip()
-    return (
-        f"Silent character turnaround reference video matching the reference sheet layout. "
-        f"{desc}. Subtle natural head turns and posture shift. {studio}"
-    ).strip()
+        lead = (
+            "Silent wardrobe turnaround reference video matching three neck-down full-body panels."
+        )
+        motion = "Subtle fabric movement and posture shift."
+    else:
+        lead = "Silent character turnaround reference video matching the reference sheet layout."
+        motion = "Subtle natural head turns and posture shift."
+    return _join_sheet_clauses(lead, desc, motion, _sheet_style_clause(manifest), studio)
 
 
 def reference_candidate_prompts(
@@ -2800,9 +2890,10 @@ def reference_candidate_prompts(
     preserve_identity: bool = False,
     headless: bool = False,
     has_locked_details: bool = False,
+    is_realistic: bool = True,
 ) -> list[str]:
     base = base_prompt.rstrip(" .")
-    sep = "." if base_prompt and not base_prompt.rstrip().endswith((".", "!", "?")) else ""
+    sep = "" if (not base or base[-1] in "!?") else "."
     prefix = f"{base}{sep}" if base else ""
     if headless:
         variants = (
@@ -2815,15 +2906,29 @@ def reference_candidate_prompts(
             "no head visible.",
         )
     elif preserve_identity:
-        variants = (
-            "",
-            " Alternate styling take: keep the exact same face and identity locked while "
-            "refining garment drape.",
-            " Alternate styling take: keep the exact same face and identity locked with crisp "
-            "seam texture.",
-            " Alternate styling take: keep the exact same face and identity locked under even "
-            "studio light.",
-        )
+        if is_realistic:
+            variants = (
+                "",
+                " Alternate styling take: keep the exact same face and identity locked while "
+                "refining garment drape.",
+                " Alternate styling take: keep the exact same face and identity locked with crisp "
+                "seam texture.",
+                " Alternate styling take: keep the exact same face and identity locked under even "
+                "studio light.",
+            )
+        else:
+            variants = (
+                "",
+                " Alternate styling take: preserve structural facial identity (bone structure, "
+                "proportions, eye color, hair silhouette) while rendering skin, hair, and "
+                "garment drape consistently in the target visual style.",
+                " Alternate styling take: preserve structural facial identity (bone structure, "
+                "proportions, eye color, hair silhouette) while rendering skin, hair, and "
+                "clothing seams consistently in the target visual style.",
+                " Alternate styling take: preserve structural facial identity (bone structure, "
+                "proportions, eye color, hair silhouette) while rendering all surfaces "
+                "consistently in the target visual style under even studio light.",
+            )
     else:
         variants = (
             "",

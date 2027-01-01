@@ -3759,8 +3759,11 @@ class ShotRunner:
         shot: Shot, kind: AssetKind, plan: AttemptPlan
     ) -> tuple[Attempt | None, str | None, bool]:
         state = shot.asset(kind)
-        repair_instruction = state.repair_instruction
-        has_explicit_instruction = bool(repair_instruction and repair_instruction.strip())
+        explicit_instruction = state.repair_instruction
+        has_explicit_instruction = bool(explicit_instruction and explicit_instruction.strip())
+        repair_instruction = (
+            explicit_instruction if has_explicit_instruction else plan.repair_instruction
+        )
         prev_attempt = None
         if plan.strategy is RetryStrategy.REPAIR_STILL and state.repair_source_attempt is not None:
             prev_attempt = next(

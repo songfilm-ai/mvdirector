@@ -364,7 +364,9 @@ def test_suppress_polyphonic_lipsync_config_gates_demotion_and_backstop() -> Non
     cfg_suppress = ProjectConfig()
     cfg_suppress.video.max_clip_seconds = 2.5
     cfg_suppress.video.min_clip_seconds = 2.0
-    cfg_suppress.planning.max_lipsync_share = None
+    # Use a standard non-"Every sung line" budget (< 0.90) so the suppress_polyphonic_lipsync
+    # toggle is exercised rather than the high-lip-sync bypass (SF-128).
+    cfg_suppress.planning.max_lipsync_share = 0.75
     cfg_suppress.planning.suppress_polyphonic_lipsync = True
     manifest_sup = planner.build_manifest(cfg_suppress, analysis, "", "indie rock", llm=None)
     chorus_sup = [s for s in manifest_sup.shots if s.start >= 8.0]
