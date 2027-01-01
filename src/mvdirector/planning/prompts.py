@@ -201,11 +201,11 @@ Hard ShotSpec rules:
    repeat framing labels, camera moves, or lighting polarity.
 6. motion_action: <= 25 words describing ONE continuous physical action matching song energy
    (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
-   orbits", "locked-off camera", "gentle lateral glide") or mouth-state notes; NEVER quote or
-   cite lyrics (cue by musical beat). On ultra-short clips (<= 1.5s, marked short_clip=true),
-   prefer close_up/medium_close/medium and ONE instant beat (<= 15 words, 1 sentence). On
-   close_up/medium_close vocal shots default to composed stillness (hands relaxed out of frame;
-   no rhythmic hand chops/fiddling). Translate dense
+   orbits", "locked-off camera", "gentle lateral glide") or mouth-state notes;
+   NEVER quote or cite lyrics (cue by musical beat). On ultra-short clips (<= 1.5s, marked
+   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words,
+   1 sentence). On close_up/medium_close vocal shots default to composed stillness (hands
+   relaxed out of frame; no rhythmic hand chops/fiddling). Translate dense
    negative acting/eyeline bans from director guidance into positive visual direction (composed
    posture and natural vocal phrasing on stationary lip-sync shots) rather than copying negative
    micro-bans verbatim. Align travel with Frame-1 facing unless turning; keep singular props
