@@ -1338,11 +1338,17 @@ def _split_section_cue(label: str) -> tuple[str, bool, bool]:
         _HYPHEN_TRANS
     )
     norm = _REPEAT_MARKER.sub("", norm)
+    wrapped = False
     bracketed = _BRACKETED_CUE.match(norm)
     if bracketed:
-        if _has_instrumental_prefix(bracketed.group(1)):
-            return "", False, False
-        return _unwrap_designator_dash(bracketed.group(2).strip()), True, False
+        prefix = bracketed.group(1).strip()
+        inner = bracketed.group(2).strip()
+        if prefix:
+            if _has_instrumental_prefix(prefix):
+                return "", False, False
+            return _unwrap_designator_dash(inner), True, False
+        norm = inner
+        wrapped = True
     if ":" in norm:
         lhs, rhs = norm.split(":", 1)
         lhs_words = [w for w in lhs.casefold().split() if w]
@@ -1362,7 +1368,7 @@ def _split_section_cue(label: str) -> tuple[str, bool, bool]:
         return (unwrapped if unwrapped != norm else lhs.strip()), False, False
     if _has_instrumental_prefix(norm):
         return "", False, False
-    return norm, False, False
+    return norm, wrapped, False
 
 
 def section_cue(label: str) -> tuple[str, bool]:
@@ -1375,26 +1381,36 @@ def _has_bicameral_letters(text: str) -> bool:
     return any(ch.isalpha() and ch.casefold() != ch.upper() for ch in text)
 
 
-def singers_in_cue(
-    cue: str,
+def split_singer_list_parts(text: str) -> list[str]:
+    """Split a singer-list clause on conjunctions/delimiters (``&``, ``+``, ``/``, ``and``, ...)."""
+    return [
+        cleaned
+        for raw in _SINGER_SPLIT.split(text)
+        if (cleaned := _REPEAT_MARKER.sub("", raw.strip()).strip())
+    ]
+
+
+def _parse_singer_segment(
+    segment: str,
     *,
     explicit: bool,
     cased: bool,
     allow_bare_names: bool = True,
-) -> set[str] | None:
-    """Performer keys named by one section cue, or ``None`` when the cue names an ensemble."""
+    allow_ensemble: bool = True,
+) -> tuple[set[str] | None, bool]:
+    """Parse one comma-free cue segment into ``(singers_or_none, all_parts_valid)``."""
     singers: set[str] = set()
-    head = cue.split(",", 1)[0].strip()
-    head_norm = " ".join(head.casefold().replace("&", " and ").replace("-", " ").split())
-    if head_norm == "call and response":
-        return set()
-    for raw in _SINGER_SPLIT.split(head):
-        part = _REPEAT_MARKER.sub("", raw.strip())
-        if not part:
-            continue
+    parts = split_singer_list_parts(segment)
+    if not parts:
+        return singers, False
+    all_valid = True
+    for part in parts:
         words = part.casefold().split()
         if _is_ensemble_cue_words(words):
-            return None
+            if allow_ensemble:
+                return None, True
+            all_valid = False
+            continue
         if len(words) == 1:
             compact = _COMPACT_NUMBERED_RE.match(words[0])
             if compact and compact.group(1) in _NUMBERED_DESIGNATORS:
@@ -1426,6 +1442,7 @@ def singers_in_cue(
         core = [_strip_section_affixes(w) for w in words]
         core = [w for w in core if w]
         if not core:
+            all_valid = False
             continue
         if any(_is_word_structural(w) for w in words):
             rest = [
@@ -1435,22 +1452,68 @@ def singers_in_cue(
             ]
             if rest and all(w in _DESIGNATOR_WORDS for w in rest):
                 singers.add(_canonical_designator(rest))
+            else:
+                all_valid = False
             continue
         if all(w in _DESIGNATOR_WORDS for w in core):
             singers.add(_canonical_designator(core))
             continue
         if any(w in _NON_SINGER_CUE_WORDS for w in core):
+            all_valid = False
             continue
         if len(core) > 3 or any(w.isdigit() for w in words):
+            all_valid = False
             continue
         if explicit:
             # In a mixed-case header like "[Bridge: bare percussion]", lowercase Latin phrases are
             # stage directions rather than proper names; unicameral scripts (CJK/Kana/Hangul) pass.
             if cased and _has_bicameral_letters(part) and not _looks_like_name(part):
+                all_valid = False
                 continue
             singers.add(" ".join(core))
         elif allow_bare_names and cased and _looks_like_name(part):
             singers.add(" ".join(core))
+        else:
+            all_valid = False
+    return singers, all_valid
+
+
+def singers_in_cue(
+    cue: str,
+    *,
+    explicit: bool,
+    cased: bool,
+    allow_bare_names: bool = True,
+) -> set[str] | None:
+    """Performer keys named by one section cue, or ``None`` when the cue names an ensemble."""
+    segments = [seg.strip() for seg in cue.split(",")]
+    head = segments[0] if segments else ""
+    head_norm = " ".join(head.casefold().replace("&", " and ").replace("-", " ").split())
+    if head_norm == "call and response":
+        return set()
+    first, _ = _parse_singer_segment(
+        head, explicit=explicit, cased=cased, allow_bare_names=allow_bare_names
+    )
+    if first is None:
+        return None
+    singers = set(first)
+    # Consume comma-separated singer continuations ("A, B and C" / "A, B, and C") while
+    # stopping immediately at trailing performance notes (", turning gently to Ned", ", softly").
+    if singers:
+        for seg in segments[1:]:
+            if not seg:
+                continue
+            extra, all_valid = _parse_singer_segment(
+                seg,
+                explicit=explicit,
+                cased=cased,
+                allow_bare_names=allow_bare_names,
+                allow_ensemble=False,
+            )
+            if all_valid and extra:
+                singers.update(extra)
+            else:
+                break
     return singers
 
 
