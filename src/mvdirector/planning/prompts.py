@@ -218,8 +218,8 @@ Hard ShotSpec rules:
    multi-cast, forward-only prop_states {prop: state}, steady prop_placements {prop:
    carried|mounted|resting}, honor hero props' condition_invariant across PERFORMANCE/BROLL unless
    states[] changes it, list hero objects in focal_objects (omit characters/wardrobe/sets/lighting),
-   leave smile_intended null unless intending (true) or suppressing (false) a smile, and write in
-   English.
+   leave smile_intended null unless intending (true) or suppressing (false) a smile, and write
+   descriptions in English.
 8. Semantics & motion_facts: set contains_people, subject_locomotion
    (stationary|in_place|traveling), optional QC hints (lighting_change:
    none|darken|brighten|strobe|moving_source, expected_open_mouth, expected_oscillation,

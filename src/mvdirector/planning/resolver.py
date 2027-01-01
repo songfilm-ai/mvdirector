@@ -2384,7 +2384,7 @@ def resolve_shot_intent(
         if (
             not somber_vocal_mood
             and spec.smile_intended is not True
-            and somber_source != "shot.prose.smile_cue"
+            and somber_source == "default"
             and resolved_vocal_dynamics.minor_key_somber
             and boost_updates["effort_tier"] == "belt_peak"
         ):

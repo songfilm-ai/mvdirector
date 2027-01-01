@@ -2985,9 +2985,7 @@ class ShotRunner:
                     eff_other = 0 if other_state is None else other_state
                     if eff_want != eff_other:
                         continue
-                elif (
-                    want_raw and other_raw and want_raw.strip().lower() != other_raw.strip().lower()
-                ):
+                elif (want_raw or "").strip().lower() != (other_raw or "").strip().lower():
                     continue
                 attempt = (
                     other.still.selected

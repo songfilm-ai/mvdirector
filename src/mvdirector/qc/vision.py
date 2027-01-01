@@ -2150,9 +2150,15 @@ def _build_shot_dynamic_spec(
         if prop.id not in allowed_prop_ids:
             continue
         desc = f": {prop.description}" if prop.description else ""
-        cond = (
-            f" | Locked condition: {prop.condition_invariant}" if prop.condition_invariant else ""
-        )
+        state_idx = prop.state_index(shot.prop_states.get(prop.id))
+        if state_idx is not None:
+            active_state = prop.states[state_idx]
+            state_desc = (active_state.description or active_state.id.replace("_", " ")).strip()
+            cond = f" | Active state: {state_desc}" if state_desc else ""
+        elif prop.condition_invariant:
+            cond = f" | Locked condition: {prop.condition_invariant}"
+        else:
+            cond = ""
         lines.append(f"Hero prop ({prop.name}){desc}{cond}")
     if eff_kind is AssetKind.STILL and (shot.type is ShotType.BROLL or bool(allowed_prop_ids)):
         lines.append(

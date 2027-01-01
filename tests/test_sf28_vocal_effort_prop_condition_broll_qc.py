@@ -36,10 +36,12 @@ from mvdirector.models import (
     QCReport,
     RetryOverride,
     RetryStrategy,
+    SectionBeat,
     SetDesign,
     Shot,
     ShotSpec,
     ShotType,
+    SongInterpretation,
     StemAutopsyEvent,
     StemAutopsyReport,
     TimeSpan,
@@ -52,8 +54,10 @@ from mvdirector.models import (
 from mvdirector.planning import prompts
 from mvdirector.planning.planner import PropReply, _collect_shot_musical_cues
 from mvdirector.planning.renderer import (
+    _render_props_clause,
     _render_singing_mouth_clause,
     _render_vocal_effort_clause,
+    render_motion_prompt_detailed,
     render_still_prompt_with_report,
 )
 from mvdirector.planning.resolver import ResolvedShotIntent, resolve_shot_intent
@@ -737,6 +741,17 @@ def test_broll_routes_locked_prop_plate_or_first_approved_performance_still(tmp_
     broll_shot.still.retry_override = RetryOverride(unbind_props=["vintage_organ"])
     assert runner._prop_paths(broll_shot, for_qc=True) == []
 
+    # 5. One-sided ad-hoc prop state on a non-stateful prop does not match a stateless still.
+    broll_shot.still.retry_override = None
+    prop.plate = None
+    broll_shot.prop_states = {"vintage_organ": "charred"}
+    assert runner._prop_paths(broll_shot, for_qc=True) == []
+    broll_shot.prop_states = {}
+    perf_shot.prop_states = {"vintage_organ": "charred"}
+    assert runner._prop_paths(broll_shot, for_qc=True) == []
+    broll_shot.prop_states = {"vintage_organ": "charred"}
+    assert runner._prop_paths(broll_shot, for_qc=True) == [("Vintage Organ", perf_still_path)]
+
 
 # ---------------------------------------------------------------------------
 # 5. Vision QC physical plausibility rubric & locked prop condition audit
@@ -793,3 +808,119 @@ def test_vision_qc_includes_physical_plausibility_and_locked_prop_condition() ->
     )
     assert "high-energy belted delivery" in spec_video
     assert "jaw/neck tension" in spec_video
+
+
+# ---------------------------------------------------------------------------
+# 6. Bucket B regressions (transforming prop QC, upbeat boost, compact packer, SHOTS_SYSTEM)
+# ---------------------------------------------------------------------------
+
+
+def test_transforming_prop_active_state_overrides_condition_invariant_in_vision_spec() -> None:
+    prop = PropDesign(
+        id="signal_lantern",
+        name="Signal Lantern",
+        description="Brass ship lantern with thick glass chimney.",
+        condition_invariant="clean intact glass and polished brass housing",
+        states=[
+            PropState(id="intact", description="unlit with clean intact glass"),
+            PropState(id="cracked", description="smoked soot-blackened shattered glass"),
+        ],
+    )
+    active_state_shot = _make_shot(
+        "s_cracked",
+        shot_type=ShotType.BROLL,
+        props=["signal_lantern"],
+        prop_states={"signal_lantern": "cracked"},
+        still_scene="Close view of the Signal Lantern after the impact.",
+    )
+    base_shot = _make_shot(
+        "s_base",
+        shot_type=ShotType.BROLL,
+        props=["signal_lantern"],
+        still_scene="Close view of the Signal Lantern on the wooden dock.",
+    )
+    manifest = _make_manifest([base_shot, active_state_shot], props=[prop])
+
+    spec_active = VisionJudge.specification(active_state_shot, manifest, kind=AssetKind.STILL)
+    assert "Active state: smoked soot-blackened shattered glass" in spec_active
+    assert "Locked condition: clean intact glass and polished brass housing" not in spec_active
+
+    spec_base = VisionJudge.specification(base_shot, manifest, kind=AssetKind.STILL)
+    assert "Locked condition: clean intact glass and polished brass housing" in spec_base
+
+
+@pytest.mark.parametrize(
+    ("section_beats", "tone"),
+    [
+        ([SectionBeat(section="Chorus", emotion="joyful celebratory release")], ""),
+        ([], "upbeat celebratory radiant pop anthem"),
+    ],
+)
+def test_vocal_effort_boost_respects_explicit_upbeat_section_beat_and_tone(
+    section_beats: list[SectionBeat],
+    tone: str,
+) -> None:
+    shot = _make_shot(
+        "s_upbeat",
+        intensity=0.55,
+        vocal_dynamics=VocalDynamics(
+            delivery_regime="normal",
+            effort_tier="moderate",
+            minor_key_somber=True,
+            intensity=0.55,
+        ),
+    )
+    shot.section = "Chorus"
+    shot.video.retry_override = RetryOverride(vocal_effort_boost=True)
+    manifest = _make_manifest([shot])
+    manifest.visual_bible.interpretation = SongInterpretation(
+        tone=tone,
+        section_beats=section_beats,
+    )
+
+    resolved = resolve_shot_intent(manifest, shot, kind=AssetKind.VIDEO)
+    assert resolved.vocal_dynamics is not None
+    assert effective_vocal_effort_tier(resolved.vocal_dynamics) == "belt_peak"
+    assert resolved.somber_vocal_mood is False
+
+
+def test_compact_props_clause_omits_condition_invariant_and_shots_system_keeps_english() -> None:
+    assert "in English" in prompts.SHOTS_SYSTEM
+    assert len(prompts.SHOTS_SYSTEM.split()) < 600
+
+    prop = PropDesign(
+        id="grand_cello",
+        name="Grand Cello",
+        description="Hand-carved spruce cello with ebony pegs.",
+        scale_anchor="tall wooden body resting beside the seated player's knee",
+        condition_invariant="glossy unmarred varnish and taut clean strings",
+    )
+    shot = _make_shot(
+        "s_broll",
+        shot_type=ShotType.BROLL,
+        props=["grand_cello"],
+        still_scene="Detail view of the Grand Cello inside a sunlit hall.",
+    )
+    resolved = resolve_shot_intent(_make_manifest([shot], props=[prop]), shot, kind=AssetKind.STILL)
+    full_clause = _render_props_clause(resolved, scene_text=resolved.still_scene, compact=False)
+    compact_clause = _render_props_clause(resolved, scene_text=resolved.still_scene, compact=True)
+    assert "glossy unmarred varnish and taut clean strings" in full_clause
+    assert "glossy unmarred varnish and taut clean strings" not in compact_clause
+
+    # render_motion_prompt_detailed emits _render_vocal_effort_clause cleanly on standard budget.
+    peak_shot = _make_shot(
+        "s_peak",
+        intensity=0.88,
+        vocal_dynamics=VocalDynamics(
+            delivery_regime="normal",
+            effort_tier="belt_peak",
+            minor_key_somber=True,
+            intensity=0.88,
+        ),
+    )
+    resolved_vid = resolve_shot_intent(_make_manifest([peak_shot]), peak_shot, kind=AssetKind.VIDEO)
+    motion_prompt, _, _ = render_motion_prompt_detailed(resolved_vid)
+    assert (
+        "Visible jaw and neck tension, furrowed brow, chest-shoulder breath lift." in motion_prompt
+    )
+    assert "Serious, unsmiling focus." in motion_prompt
