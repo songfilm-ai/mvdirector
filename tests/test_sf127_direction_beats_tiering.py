@@ -849,3 +849,14 @@ def test_soft_beat_detail_scoped_to_vision_spec_and_failing_score_never_lifted(
     )
     assert eff_score == pytest.approx(0.57)
     assert eff_score < 0.70
+
+
+def test_shots_system_keeps_framing_and_camera_guidance_after_compaction() -> None:
+    """Compacting SHOTS_SYSTEM for the new rule must not drop unrelated shot-writer guidance."""
+    from mvdirector.planning import prompts
+
+    text = " ".join(prompts.SHOTS_SYSTEM.split())
+    assert "rule-of-thirds blocking on wide performance shots" in text
+    assert '"locked-off camera"' in text
+    assert "prefer close_up/medium_close/medium and ONE instant beat" in text
+    assert len(prompts.SHOTS_SYSTEM.split()) < 600
