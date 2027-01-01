@@ -2044,7 +2044,7 @@ def resolve_shot_intent(
         identity_mode = ctx.dialect.identity_anchor_mode
     elif face_visibility in (FaceVisibilityMode.REAR, FaceVisibilityMode.SILHOUETTE):
         identity_mode = IdentityAnchorMode.NONE
-    elif ctx.reference_attached and not ctx.pin_character_details:
+    elif ctx.reference_attached:
         identity_mode = IdentityAnchorMode.MINIMAL
     else:
         identity_mode = IdentityAnchorMode.FULL

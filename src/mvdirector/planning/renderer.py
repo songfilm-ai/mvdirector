@@ -840,10 +840,18 @@ _CHAR_IMAGE_REF_PREFIXES = (
     "reference_profile",
     "reference_three_quarter",
 )
+_CHAR_REF_PREFIXES = (*_CHAR_IMAGE_REF_PREFIXES, "reference_video")
 
 
 def _is_char_image_ref(role: str) -> bool:
     return role.startswith(_CHAR_IMAGE_REF_PREFIXES)
+
+
+def has_character_ref(bound_references: Sequence[str] | None) -> bool:
+    """True when ``bound_references`` contains at least one character identity reference role."""
+    if not bound_references:
+        return False
+    return any(role.startswith(_CHAR_REF_PREFIXES) for role in bound_references)
 
 
 def _render_references(

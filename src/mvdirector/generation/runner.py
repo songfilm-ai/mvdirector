@@ -109,7 +109,7 @@ from mvdirector.planning.compiled import (
     use_active_compiled_attempt,
 )
 from mvdirector.planning.planner import apply_rule_based_cutaway
-from mvdirector.planning.renderer import render_reference_legend
+from mvdirector.planning.renderer import has_character_ref, render_reference_legend
 from mvdirector.planning.resolver import (
     ResolveContext,
     ResolvedShotIntent,
@@ -5427,7 +5427,7 @@ class ShotRunner:
                 still_refs = still_tpl.order_reference_triples(still_refs)
                 bound_ref_roles = [role for _, role, _ in still_refs]
                 plate_attached = any(role == "set_image" for _, role, _ in still_refs)
-                ref_attached = any(role.startswith("reference") for _, role, _ in still_refs)
+                ref_attached = has_character_ref(bound_ref_roles)
                 still_ctx = ResolveContext(
                     capabilities=capabilities,
                     dialect=effective_dialect,
@@ -5577,7 +5577,9 @@ class ShotRunner:
             video_ctx = ResolveContext(
                 capabilities=capabilities,
                 dialect=effective_dialect,
-                reference_attached=bool(video_ref_roles),
+                reference_attached=(
+                    has_character_ref(video_ref_roles) or bool(video_char_ref_videos)
+                ),
                 pin_character_details=self._project.config.planning.pin_character_details,
                 lipsync_widest_framing=lipsync_widest,
                 extra_learned_rules=self._project.config.planning.learned_rules,

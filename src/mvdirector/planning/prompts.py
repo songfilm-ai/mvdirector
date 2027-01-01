@@ -52,6 +52,7 @@ from mvdirector.planning.renderer import (
     fit_prompt_budget as _fit_clauses_budget,
 )
 from mvdirector.planning.renderer import (
+    has_character_ref,
     render_end_frame_prompt,
     render_motion_prompt,
     render_negative_prompt,
@@ -842,7 +843,7 @@ def compose_still_clauses(
         dialect=dialect,
         plate_attached=plate_attached,
         props_attached=props_attached,
-        reference_attached=bool(bound_references),
+        reference_attached=has_character_ref(bound_references),
         pin_character_details=pin_character_details,
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
@@ -938,7 +939,7 @@ def compose_still_prompt_with_intent(
         dialect=dialect,
         plate_attached=plate_attached,
         props_attached=props_attached,
-        reference_attached=bool(eff_refs),
+        reference_attached=has_character_ref(eff_refs),
         pin_character_details=pin_character_details,
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
@@ -1045,7 +1046,7 @@ def compose_motion_clauses(
     ctx = ResolveContext(
         capabilities=eff_caps,
         dialect=dialect,
-        reference_attached=bool(bound_references),
+        reference_attached=has_character_ref(bound_references),
         pin_character_details=pin_character_details,
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
@@ -1136,7 +1137,7 @@ def compose_motion_prompt_with_intent(
     ctx = ResolveContext(
         capabilities=eff_caps,
         dialect=dialect,
-        reference_attached=bool(eff_refs),
+        reference_attached=has_character_ref(eff_refs),
         pin_character_details=pin_character_details,
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
@@ -1225,7 +1226,7 @@ def compose_end_frame_prompt(
     ctx = ResolveContext(
         capabilities=capabilities,
         dialect=dialect,
-        reference_attached=bool(bound_references),
+        reference_attached=has_character_ref(bound_references),
     )
     resolved = resolve_shot_intent(
         manifest,
@@ -1261,7 +1262,7 @@ def compile_shot_prompts(
     """Unified single-call entrypoint returning ``(resolved, still_prompt, motion_prompt)``."""
     ctx = context or ResolveContext(
         dialect=dialect,
-        reference_attached=bool(bound_references),
+        reference_attached=has_character_ref(bound_references),
     )
     still_resolved = resolve_shot_intent(
         manifest,
@@ -3122,7 +3123,7 @@ def draft_grid_prompt(
             manifest,
             shot,
             context=ResolveContext(
-                reference_attached=bool(bound_references),
+                reference_attached=has_character_ref(bound_references),
                 pin_character_details=pin_character_details,
             ),
         )
