@@ -27,6 +27,7 @@ from mvdirector.models import (
     SetWeather,
     ShotType,
     allows_receding_rear_crowd,
+    effective_vocal_effort_tier,
 )
 from mvdirector.planning.resolver import (
     ClampRecord,
@@ -1967,6 +1968,7 @@ def _render_props_clause(
         in_scene = _prop_mentioned_in_scene(prop.name, prop.id, scene_text)
         anchor = _prop_with_article(prop.name, prop.is_plural)
         raw_scale_note = prop.scale_anchor.strip()
+        raw_cond_note = prop.condition_invariant.strip()
 
         def _scale_for(emitted_detail: str, note: str = raw_scale_note) -> str:
             if not note:
@@ -1983,6 +1985,23 @@ def _render_props_clause(
             elif not (named_in_refs and in_scene):
                 items.append(anchor)
             continue
+
+        def _notes_for(
+            emitted_detail: str,
+            s_note: str = raw_scale_note,
+            c_note: str = raw_cond_note,
+        ) -> list[str]:
+            notes: list[str] = []
+            low_emitted = emitted_detail.lower()
+            low_scene = scene_text.lower()
+            for note in (s_note, c_note):
+                if not note:
+                    continue
+                needle = note.lower()
+                if needle in low_emitted or needle in low_scene:
+                    continue
+                notes.append(note)
+            return notes
 
         if prop.state:
             # A transforming hero prop: hold the reference's silhouette and scale, change only
@@ -2005,17 +2024,17 @@ def _render_props_clause(
                 )
             continue
         if named_in_refs and in_scene:
-            sn = _scale_for("")
-            if sn:
-                items.append(f"{anchor} ({sn})")
+            notes = _notes_for("")
+            if notes:
+                items.append(f"{anchor} ({'; '.join(notes)})")
             continue
         if has_bound_ref:
-            sn = _scale_for("")
-            items.append(f"{anchor} ({sn})" if sn else anchor)
+            notes = _notes_for("")
+            items.append(f"{anchor} ({'; '.join(notes)})" if notes else anchor)
         elif in_scene:
             if not prop.description:
-                sn = _scale_for("")
-                items.append(f"{anchor} ({sn})" if sn else anchor)
+                notes = _notes_for("")
+                items.append(f"{anchor} ({'; '.join(notes)})" if notes else anchor)
             else:
                 name_toks = set(_word_tokens(prop.name))
                 desc_toks = [
@@ -2025,24 +2044,21 @@ def _render_props_clause(
                 ]
                 overlap = sum(1 for t in set(desc_toks) if _token_matches(t, scene_toks))
                 if overlap >= 2:
-                    sn = _scale_for("")
-                    items.append(f"{anchor} ({sn})" if sn else anchor)
+                    notes = _notes_for("")
+                    items.append(f"{anchor} ({'; '.join(notes)})" if notes else anchor)
                 elif len(prop.description.split()) > 8:
                     short_desc = _condense_appearance_anchor(prop.description, max_words=8)
-                    sn = _scale_for(short_desc)
-                    parts_in = [p for p in (short_desc, sn) if p]
+                    parts_in = [short_desc, *_notes_for(short_desc)]
                     items.append(f"{anchor} ({'; '.join(parts_in)})" if parts_in else anchor)
                 else:
-                    sn = _scale_for(prop.description)
-                    parts_in = [p for p in (prop.description, sn) if p]
+                    parts_in = [prop.description, *_notes_for(prop.description)]
                     items.append(f"{anchor} ({'; '.join(parts_in)})")
         elif prop.description:
-            sn = _scale_for(prop.description)
-            parts_in = [p for p in (prop.description, sn) if p]
+            parts_in = [prop.description, *_notes_for(prop.description)]
             items.append(f"{anchor} ({'; '.join(parts_in)})")
         else:
-            sn = _scale_for("")
-            items.append(f"{prop.name} ({sn})" if sn else prop.name)
+            notes = _notes_for("")
+            items.append(f"{prop.name} ({'; '.join(notes)})" if notes else prop.name)
     return ("Featured props: " + "; ".join(items)) if items else ""
 
 
@@ -2799,12 +2815,10 @@ def _render_singing_still_expression_clause(
         or "repair_source" in (bound_references or ())
     ):
         return ""
-    vd = resolved.vocal_dynamics
-    intensity = vd.intensity if vd is not None else resolved.shot_intensity
-    regime = vd.delivery_regime if vd is not None else "normal"
-    if regime == "belt" or (regime == "normal" and intensity >= 0.72):
+    tier = effective_vocal_effort_tier(resolved.vocal_dynamics, resolved.shot_intensity)
+    if tier == "belt_peak":
         return "Lifted brows, alert expressive eyes, poise."
-    if regime == "whisper" or (regime == "normal" and intensity < 0.32):
+    if tier == "intimate":
         return "Softened brows, intimate gaze, gentle poise."
     return "Engaged expressive eyes, subtle brow lift."
 
@@ -2818,12 +2832,10 @@ def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
     base_sync = "Performer sings naturally in sync with the vocal phrasing."
     if resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES:
         return base_sync
-    vd = resolved.vocal_dynamics
-    intensity = vd.intensity if vd is not None else resolved.shot_intensity
-    regime = vd.delivery_regime if vd is not None else "normal"
-    if regime == "whisper" or (regime == "normal" and intensity < 0.32):
+    tier = effective_vocal_effort_tier(resolved.vocal_dynamics, resolved.shot_intensity)
+    if tier == "intimate":
         return "Performer sings quietly in sync: soft eyes, gentle brow, subtle breath."
-    if regime == "belt" or (regime == "normal" and intensity >= 0.72):
+    if tier == "belt_peak":
         facts = resolved.motion_facts
         if facts is not None and facts.head_moves:
             # The action already moves the head; stacking "head drive" amplifies gesture pops.
@@ -2907,6 +2919,33 @@ def _render_vocal_acting_modifiers(resolved: ResolvedShotIntent) -> str:
     return " ".join(parts)
 
 
+def _render_vocal_effort_clause(resolved: ResolvedShotIntent) -> str:
+    """Hands-free physical vocal effort cues matched to the structured RMS/peak effort tier.
+
+    Emitted in ``tier='action'`` after ``vocal_acting`` so ultra-tight 45-word dialects keep
+    reference tags and governed clauses first while standard budgets get rich jaw/neck/brow/breath
+    effort direction without invoking hand gestures.
+    """
+    if (
+        resolved.shot_type is not ShotType.LIPSYNC
+        or resolved.mouth_state is not MouthStateMode.SINGING
+        or resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES
+    ):
+        return ""
+    vd = resolved.vocal_dynamics
+    if vd is None or (vd.effort_tier is None and vd.delivery_regime == "normal"):
+        return ""
+    tier = effective_vocal_effort_tier(vd, resolved.shot_intensity)
+    if tier == "belt_peak":
+        cue = "Visible jaw and neck tension, furrowed brow, chest-shoulder breath lift."
+        if resolved.somber_vocal_mood:
+            cue = f"{cue} Serious, unsmiling focus."
+        return cue
+    if tier == "intimate":
+        return "Soft jaw release, gentle brow tension, quiet collarbone breath."
+    return "Active jaw phrasing, subtle brow lift, steady shoulder breath."
+
+
 def render_motion_prompt_detailed(
     resolved: ResolvedShotIntent,
     *,
@@ -2960,6 +2999,9 @@ def render_motion_prompt_detailed(
         acting_mods = _render_vocal_acting_modifiers(resolved)
         if acting_mods:
             clauses.append(BudgetClause(text=acting_mods, tier="action", label="vocal_acting"))
+        effort_cue = _render_vocal_effort_clause(resolved)
+        if effort_cue:
+            clauses.append(BudgetClause(text=effort_cue, tier="action", label="vocal_effort"))
         if resolved.lyrics and (
             has_audio_video
             or include_lyrics

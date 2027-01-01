@@ -48,6 +48,7 @@ from mvdirector.models import (
     allows_receding_rear_crowd,
     bound_prose,
     current_motion_facts,
+    effective_vocal_effort_tier,
     migrate_legacy_shot,
     reflected_view,
     sanitize_prompt_text,
@@ -243,6 +244,7 @@ class PropRenderInfo(StrictModel):
     name: str
     description: str = ""
     scale_anchor: str = ""
+    condition_invariant: str = ""
     is_plural: bool = False
     state: str = ""
 
@@ -1479,6 +1481,7 @@ def _resolve_props(
                 name=prop.name.strip(),
                 description=prop.description.strip(),
                 scale_anchor=prop.scale_anchor.strip(),
+                condition_invariant=prop.condition_invariant.strip(),
                 is_plural=prop.is_plural,
                 state=(state.description or state.id.replace("_", " ")).strip() if state else "",
             )
@@ -1503,6 +1506,7 @@ _SOMBER_SOURCE_PRIORITY: dict[str, int] = {
     "shot.prose.smile_cue": PRIORITY_SHOT_SPEC,
     "section_beat": PRIORITY_SECTION_ARC,
     "interpretation.tone": PRIORITY_PROJECT_RULE,
+    "vocal_dynamics.minor_key_peak": PRIORITY_PROJECT_RULE,
     "default": PRIORITY_GLOBAL_DEFAULT,
 }
 
@@ -2340,6 +2344,63 @@ def resolve_shot_intent(
                 vd_updates["sustained_vowel"] = True
             if vd_updates:
                 resolved_vocal_dynamics = resolved_vocal_dynamics.model_copy(update=vd_updates)
+    if (
+        eff_override is not None
+        and eff_override.vocal_effort_boost
+        and shot.type is ShotType.LIPSYNC
+    ):
+        cur_tier = effective_vocal_effort_tier(resolved_vocal_dynamics, shot.intensity)
+        base_int = (
+            resolved_vocal_dynamics.intensity
+            if resolved_vocal_dynamics is not None
+            else round(max(0.0, min(1.0, float(shot.intensity))), 3)
+        )
+        if cur_tier == "intimate":
+            boost_updates: dict[str, Any] = {
+                "delivery_regime": "normal",
+                "effort_tier": "moderate",
+                "intensity": max(base_int, 0.55),
+            }
+        else:
+            boost_updates = {
+                "delivery_regime": "belt",
+                "effort_tier": "belt_peak",
+                "breath_intake": True,
+                "intensity": max(base_int, 0.85),
+            }
+        resolved_vocal_dynamics = (
+            VocalDynamics(**boost_updates)
+            if resolved_vocal_dynamics is None
+            else resolved_vocal_dynamics.model_copy(update=boost_updates)
+        )
+        trace.append(
+            TraceEntry(
+                axis="vocal_effort_tier",
+                value=str(boost_updates["effort_tier"]),
+                source="retry_override",
+                priority=PRIORITY_QC_OR_REVIEW,
+            )
+        )
+        if (
+            not somber_vocal_mood
+            and spec.smile_intended is not True
+            and somber_source != "shot.prose.smile_cue"
+            and resolved_vocal_dynamics.minor_key_somber
+            and boost_updates["effort_tier"] == "belt_peak"
+        ):
+            somber_vocal_mood = True
+            trace.append(
+                TraceEntry(
+                    axis="somber_vocal_mood",
+                    value="true",
+                    source="vocal_dynamics.minor_key_peak",
+                    priority=PRIORITY_QC_OR_REVIEW,
+                )
+            )
+            from mvdirector.planning.prompts import SOMBER_LIPSYNC_NEGATIVE_TERMS
+
+            for chunk in SOMBER_LIPSYNC_NEGATIVE_TERMS.split(","):
+                _add_neg(chunk)
 
     return ResolvedShotIntent(
         shot_id=shot.id,

@@ -82,6 +82,7 @@ from mvdirector.models import (
     ImageRole,
     Manifest,
     ModelLimitInfo,
+    PropDesign,
     QCReport,
     ReferenceSet,
     RescueOption,
@@ -2959,6 +2960,68 @@ class ShotRunner:
                 suppressed.add(prop.id)
         return suppressed
 
+    def _approved_prop_performance_still(self, prop: PropDesign, shot: Shot) -> Path | None:
+        """First approved performance (or lipsync) still featuring ``prop`` for B-roll grounding."""
+        want_raw = shot.prop_states.get(prop.id)
+        want_state = prop.state_index(want_raw)
+        for preferred_type in (ShotType.PERFORMANCE, ShotType.LIPSYNC):
+            for other in self._manifest.shots:
+                if other.id == shot.id or other.type is not preferred_type or other.is_flashback:
+                    continue
+                if (
+                    other.still.status is not AssetStatus.PASSED
+                    and not other.still.is_reviewer_approved
+                ):
+                    continue
+                other_prop_ids = {
+                    p.id for p in self._manifest.visual_bible.resolve_props(other.props)
+                }
+                if prop.id not in other_prop_ids:
+                    continue
+                other_raw = other.prop_states.get(prop.id)
+                other_state = prop.state_index(other_raw)
+                if prop.states:
+                    eff_want = 0 if want_state is None else want_state
+                    eff_other = 0 if other_state is None else other_state
+                    if eff_want != eff_other:
+                        continue
+                elif (
+                    want_raw and other_raw and want_raw.strip().lower() != other_raw.strip().lower()
+                ):
+                    continue
+                attempt = (
+                    other.still.selected
+                    if (other.still.selected is not None and other.still.selected.path)
+                    else (other.still.best_attempt() or other.still.active_attempt())
+                )
+                if attempt is None or not attempt.path:
+                    continue
+                with suppress(ConfigError):
+                    cand = self._project.path(attempt.path)
+                    if cand.is_file():
+                        return cand
+        return None
+
+    def _legacy_still_template(
+        self,
+        shot: Shot,
+        prop_refs: Sequence[tuple[str, Path]],
+    ) -> WorkflowTemplate:
+        """Choose legacy ``still`` vs ``t2i`` template; prefer ``still`` for prop-bound B-roll."""
+        if shot.type.shows_singer:
+            return self._templates["still"]
+        t2i_tpl = self._templates["t2i"]
+        still_cand = self._templates.get("still")
+        if (
+            prop_refs
+            and not self._prop_slot_names(t2i_tpl)
+            and still_cand is not None
+            and bool(self._prop_slot_names(still_cand))
+            and "reference_image" not in still_cand.bindings.required
+        ):
+            return still_cand
+        return t2i_tpl
+
     def _prop_paths(
         self,
         shot: Shot,
@@ -3018,10 +3081,15 @@ class ShotRunner:
                     prop.id,
                 )
                 continue
-            if not prop.plate:
-                continue
-            path = self._project.path(prop.plate)
-            if not path.is_file():
+            path: Path | None = None
+            if prop.plate:
+                with suppress(ConfigError):
+                    cand = self._project.path(prop.plate)
+                    if cand.is_file():
+                        path = cand
+            if path is None and shot.type is ShotType.BROLL:
+                path = self._approved_prop_performance_still(prop, shot)
+            if path is None:
                 continue
             if not for_qc:
                 path = resolve_conditioning_asset_path(self._project, path)
@@ -3058,7 +3126,14 @@ class ShotRunner:
             )
             candidates.append((rank, prop.name, path))
         candidates.sort(key=lambda item: item[0])
-        return [(name, path) for _, name, path in candidates]
+        deduped: list[tuple[str, Path]] = []
+        seen_paths: set[Path] = set()
+        for _, name, path in candidates:
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            deduped.append((name, path))
+        return deduped
 
     def _active_prop_ids(
         self,
@@ -5359,7 +5434,7 @@ class ShotRunner:
                 still_tpl = (
                     profile.template
                     if profile is not None
-                    else self._templates["still" if shot.type.shows_singer else "t2i"]
+                    else self._legacy_still_template(shot, prop_refs)
                 )
                 is_tight_insert = self._is_tight_object_insert(shot, resolved=resolved_pre)
                 plate = self._plate_for(shot, template=still_tpl, resolved=resolved_pre)
@@ -7227,11 +7302,8 @@ class ShotRunner:
         elif active_profile is not None:
             template = active_profile.template
             params.update(self._sanitize_retry_params(template, attempt))
-        elif shot.type.shows_singer:
-            template = self._templates["still"]
-            params.update(self._sanitize_retry_params(template, attempt))
         else:
-            template = self._templates["t2i"]
+            template = self._legacy_still_template(shot, prop_refs)
             params.update(self._sanitize_retry_params(template, attempt))
         raw_mask = params.pop("repair_mask", None)
         raw_markup = params.pop("repair_markup", None)

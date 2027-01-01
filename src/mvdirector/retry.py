@@ -441,6 +441,33 @@ def model_limit_info(category: str) -> ModelLimitInfo | None:
     )
 
 
+_VOCAL_EFFORT_FAILURE_METRICS: tuple[str, ...] = (
+    "vitality_blocked_waiver",
+    "upper_face_blocked_waiver",
+    "upper_face_frozen",
+    "frozen_upper_face",
+)
+
+
+def is_vocal_effort_failure(shot: Shot, qc: QCReport | None) -> bool:
+    """True when a LIPSYNC video QC failed due to flat/frozen upper-face or static delivery."""
+    if shot.type is not ShotType.LIPSYNC or qc is None or qc.passed:
+        return False
+    for check in qc.failed_checks:
+        if is_vision_unverified_check(check) or is_advisory_check(check):
+            continue
+        m = check.metrics
+        if any(m.get(key, 0.0) >= 0.5 for key in _VOCAL_EFFORT_FAILURE_METRICS):
+            return True
+        if (
+            check.name == "temporal"
+            and check.hard
+            and "almost static" in (check.detail or "").lower()
+        ):
+            return True
+    return False
+
+
 def is_background_drift_failure(qc: QCReport | None) -> bool:
     """True when hard vision_spec/vision_artifacts failed on background drift or intrusion."""
     if qc is None or qc.passed:
@@ -891,6 +918,7 @@ class RetryAction(BaseModel):
     framing: Framing | None = None
     face_visibility: FaceVisibilityMode | None = None
     camera_move: CameraMove | None = None
+    vocal_effort_boost: bool = False
     restart_still: bool = False
     restart_note: str | None = None
     escalate_profile: bool = False
@@ -1035,6 +1063,8 @@ def _is_prompt_failure_check(check: CheckResult) -> bool:
     if check.name in _PROMPT_FAILURE_CHECKS:
         return True
     if _has_structural_still_failure((check,)):
+        return True
+    if any(check.metrics.get(key, 0.0) >= 0.5 for key in _VOCAL_EFFORT_FAILURE_METRICS):
         return True
     return (
         check.name == "temporal" and check.hard and "almost static" in (check.detail or "").lower()
@@ -2120,9 +2150,11 @@ class RetryPolicy:
                     motion_prose = "Clear continuous natural subject movement throughout the clip."
                 elif issues or last_report is not None:
                     motion_prose = "Steady grounded delivery with natural continuous motion."
+        vocal_boost = is_vocal_effort_failure(shot, last_report)
         return RetryAction(
             unbind_props=unbind,
             camera_move=camera_move,
+            vocal_effort_boost=vocal_boost,
             restart_still=restart_still,
             restart_note=restart_note,
             motion_action=motion_prose,
@@ -2345,6 +2377,24 @@ class RetryPolicy:
                     accepted_lever_records.append(
                         ("retry_override.camera_move", action.camera_move.value)
                     )
+            latest_qc = next(
+                (
+                    a.qc
+                    for a in reversed(state.attempts)
+                    if a.number > state.strategy_reset_through and a.qc is not None
+                ),
+                None,
+            )
+            should_boost_effort = shot.type is ShotType.LIPSYNC and (
+                action.vocal_effort_boost or is_vocal_effort_failure(shot, latest_qc)
+            )
+            if (
+                should_boost_effort
+                and not (existing_eff and existing_eff.vocal_effort_boost)
+                and _accept_lever("retry_override.vocal_effort_boost", "true")
+            ):
+                patch_kwargs["vocal_effort_boost"] = True
+                accepted_lever_records.append(("retry_override.vocal_effort_boost", "true"))
 
         candidate_patch = RetryOverride(**patch_kwargs) if patch_kwargs else None
 

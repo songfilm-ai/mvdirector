@@ -40,6 +40,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     WardrobeState,
+    effective_vocal_effort_tier,
     reflected_view,
 )
 from mvdirector.planning.compiled import (
@@ -201,8 +202,11 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        character's shoulder), unrequested duplication of a singular focal prop (two copies of
        an object the spec calls singular; never penalize natural multiples like books on a shelf),
        or wrong/severely malformed focal prop geometry (object rendered as an unrelated object
-       category, missing a defining structural component, or warped/overlapping mechanical
-       geometry).
+       category, missing a defining structural component, warped/merged/irregular repeating
+       mechanical geometry such as keys, strings, frets, gears, spokes, valves, or dials,
+       substituted material textures contradicting the prop's description or locked condition, or
+       impossible ignition/combustion sources where flames, fire, or embers erupt from solid
+       non-combustible surfaces without a plausible fuel, wick, burner, or fixture).
     8. Chirality flips: asymmetric scars, moles, tattoos, jewelry, hair partings, or handedness
        flipping left-to-right against the reference image or between frames.
     9. Structural completeness & physical containment: vehicles, furniture, or major props that
@@ -584,8 +588,12 @@ Describe concretely:
 - props_and_objects: notable foreground/midground objects and their physical state (e.g. lit vs
   unlit, intact vs broken, missing/extra mechanical parts, any extra/spontaneous/vanishing
   handheld props, any physically fused hybrid props such as one object growing out of another,
-  any duplicated singular focal props, or grossly implausible prop-to-subject scale including
-  absurdly oversized or floating props near frame edges or upper third), structural
+  any duplicated singular focal props, malformed repeating mechanical geometry (warped or merged
+  keys, strings, frets, gears, spokes, valves, or dials), impossible ignition or combustion
+  sources (fire or flames erupting from solid non-combustible surfaces with no fuel, wick, or
+  burner), substituted material textures contradicting the prop's material/condition, or
+  grossly implausible prop-to-subject scale including absurdly oversized or floating props near
+  frame edges or upper third), structural
   completeness and semantic orientation of vehicles or major props within the scene (any missing
   doors, wheels, front/rear halves, gutted interiors, detached/floating seats outside a cabin,
   mismatched front/rear vehicle lights, or duplicated/wrong-side controls relative to the
@@ -648,7 +656,9 @@ Score from 0 to 1:
   broken eyelines/blinks, hovering/clipping contact physics, frozen mid-air levitation lacking
   active jump biomechanics, lockstep crowds, shadow pops, waxy or plastic skin (in realistic
   styles), extra/vanishing/morphing handheld props, prop-to-prop fusion, unrequested duplication
-  of a singular focal prop, wrong/severely malformed focal prop geometry, grossly implausible prop
+  of a singular focal prop, wrong/severely malformed focal prop geometry (including malformed
+  repeating mechanical geometry, impossible ignition/combustion sources, or substituted material
+  textures contradicting a hero prop's locked condition), grossly implausible prop
   scale, extra deformed figures in b-roll, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors, wheels, or halves
   unless explicitly requested; detached/floating seats outside a cabin), mirror-reflection
@@ -1861,22 +1871,21 @@ def _build_shot_dynamic_spec(
         and not shot_staging_hides_mouth(shot)
         and effective_framing is not Framing.WIDE
     ):
-        vd = shot.vocal_dynamics
-        v_regime = vd.delivery_regime if vd is not None else "normal"
-        v_intensity = vd.intensity if vd is not None else max(0.0, min(1.0, float(shot.intensity)))
-        if v_regime == "whisper" or (v_regime == "normal" and v_intensity < 0.32):
+        tier = effective_vocal_effort_tier(shot.vocal_dynamics, shot.intensity)
+        if tier == "intimate":
             lines.append(
                 "Vocal vitality (frames 2 -> N — applies in both full and approved-Frame-1 delta "
                 "audits): intimate/whisper delivery — subtle eye focus, soft blinks, gentle brow "
                 "tension, and calm restraint are appropriate; only penalize completely frozen "
                 "mannequin stiffness."
             )
-        elif v_regime == "belt" or (v_regime == "normal" and v_intensity >= 0.72):
+        elif tier == "belt_peak":
             lines.append(
                 "Vocal vitality (frames 2 -> N — applies in both full and approved-Frame-1 delta "
-                "audits): high-energy belted delivery — require expressive eyes, lifted/engaged "
-                "brows, visible breath, and natural head/shoulder phrasing; fail spec_match "
-                "(<= 0.45) if only the mouth hinges while the upper face and head remain frozen."
+                "audits): high-energy belted delivery — require expressive eyes, lifted/furrowed "
+                "brows, visible jaw/neck tension and chest-shoulder breath, and natural head "
+                "phrasing; fail spec_match (<= 0.45) if only the mouth hinges while the upper "
+                "face and head remain frozen."
             )
         else:
             lines.append(
@@ -2141,7 +2150,20 @@ def _build_shot_dynamic_spec(
         if prop.id not in allowed_prop_ids:
             continue
         desc = f": {prop.description}" if prop.description else ""
-        lines.append(f"Hero prop ({prop.name}){desc}")
+        cond = (
+            f" | Locked condition: {prop.condition_invariant}" if prop.condition_invariant else ""
+        )
+        lines.append(f"Hero prop ({prop.name}){desc}{cond}")
+    if eff_kind is AssetKind.STILL and (shot.type is ShotType.BROLL or bool(allowed_prop_ids)):
+        lines.append(
+            "Physical plausibility audit (still): verify repeating mechanical geometry (keys, "
+            "strings, frets, gears, spokes, valves, dials, repeating architectural fixtures) has "
+            "regular, unmerged structure; verify any flame, fire, ember, or light source has a "
+            "plausible physical fuel, wick, burner, or fixture (fail artifact_free <= 0.40 if "
+            "fire erupts from a solid non-combustible surface); and verify materials and surface "
+            "condition match each hero prop's description and Locked condition rather than "
+            "substituting unrelated textures or unrequested decay."
+        )
     exclusions: list[str] = []
     seen_exclusions: set[str] = set()
     for item in [
@@ -2228,25 +2250,26 @@ def _build_shot_dynamic_spec(
 
 
 def hero_prop_names(manifest: Manifest, shot: Shot) -> list[str]:
-    """Props in ``shot`` that carry a locked plate or typed states (recurring hero props)."""
+    """Props in ``shot`` with a locked plate, condition invariant, or typed states."""
     return [
         p.name
         for p in manifest.visual_bible.resolve_props(shot.props)
-        if p.plate or p.states or shot.prop_states.get(p.id)
+        if p.plate or p.condition_invariant or p.states or shot.prop_states.get(p.id)
     ]
 
 
 def hero_prop_rubric(names: Sequence[str]) -> str:
-    """Silhouette and scale consistency audit against attached prop references."""
+    """Silhouette, material/condition, and scale consistency audit against prop references."""
     return (
         f"Hero prop continuity ({', '.join(names)}): compare each against its attached prop "
         "REFERENCE image (if attached) AND against hand/body proportions appropriate to the "
         "project's visual style. Its silhouette, proportions, scale relative to human "
-        "hands/performer, and resting surface must match; only the state named in the "
-        "specification may change. List in 'prop_drift' the name of each hero prop whose "
-        "geometry, scale or support was reinvented or drawn implausibly oversized/undersized "
-        "next to hands or body (empty when consistent). Scale that is deliberately stylized or "
-        "exaggerated to match the project's look is not drift."
+        "hands/performer, material texture, locked surface condition, and resting surface must "
+        "match; only the state named in the specification may change. List in 'prop_drift' the "
+        "name of each hero prop whose geometry, scale, material/condition, or support was "
+        "reinvented, decayed against its Locked condition, or drawn implausibly "
+        "oversized/undersized next to hands or body (empty when consistent). Scale that is "
+        "deliberately stylized or exaggerated to match the project's look is not drift."
     )
 
 

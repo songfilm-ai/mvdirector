@@ -1391,6 +1391,12 @@
           "title": "Scale Anchor",
           "type": "string"
         },
+        "condition_invariant": {
+          "default": "",
+          "description": "Locked surface/maintenance condition of a recurring instrument or hero set-piece that must hold across shots unless states[] explicitly transforms it (e.g. 'intact polished finish and taut hardware'). Prevents surrounding set decay from mutating the prop's material state.",
+          "title": "Condition Invariant",
+          "type": "string"
+        },
         "is_plural": {
           "default": false,
           "description": "Whether this prop is naturally plural (e.g. gloves, boots) for clean grammar.",
@@ -1696,6 +1702,12 @@
           "default": false,
           "description": "Pin end_image to start still on video retry for drifted locked-off shots.",
           "title": "Flf2V Static Pin",
+          "type": "boolean"
+        },
+        "vocal_effort_boost": {
+          "default": false,
+          "description": "Escalate hands-free vocal effort tier on video retry after flat or frozen vocal delivery.",
+          "title": "Vocal Effort Boost",
           "type": "boolean"
         }
       },
@@ -3819,6 +3831,30 @@
           ],
           "title": "Delivery Regime",
           "type": "string"
+        },
+        "effort_tier": {
+          "anyOf": [
+            {
+              "enum": [
+                "intimate",
+                "moderate",
+                "belt_peak"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Normalized per-shot stem/RMS vocal energy tier ('intimate', 'moderate', or 'belt_peak') persisted from structured audio analysis.",
+          "title": "Effort Tier"
+        },
+        "minor_key_somber": {
+          "default": false,
+          "description": "True when structured Analysis.musical_features indicates minor mode with a non-bright-club tonal profile, informing the somber vocal peak smile guard unless ShotSpec.smile_intended is True.",
+          "title": "Minor Key Somber",
+          "type": "boolean"
         },
         "breath_intake": {
           "default": false,
