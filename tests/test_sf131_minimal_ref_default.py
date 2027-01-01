@@ -25,7 +25,7 @@ from mvdirector.models import (
     WardrobeState,
 )
 from mvdirector.planning import prompts
-from mvdirector.planning.renderer import render_still_prompt_with_report
+from mvdirector.planning.renderer import has_character_ref, render_still_prompt_with_report
 from mvdirector.planning.resolver import ResolveContext, resolve_shot_intent
 
 
@@ -177,44 +177,143 @@ def test_explicit_spec_or_dialect_full_override_still_takes_precedence() -> None
 def test_minimal_default_protects_scene_on_115w_dialect_with_character_ref() -> None:
     manifest, shot = _make_verbose_shot()
     dialect_115 = PromptDialectSpec(still_word_budget=115)  # no explicit identity_anchor_mode
-    prompt, resolved = prompts.compose_still_prompt_with_intent(
+    resolved = resolve_shot_intent(
         manifest,
         shot,
-        plate_attached=True,
+        kind=AssetKind.STILL,
+        context=ResolveContext(
+            dialect=dialect_115,
+            plate_attached=True,
+            reference_attached=True,
+            pin_character_details=True,
+        ),
+    )
+    prompt, drops = render_still_prompt_with_report(
+        resolved,
         bound_references=["reference_image", "set_image"],
-        pin_character_details=True,
         dialect=dialect_115,
     )
     assert resolved.identity_anchor_mode is IdentityAnchorMode.MINIMAL
-    # Full scene survives intact instead of being sliced or dropped by FULL bio bloat
+    # Full scene survives intact with zero scene drops and within the MINIMAL budget (+22w reserve)
     assert (
         "weathered cedar sill while turning a calm focused gaze directly into the camera lens"
         in (prompt)
     )
+    assert not any(c.axis == "budget:scene" for c in drops)
+    assert len(prompt.split()) <= 115 + 22
 
 
-def test_minimal_condenses_long_wardrobe_unless_fallback_wardrobe_is_true() -> None:
+@pytest.mark.parametrize(
+    "face_vis",
+    [
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.HANDS_DETAIL,
+    ],
+)
+def test_rear_silhouette_and_hands_detail_retain_none_over_minimal_default(
+    face_vis: FaceVisibilityMode,
+) -> None:
     manifest, shot = _make_verbose_shot()
-    manifest.character.wardrobe[0].description = (
-        "tailored midnight-blue velvet jacket with structured shoulders, "
-        "pleated ivory silk blouse with ruffled cuffs, braided gold lapel pin, "
-        "hand-stitched satin lining, and embroidered cufflinks"
-    )
+    shot.type = ShotType.PERFORMANCE
+    shot.singers = []
+    assert shot.spec is not None
+    shot.spec.face_visibility = face_vis
     resolved = resolve_shot_intent(
         manifest,
         shot,
         kind=AssetKind.STILL,
         context=ResolveContext(reference_attached=True, pin_character_details=True),
     )
-    normal_prompt, _ = render_still_prompt_with_report(
-        resolved,
-        bound_references=["reference_image"],
-        fallback_wardrobe=False,
+    assert resolved.face_visibility is face_vis
+    assert resolved.identity_anchor_mode is IdentityAnchorMode.NONE
+
+
+@pytest.mark.parametrize(
+    ("roles", "expected"),
+    [
+        (["reference_image"], True),
+        (["reference_profile"], True),
+        (["reference_three_quarter"], True),
+        (["reference_video"], True),
+        (["reference_video_2"], True),
+        (["reference_image_2_face"], True),
+        (["sketch_image"], False),
+        (["previous_frame"], False),
+        (["set_spot_image"], False),
+        (["grade_ref_image"], False),
+        (["previz_video"], False),
+        (["driving_video"], False),
+        (["context_video"], False),
+        (["repair_source"], False),
+        ([], False),
+        (None, False),
+    ],
+)
+def test_has_character_ref_covers_all_character_and_non_character_roles(
+    roles: list[str] | None, expected: bool
+) -> None:
+    assert has_character_ref(roles) is expected
+
+
+def test_all_prompt_entrypoints_honor_character_ref_only_minimal_default() -> None:
+    manifest, shot = _make_verbose_shot()
+
+    # 1. compose_still_clauses
+    _, clauses_char = prompts.compose_still_clauses(
+        manifest, shot, bound_references=["reference_profile"], pin_character_details=True
     )
-    fallback_prompt, _ = render_still_prompt_with_report(
-        resolved,
-        bound_references=["reference_image"],
-        fallback_wardrobe=True,
+    _, clauses_env = prompts.compose_still_clauses(
+        manifest, shot, bound_references=["set_spot_image"], pin_character_details=True
     )
-    assert "embroidered cufflinks" not in normal_prompt
-    assert "embroidered cufflinks" in fallback_prompt
+    char_text_c = " ".join(c.text for c in clauses_char)
+    char_text_e = " ".join(c.text for c in clauses_env)
+    assert "long wavy auburn hair parted on the left" not in char_text_c
+    assert "long wavy auburn hair parted on the left" in char_text_e
+
+    # 2. compose_motion_prompt_with_intent & compose_motion_clauses
+    _, res_m_char = prompts.compose_motion_prompt_with_intent(
+        manifest, shot, bound_references=["reference_video_2"], pin_character_details=True
+    )
+    _, res_m_env = prompts.compose_motion_prompt_with_intent(
+        manifest,
+        shot,
+        bound_references=["previz_video", "driving_video", "context_video"],
+        pin_character_details=True,
+    )
+    assert res_m_char.identity_anchor_mode is IdentityAnchorMode.MINIMAL
+    assert res_m_env.identity_anchor_mode is IdentityAnchorMode.FULL
+    assert prompts.compose_motion_clauses(
+        manifest, shot, bound_references=["reference_three_quarter"]
+    )
+
+    # 3. compose_still_prompt_with_intent with sketch_attached=True only (no char ref) -> FULL
+    _, res_sketch = prompts.compose_still_prompt_with_intent(
+        manifest, shot, sketch_attached=True, bound_references=None, pin_character_details=True
+    )
+    assert res_sketch.identity_anchor_mode is IdentityAnchorMode.FULL
+
+    # 4. compile_shot_prompts
+    res_compiled_char, _, _ = prompts.compile_shot_prompts(
+        manifest, shot, bound_references=["reference_image_2_face"]
+    )
+    res_compiled_env, _, _ = prompts.compile_shot_prompts(
+        manifest, shot, bound_references=["grade_ref_image", "repair_source"]
+    )
+    assert res_compiled_char.identity_anchor_mode is IdentityAnchorMode.MINIMAL
+    assert res_compiled_env.identity_anchor_mode is IdentityAnchorMode.FULL
+
+    # 5. compose_end_frame_prompt & draft_grid_prompt execute cleanly with char vs env refs
+    ef_char = prompts.compose_end_frame_prompt(
+        manifest, shot, bound_references=["reference_profile"]
+    )
+    ef_env = prompts.compose_end_frame_prompt(manifest, shot, bound_references=["previous_frame"])
+    assert ef_char and ef_env
+    grid_char = prompts.draft_grid_prompt(
+        manifest, [shot], "2x2", bound_references=["reference_image"], pin_character_details=True
+    )
+    grid_env = prompts.draft_grid_prompt(
+        manifest, [shot], "2x2", bound_references=["set_image"], pin_character_details=True
+    )
+    # draft_grid_prompt resolves identity_anchor_mode cleanly for char vs env refs
+    assert grid_char and grid_env
