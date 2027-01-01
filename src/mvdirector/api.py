@@ -1458,6 +1458,11 @@ def audit_reference_sheet(
     """Audit a candidate character reference sheet for cross-panel and source-photo continuity."""
     project = open_project(project_dir)
     manifest = project.load_manifest()
+    # Describe the sheet to the judge by its recorded layout (e.g. a 2x2 grid turnaround on a
+    # default 'row' project), falling back to the project layout.
+    sheet_layout = (
+        reference_mod.recorded_sheet_layout(Path(image)) or project.config.reference.layout
+    )
     if llm_client is not None:
         judge = VisionJudge(llm_client, extra_learned_rules=project.config.planning.learned_rules)
         return reference_mod.audit_reference_sheet(
@@ -1466,7 +1471,7 @@ def audit_reference_sheet(
             judge=judge,
             character_id=character,
             state_id=state,
-            layout=project.config.reference.layout,
+            layout=sheet_layout,
             min_score=min_score,
             source_photos=source_photos,
         )
@@ -1480,7 +1485,7 @@ def audit_reference_sheet(
             judge=judge,
             character_id=character,
             state_id=state,
-            layout=project.config.reference.layout,
+            layout=sheet_layout,
             min_score=min_score,
             source_photos=source_photos,
         )

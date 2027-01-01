@@ -1094,6 +1094,12 @@ def _read_sheet_metadata_sidecar(image_path: Path) -> _SheetMetadata | None:
     return _SheetMetadata(layout=layout, panel_names=panel_names)
 
 
+def recorded_sheet_layout(image_path: Path) -> ReferenceLayout | None:
+    """Return the layout recorded in ``<image>.layout.json`` for a candidate sheet, if any."""
+    meta = _read_sheet_metadata_sidecar(image_path)
+    return meta.layout if meta is not None else None
+
+
 def _check_writable_sheet_sidecar(image_path: Path) -> Path:
     """Return ``<image>.layout.json`` after verifying it is neither a symlink nor a non-file."""
     sidecar = sheet_metadata_sidecar_path(image_path)

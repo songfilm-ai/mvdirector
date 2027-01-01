@@ -1154,3 +1154,37 @@ def test_lock_reference_sidecar_metadata_and_security_guards(project, staged, tm
     long_row = make_sheet(tmp_path / ("r" * 246 + ".png"), "row")
     locked_long = reference.lock_reference(project, staged, long_row, state_id="bare")
     assert locked_long.layout == "row"
+
+
+def test_api_audit_uses_recorded_candidate_layout_over_project_layout(tmp_path, monkeypatch):
+    """A 2x2 grid candidate on a default 'row' project is judged as a grid, not a row sheet."""
+    from types import SimpleNamespace
+
+    from mvdirector import api
+    from mvdirector.generation import reference as reference_mod
+
+    seen: list[str] = []
+
+    def fake_audit(image, manifest, **kwargs):
+        seen.append(kwargs["layout"])
+        return True, None
+
+    fake_project = SimpleNamespace(
+        load_manifest=lambda: None,
+        config=SimpleNamespace(
+            reference=SimpleNamespace(layout="row"),
+            planning=SimpleNamespace(learned_rules=[]),
+        ),
+    )
+    monkeypatch.setattr(api, "open_project", lambda _ref: fake_project)
+    monkeypatch.setattr(reference_mod, "audit_reference_sheet", fake_audit)
+
+    grid = tmp_path / "hero_candidate_01.png"
+    Image.new("RGB", (64, 64), "gray").save(grid)
+    reference_mod._write_sheet_metadata_sidecar(grid, "grid")
+    plain = tmp_path / "legacy_candidate.png"
+    Image.new("RGB", (160, 64), "gray").save(plain)
+
+    api.audit_reference_sheet(tmp_path, grid, llm_client=object())
+    api.audit_reference_sheet(tmp_path, plain, llm_client=object())
+    assert seen == ["grid", "row"]
