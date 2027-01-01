@@ -14,6 +14,7 @@ edits of the first, changing only the clothes, so it is the same person in every
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -967,8 +968,6 @@ def _read_json_sidecar(
     error_cls: type[MVDError] = MVDError,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Safely read a regular, bounded JSON object sidecar, always refusing symlinks."""
-    if sidecar.is_symlink():
-        raise error_cls(f"Refusing to read symlinked {label}: {sidecar}")
     try:
         st = os.lstat(sidecar)
     except FileNotFoundError:
@@ -993,13 +992,19 @@ def _read_json_sidecar(
         log.warning("Skipping oversized %s (%d bytes): %s", label, st.st_size, sidecar)
         return None, None
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(sidecar, flags)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
-        if sidecar.is_symlink():
+        is_symlink = exc.errno == errno.ELOOP
+        if not is_symlink:
+            try:
+                is_symlink = sidecar.is_symlink()
+            except OSError:
+                is_symlink = False
+        if is_symlink:
             raise error_cls(f"Refusing to read symlinked {label}: {sidecar}") from exc
         if strict:
             raise error_cls(f"Could not read {label} {sidecar}: {exc}") from exc
@@ -1090,9 +1095,15 @@ def _read_sheet_metadata_sidecar(image_path: Path) -> _SheetMetadata | None:
 def _check_writable_sheet_sidecar(image_path: Path) -> Path:
     """Return ``<image>.layout.json`` after verifying it is neither a symlink nor a non-file."""
     sidecar = sheet_metadata_sidecar_path(image_path)
-    if sidecar.is_symlink():
+    try:
+        st = os.lstat(sidecar)
+    except FileNotFoundError:
+        return sidecar
+    except OSError as exc:
+        raise ConfigError(f"Could not inspect reference layout sidecar {sidecar}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
         raise ConfigError(f"Refusing to overwrite symlinked reference layout sidecar: {sidecar}")
-    if sidecar.exists() and not sidecar.is_file():
+    if not stat.S_ISREG(st.st_mode):
         raise ConfigError(f"Reference layout sidecar is not a regular file: {sidecar}")
     return sidecar
 
@@ -1115,8 +1126,34 @@ def _write_sheet_metadata_sidecar(
 def _remove_sheet_metadata_sidecar(image_path: Path) -> None:
     """Remove any stale ``<image>.layout.json`` sidecar, refusing symlinks."""
     sidecar = _check_writable_sheet_sidecar(image_path)
-    if sidecar.exists():
+    try:
         sidecar.unlink(missing_ok=True)
+    except OSError as exc:
+        raise ConfigError(f"Could not remove reference layout sidecar {sidecar}: {exc}") from exc
+
+
+def _manifest_sheet_metadata(
+    project: Project,
+    image: Path,
+    existing: ReferenceSet | None,
+) -> _SheetMetadata | None:
+    """Return persisted manifest layout metadata when re-locking an already-locked sheet."""
+    if existing is None or not existing.sheet or existing.layout is None:
+        return None
+    try:
+        same_sheet = image.resolve() == project.path(existing.sheet).resolve()
+    except (OSError, ConfigError):
+        return None
+    if not same_sheet:
+        return None
+    expected_count = 3 if existing.layout == "headless_3panel" else 4
+    keys = tuple(existing.panels)
+    panel_names = (
+        keys
+        if len(keys) == expected_count and all(k in _ALLOWED_SHEET_PANEL_NAMES for k in keys)
+        else None
+    )
+    return _SheetMetadata(layout=existing.layout, panel_names=panel_names)
 
 
 def _validate_lock_layout(layout: str | None) -> str | None:
@@ -1488,12 +1525,15 @@ def lock_reference(
     sheet = load_rgb_candidate(image, "Reference")
     char_id, character, key, prefix = target_state(manifest, state_id, character_id)
     config = project.config.reference
+    existing = character.references.get(key)
 
     effective_layout: ReferenceLayout | None = None
     effective_panel_names: tuple[str, ...] | None = None
     cropped_panels: dict[str, Image.Image] = {}
     if split:
-        sidecar = _read_sheet_metadata_sidecar(image)
+        sidecar = _read_sheet_metadata_sidecar(image) or _manifest_sheet_metadata(
+            project, image, existing
+        )
         effective_layout, effective_panel_names = _resolve_lock_layout(
             requested_layout=requested_layout,
             config_layout=config.layout,
@@ -1532,7 +1572,6 @@ def lock_reference(
         )
     else:
         _remove_sheet_metadata_sidecar(sheet_path)
-    existing = character.references.get(key)
     reference = ReferenceSet(
         sheet=project.rel(sheet_path),
         panels=panels,
@@ -1789,6 +1828,8 @@ def seed_from_photos(
             default_order = ("front", "profile", "face", "back", "three_quarter")
         else:
             default_order = ("front", "profile", "three_quarter", "face", "back")
+        sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
+        _check_writable_sheet_sidecar(sheet_path)
         project.reference_dir.mkdir(parents=True, exist_ok=True)
         panel_dir = project.path(Path("assets") / "reference" / prefix)
         panel_dir.mkdir(parents=True, exist_ok=True)
@@ -1830,8 +1871,6 @@ def seed_from_photos(
         sheet_img = _compose_photo_grid(
             loaded_images, sheet_size, background=config.background, grid=grid
         )
-        sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
-        _check_writable_sheet_sidecar(sheet_path)
         atomic_save_png(sheet_img, sheet_path)
         remove_derived_cutout(project.root, sheet_path)
         if direct_sheet_layout is not None:
@@ -1957,9 +1996,17 @@ def seed_from_photos(
             f"{candidates[0].name} is {chosen.width}x{chosen.height}, which does not match "
             f"'{effective_layout}' layout aspect ratio ({low}..{high})."
         )
-    project.reference_dir.mkdir(parents=True, exist_ok=True)
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
     _check_writable_sheet_sidecar(sheet_path)
+    split_panels = split_sheet(
+        chosen, effective_layout, config.panel_inset, panel_names=panel_names
+    )
+    if effective_layout == "grid":
+        split_panels, panel_warnings = assign_grid_panels_by_content(split_panels)
+        for warning in panel_warnings:
+            log.warning("Seeded reference %s: %s", prefix, warning)
+
+    project.reference_dir.mkdir(parents=True, exist_ok=True)
     atomic_save_png(chosen, sheet_path)
     remove_derived_cutout(project.root, sheet_path)
     _write_sheet_metadata_sidecar(sheet_path, typed_layout, panel_names=panel_names)
@@ -1968,13 +2015,6 @@ def seed_from_photos(
     panel_dir.mkdir(parents=True, exist_ok=True)
     panel_rel_map = {}
     panel_paths = {}
-    split_panels = split_sheet(
-        chosen, effective_layout, config.panel_inset, panel_names=panel_names
-    )
-    if effective_layout == "grid":
-        split_panels, panel_warnings = assign_grid_panels_by_content(split_panels)
-        for warning in panel_warnings:
-            log.warning("Seeded reference %s: %s", prefix, warning)
     for name, crop in split_panels.items():
         path = project.path(Path("assets") / "reference" / prefix / f"{prefix}_{name}.png")
         atomic_save_png(crop, path)

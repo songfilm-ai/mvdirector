@@ -313,3 +313,35 @@ def test_seed_generate_grid_nolock_then_lock_reference_on_default_row_project(
     locked_noback = api.lock_reference(project.root, res_noback.candidates[0], inset=0.0)
     assert locked_noback.layout == "grid"
     assert list(locked_noback.panels) == ["front", "profile", "three_quarter", "face"]
+
+
+def test_seed_direct_refuses_symlinked_sheet_sidecar_without_mutating_panels(
+    project, analysis, tmp_path
+) -> None:
+    """Direct photo seeding rejects a symlinked destination sidecar before overwriting panels."""
+    from mvdirector.generation import reference as ref_mod
+
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    project.save_manifest(manifest)
+
+    photo_a = tmp_path / "photo_a.png"
+    photo_b = tmp_path / "photo_b.png"
+    Image.new("RGB", (256, 256), (30, 60, 90)).save(photo_a)
+    Image.new("RGB", (256, 256), (200, 100, 40)).save(photo_b)
+
+    initial = api.seed_reference_from_photos(project.root, [photo_a], mode="direct")
+    assert initial.sheet is not None
+    front_panel = initial.panels["front"]
+    before_panel_bytes = front_panel.read_bytes()
+    before_sheet_bytes = initial.sheet.read_bytes()
+
+    sidecar = ref_mod.sheet_metadata_sidecar_path(initial.sheet)
+    sidecar.unlink()
+    sidecar.symlink_to(tmp_path / "outside.json")
+    try:
+        with pytest.raises(ConfigError, match="symlinked reference layout sidecar"):
+            api.seed_reference_from_photos(project.root, [photo_b], mode="direct")
+        assert front_panel.read_bytes() == before_panel_bytes
+        assert initial.sheet.read_bytes() == before_sheet_bytes
+    finally:
+        sidecar.unlink(missing_ok=True)

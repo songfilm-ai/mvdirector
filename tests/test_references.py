@@ -1052,6 +1052,31 @@ def test_lock_reference_sidecar_metadata_and_security_guards(project, staged, tm
     assert recropped.layout == "grid"
     assert Image.open(project.path(recropped.panels["front"])).size == (700, 700)
 
+    # 3b) Re-locking / recropping in place still works even if <sheet>.layout.json is missing,
+    #     recovering layout & panel names from manifest.json and restoring the sidecar.
+    locked_sidecar = reference.sheet_metadata_sidecar_path(locked_sheet_path)
+    locked_sidecar.unlink()
+    recropped_manifest = reference.lock_reference(
+        project,
+        staged,
+        locked_sheet_path,
+        state_id="cape",
+        inset=0.0,
+        panel_bounds={
+            "front": (0, 0, 680, 680),
+            "profile": (768, 0, 1500, 680),
+            "back": (0, 768, 680, 1500),
+            "face": (768, 768, 1500, 1500),
+        },
+    )
+    assert recropped_manifest.layout == "grid"
+    assert list(recropped_manifest.panels) == ["front", "profile", "back", "face"]
+    assert Image.open(project.path(recropped_manifest.panels["front"])).size == (680, 680)
+    assert json.loads(locked_sidecar.read_text(encoding="utf-8")) == {
+        "layout": "grid",
+        "panel_names": list(reference.SEED_GRID_PANEL_NAMES),
+    }
+
     # 4) Switching to split=False (single portrait) clears stale .layout.json and sets layout=None.
     single_portrait = tmp_path / "single.png"
     Image.new("RGB", (800, 800), (90, 90, 90)).save(single_portrait)
@@ -1100,3 +1125,17 @@ def test_lock_reference_sidecar_metadata_and_security_guards(project, staged, tm
         assert locked_sheet_path.read_bytes() == before_bytes
     finally:
         dest_sidecar.unlink(missing_ok=True)
+
+    # 8) Non-regular destination sidecar (directory) is refused without mutating disk.
+    dest_sidecar.mkdir()
+    try:
+        with pytest.raises(ConfigError, match="not a regular file"):
+            reference.lock_reference(project, staged, plain_square, state_id="cape", layout="grid")
+        assert locked_sheet_path.read_bytes() == before_bytes
+    finally:
+        dest_sidecar.rmdir()
+
+    # 9) Valid image whose sidecar name exceeds NAME_MAX does not crash with unhandled OSError.
+    long_row = make_sheet(tmp_path / ("r" * 246 + ".png"), "row")
+    locked_long = reference.lock_reference(project, staged, long_row, state_id="bare")
+    assert locked_long.layout == "row"
