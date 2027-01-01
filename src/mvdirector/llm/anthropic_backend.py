@@ -109,6 +109,14 @@ class AnthropicChat(ChatBackend):
             else ()
         )
         self._timeout_error, self._transport_error = _http_error_types()
+        self._passthrough_stream_errors: tuple[type[BaseException], ...] = (
+            LLMError,
+            *self._unavailable,
+            *self._timeout_error,
+            *self._transport_error,
+            self._api_error,
+            *self._sdk_error,
+        )
         self._owned_client = False
         if client is None:
             options: dict[str, Any] = {"timeout": timeout}
@@ -197,6 +205,29 @@ class AnthropicChat(ChatBackend):
                 target_block["cache_control"] = {"type": "ephemeral"}
         return wire_system, wire_messages
 
+    def _consume_stream(self, stream: Any) -> Any:
+        get_final = stream.get_final_message
+        try:
+            response = get_final()
+        except self._passthrough_stream_errors:
+            raise
+        except AssertionError as exc:
+            raise LLMError("Anthropic API stream ended without a final message.") from exc
+        except (
+            AttributeError,
+            IndexError,
+            KeyError,
+            RecursionError,
+            RuntimeError,
+            TypeError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as exc:
+            raise LLMError(f"Anthropic API stream returned malformed data: {exc}") from exc
+        if response is None:
+            raise LLMError("Anthropic API stream ended without a final message.")
+        return response
+
     def _request_message(
         self,
         *,
@@ -223,16 +254,10 @@ class AnthropicChat(ChatBackend):
         try:
             if callable(stream_fn):
                 with stream_fn(**request_kwargs) as stream:
-                    try:
-                        response = stream.get_final_message()
-                    except AssertionError as exc:
-                        raise LLMError(
-                            "Anthropic API stream ended without a final message."
-                        ) from exc
-                if response is None:
-                    raise LLMError("Anthropic API stream ended without a final message.")
-                return response
+                    return self._consume_stream(stream)
             return messages_api.create(**request_kwargs)
+        except LLMError:
+            raise
         except self._unavailable as exc:
             raise LLMUnavailableError(f"Anthropic API call failed: {exc}") from exc
         except self._timeout_error as exc:
@@ -265,7 +290,19 @@ class AnthropicChat(ChatBackend):
             system=wire_system,
             messages=wire_messages,
         )
-        text = "".join(block.text for block in response.content if block.type == "text")
+        content = getattr(response, "content", None)
+        if content is None:
+            content_blocks: Any = ()
+        elif isinstance(content, str | bytes) or not hasattr(content, "__iter__"):
+            raise LLMError("Anthropic API returned malformed message content.")
+        else:
+            content_blocks = content
+        text = "".join(
+            block.text
+            for block in content_blocks
+            if getattr(block, "type", None) == "text"
+            and isinstance(getattr(block, "text", None), str)
+        )
         stop_reason = getattr(response, "stop_reason", None)
         if not text and stop_reason == "refusal":
             raise LLMError("Anthropic refused the request.")

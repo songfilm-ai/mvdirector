@@ -6,14 +6,15 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import threading
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
 import anthropic
 import httpx
-import httpx2
 import numpy as np
 import pytest
 from pydantic import BaseModel
@@ -22,6 +23,19 @@ from mvdirector.errors import LLMError, LLMQuotaError, LLMUnavailableError
 from mvdirector.llm.anthropic_backend import AnthropicChat
 from mvdirector.llm.base import CallTelemetry, TokenUsage, image_block, text_block
 from mvdirector.qc.common import is_transient_vision_error
+
+try:
+    import httpx2 as _httpx2
+except ImportError:  # pragma: no cover - anthropic SDK v0.x/v1.x uses httpx
+    _httpx2 = None  # type: ignore[assignment]
+
+_SDK_HTTPX: Any = (
+    _httpx2
+    if _httpx2 is not None
+    and hasattr(anthropic, "DefaultHttpxClient")
+    and issubclass(anthropic.DefaultHttpxClient, _httpx2.Client)
+    else httpx
+)
 
 
 class _Reply(BaseModel):
@@ -149,7 +163,7 @@ def _real_sdk_backend(
     max_retries: int = 0,
     timeout: float = 180.0,
 ) -> AnthropicChat:
-    http_client = httpx2.Client(transport=httpx2.MockTransport(handler), timeout=timeout)
+    http_client = _SDK_HTTPX.Client(transport=_SDK_HTTPX.MockTransport(handler), timeout=timeout)
     sdk_client = anthropic.Anthropic(
         api_key="test-key",
         max_retries=max_retries,
@@ -182,9 +196,9 @@ def test_anthropic_streams_sse_preserves_cache_control_and_usage() -> None:
         include_thinking=True,
     )
 
-    def _handler(request: httpx2.Request) -> httpx2.Response:
+    def _handler(request: Any) -> Any:
         recorded_bodies.append(json.loads(request.content))
-        return httpx2.Response(
+        return _SDK_HTTPX.Response(
             200,
             headers={"content-type": "text/event-stream"},
             content=sse_payload,
@@ -253,9 +267,9 @@ def test_anthropic_stream_handles_max_tokens_truncation_and_widening() -> None:
     )
 
     # 1. At ceiling max_tokens: fails fast without wasting a correction turn.
-    def _always_truncated(request: httpx2.Request) -> httpx2.Response:
+    def _always_truncated(request: Any) -> Any:
         calls.append(json.loads(request.content))
-        return httpx2.Response(
+        return _SDK_HTTPX.Response(
             200,
             headers={"content-type": "text/event-stream"},
             content=truncated_sse,
@@ -277,10 +291,10 @@ def test_anthropic_stream_handles_max_tokens_truncation_and_widening() -> None:
     telemetry.clear()
     responses = [truncated_sse, complete_sse]
 
-    def _widen_then_succeed(request: httpx2.Request) -> httpx2.Response:
+    def _widen_then_succeed(request: Any) -> Any:
         calls.append(json.loads(request.content))
         payload = responses.pop(0)
-        return httpx2.Response(
+        return _SDK_HTTPX.Response(
             200,
             headers={"content-type": "text/event-stream"},
             content=payload,
@@ -316,10 +330,10 @@ def test_anthropic_stream_handles_refusals(text_chunks: list[str], match: str) -
         output_tokens=10 if text_chunks else 0,
     )
 
-    def _handler(request: httpx2.Request) -> httpx2.Response:
+    def _handler(request: Any) -> Any:
         nonlocal calls
         calls += 1
-        return httpx2.Response(
+        return _SDK_HTTPX.Response(
             200,
             headers={"content-type": "text/event-stream"},
             content=sse_payload,
@@ -365,7 +379,7 @@ def test_anthropic_stream_maps_mid_stream_sse_error_events() -> None:
 
     overloaded = _sse_error_stream("overloaded_error", "Overloaded")
     with _real_sdk_backend(
-        lambda req: httpx2.Response(
+        lambda req: _SDK_HTTPX.Response(
             200, headers={"content-type": "text/event-stream"}, content=overloaded, request=req
         )
     ) as backend:
@@ -377,7 +391,7 @@ def test_anthropic_stream_maps_mid_stream_sse_error_events() -> None:
     quota = _sse_error_stream("rate_limit_error", "Your credit balance is too low")
     with (
         _real_sdk_backend(
-            lambda req: httpx2.Response(
+            lambda req: _SDK_HTTPX.Response(
                 200, headers={"content-type": "text/event-stream"}, content=quota, request=req
             )
         ) as backend,
@@ -386,8 +400,8 @@ def test_anthropic_stream_maps_mid_stream_sse_error_events() -> None:
         backend.complete_json(system="s", content=[text_block("p")], schema=_Reply)
 
 
-def test_anthropic_stream_maps_mid_stream_httpx2_timeout_and_transport_errors() -> None:
-    class _FailingByteStream(httpx2.SyncByteStream):
+def test_anthropic_stream_maps_mid_stream_sdk_timeout_and_transport_errors() -> None:
+    class _FailingByteStream(_SDK_HTTPX.SyncByteStream):
         def __init__(self, exc: Exception) -> None:
             self._exc = exc
 
@@ -411,9 +425,9 @@ def test_anthropic_stream_maps_mid_stream_httpx2_timeout_and_transport_errors() 
             raise self._exc
 
     # Empty-message ReadTimeout must still include "timed out" for transient classification.
-    for timeout_exc in (httpx2.ReadTimeout(""), httpx2.ReadTimeout("stream stalled")):
+    for timeout_exc in (_SDK_HTTPX.ReadTimeout(""), _SDK_HTTPX.ReadTimeout("stream stalled")):
         with _real_sdk_backend(
-            lambda req, exc=timeout_exc: httpx2.Response(
+            lambda req, exc=timeout_exc: _SDK_HTTPX.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 stream=_FailingByteStream(exc),
@@ -424,14 +438,15 @@ def test_anthropic_stream_maps_mid_stream_httpx2_timeout_and_transport_errors() 
                 backend.complete_json(system="s", content=[text_block("p")], schema=_Reply)
             assert is_transient_vision_error(exc_info.value) is True
 
-    # Mid-stream connection drop maps to LLMUnavailableError.
+    # Mid-stream connection drops and StreamError (a RuntimeError subclass) -> LLMUnavailableError.
     for transport_exc in (
-        httpx2.RemoteProtocolError("peer closed connection"),
-        httpx2.ReadError("connection reset by peer"),
+        _SDK_HTTPX.RemoteProtocolError("peer closed connection"),
+        _SDK_HTTPX.ReadError("connection reset by peer"),
+        _SDK_HTTPX.StreamClosed(),
     ):
         with (
             _real_sdk_backend(
-                lambda req, exc=transport_exc: httpx2.Response(
+                lambda req, exc=transport_exc: _SDK_HTTPX.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
                     stream=_FailingByteStream(exc),
@@ -447,7 +462,7 @@ def test_anthropic_stream_handles_empty_or_corrupt_sse_bodies() -> None:
     # Empty 200 SSE body (proxy closed stream before message_start): never leaks AssertionError.
     with (
         _real_sdk_backend(
-            lambda req: httpx2.Response(
+            lambda req: _SDK_HTTPX.Response(
                 200, headers={"content-type": "text/event-stream"}, content=b"", request=req
             )
         ) as backend,
@@ -458,7 +473,7 @@ def test_anthropic_stream_handles_empty_or_corrupt_sse_bodies() -> None:
     # Corrupt JSON in SSE event data: never leaks raw JSONDecodeError.
     with (
         _real_sdk_backend(
-            lambda req: httpx2.Response(
+            lambda req: _SDK_HTTPX.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 content=b"event: message_start\ndata: {corrupt\n\n",
@@ -472,7 +487,7 @@ def test_anthropic_stream_handles_empty_or_corrupt_sse_bodies() -> None:
     # Invalid UTF-8 bytes in SSE chunk: never leaks raw UnicodeDecodeError.
     with (
         _real_sdk_backend(
-            lambda req: httpx2.Response(
+            lambda req: _SDK_HTTPX.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 content=b"event: message_start\ndata: \xff\xfe\n\n",
@@ -484,11 +499,147 @@ def test_anthropic_stream_handles_empty_or_corrupt_sse_bodies() -> None:
         backend.complete_json(system="s", content=[text_block("p")], schema=_Reply)
 
 
+@pytest.mark.parametrize(
+    "raw_sse",
+    [
+        # Valid JSON missing required message field -> AttributeError inside SDK accumulator
+        _sse_event("message_start", {"type": "message_start"}),
+        # Valid JSON array / null instead of event object
+        b"event: message_start\ndata: []\n\n",
+        b"event: message_start\ndata: null\n\n",
+        # Out-of-range content block index -> IndexError inside SDK accumulator
+        _sse_event(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_bad_idx",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-stream-test",
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 0},
+                },
+            },
+        )
+        + _sse_event(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 5,
+                "delta": {"type": "text_delta", "text": "oops"},
+            },
+        ),
+        # message_delta missing usage -> AttributeError inside SDK accumulator
+        _sse_event(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_no_usage",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-stream-test",
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 0},
+                },
+            },
+        )
+        + _sse_event(
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        ),
+        # Text block with null text followed by text_delta -> TypeError inside SDK accumulator
+        _sse_event(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_null_text_delta",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-stream-test",
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 0},
+                },
+            },
+        )
+        + _sse_event(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": None},
+            },
+        )
+        + _sse_event(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": '{"mood": "calm"}'},
+            },
+        ),
+        # Text block with missing text key (ParsedTextBlock(text=None)) -> never leaks TypeError
+        _sse_event(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_missing_text",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-stream-test",
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 0},
+                },
+            },
+        )
+        + _sse_event(
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}},
+        )
+        + _sse_event("message_stop", {"type": "message_stop"}),
+    ],
+    ids=[
+        "missing-message",
+        "json-array-event",
+        "json-null-event",
+        "out-of-range-delta-index",
+        "message-delta-missing-usage",
+        "null-text-plus-delta",
+        "missing-text-field",
+    ],
+)
+def test_anthropic_stream_normalizes_malformed_sse_event_shapes(raw_sse: bytes) -> None:
+    with (
+        _real_sdk_backend(
+            lambda req: _SDK_HTTPX.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=raw_sse,
+                request=req,
+            )
+        ) as backend,
+        pytest.raises(LLMError) as exc_info,
+    ):
+        backend.complete_json(system="s", content=[text_block("p")], schema=_Reply)
+    assert not isinstance(exc_info.value, LLMUnavailableError)
+
+
 def test_anthropic_stream_preserves_http_status_classification_and_sdk_retries() -> None:
     # 401 -> LLMUnavailableError
     with (
         _real_sdk_backend(
-            lambda req: httpx2.Response(
+            lambda req: _SDK_HTTPX.Response(
                 401,
                 json={
                     "type": "error",
@@ -503,7 +654,7 @@ def test_anthropic_stream_preserves_http_status_classification_and_sdk_retries()
 
     # 504 -> transient LLMError (not LLMUnavailableError)
     with _real_sdk_backend(
-        lambda req: httpx2.Response(504, text="504 Gateway Timeout", request=req)
+        lambda req: _SDK_HTTPX.Response(504, text="504 Gateway Timeout", request=req)
     ) as backend:
         with pytest.raises(LLMError, match="504|Gateway Timeout") as exc_info:
             backend.complete_json(system="s", content=[text_block("p")], schema=_Reply)
@@ -514,14 +665,14 @@ def test_anthropic_stream_preserves_http_status_classification_and_sdk_retries()
     attempts = 0
     ok_sse = _build_sse_stream(text_chunks=['{"mood": "calm", "intensity": 0.4}'])
 
-    def _flaky(request: httpx2.Request) -> httpx2.Response:
+    def _flaky(request: Any) -> Any:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            return httpx2.Response(
+            return _SDK_HTTPX.Response(
                 503, headers={"retry-after": "0"}, text="overloaded", request=request
             )
-        return httpx2.Response(
+        return _SDK_HTTPX.Response(
             200, headers={"content-type": "text/event-stream"}, content=ok_sse, request=request
         )
 
@@ -541,9 +692,9 @@ def test_anthropic_stream_propagates_timeout_to_sdk_requests() -> None:
     ok_sse = _build_sse_stream(text_chunks=['{"mood": "crisp", "intensity": 0.6}'])
 
     class _SpyHttpClient(anthropic.DefaultHttpxClient):
-        def send(self, request: httpx2.Request, *args: Any, **kwargs: Any) -> httpx2.Response:
+        def send(self, request: Any, *args: Any, **kwargs: Any) -> Any:
             seen_timeouts.append(request.extensions.get("timeout"))
-            return httpx2.Response(
+            return _SDK_HTTPX.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 content=ok_sse,
@@ -564,8 +715,8 @@ def test_anthropic_stream_propagates_timeout_to_sdk_requests() -> None:
 def test_anthropic_stream_cancellation_closes_stream_and_propagates() -> None:
     events: list[str] = []
 
-    class _CancelledStream:
-        def __enter__(self) -> _CancelledStream:
+    class _CanceledStream:
+        def __enter__(self) -> _CanceledStream:
             events.append("enter")
             return self
 
@@ -573,14 +724,14 @@ def test_anthropic_stream_cancellation_closes_stream_and_propagates() -> None:
             events.append(f"exit:{exc_type.__name__ if exc_type else None}")
 
         def get_final_message(self) -> Any:
-            raise KeyboardInterrupt("user cancelled")
+            raise KeyboardInterrupt("user canceled")
 
     class _Client:
         def __init__(self) -> None:
-            self.messages = SimpleNamespace(stream=lambda **_: _CancelledStream())
+            self.messages = SimpleNamespace(stream=lambda **_: _CanceledStream())
 
     backend = AnthropicChat(model="claude-stream-test", max_tokens=1024, client=_Client())
-    with pytest.raises(KeyboardInterrupt, match="user cancelled"):
+    with pytest.raises(KeyboardInterrupt, match="user canceled"):
         backend.complete_json(system="s", content=[text_block("p")], schema=_Reply)
 
     assert events == ["enter", "exit:KeyboardInterrupt"]
@@ -652,12 +803,15 @@ def test_anthropic_prefers_stream_over_create_and_maps_httpx_errors() -> None:
     assert len(stream_calls) == 4 and not create_calls and exits == 4
 
 
-def test_anthropic_falls_back_to_create_when_stream_missing() -> None:
+def test_anthropic_falls_back_to_create_when_stream_missing_or_non_callable() -> None:
     create_calls: list[dict[str, Any]] = []
 
     class _CreateOnlyClient:
-        def __init__(self) -> None:
-            self.messages = SimpleNamespace(create=self._create)
+        def __init__(self, *, include_none_stream: bool = False) -> None:
+            if include_none_stream:
+                self.messages = SimpleNamespace(create=self._create, stream=None)
+            else:
+                self.messages = SimpleNamespace(create=self._create)
 
         def _create(self, **kwargs: Any) -> Any:
             create_calls.append(kwargs)
@@ -667,12 +821,84 @@ def test_anthropic_falls_back_to_create_when_stream_missing() -> None:
                 usage=SimpleNamespace(input_tokens=30, output_tokens=10),
             )
 
-    backend = AnthropicChat(model="claude-stream-test", max_tokens=1024, client=_CreateOnlyClient())
-    res = backend.complete_json(system="s", content=[text_block("p")], schema=_Reply)
-    assert res == _Reply(mood="steady", intensity=0.3)
-    assert len(create_calls) == 1
-    assert create_calls[0]["model"] == "claude-stream-test"
-    assert create_calls[0]["max_tokens"] == 1024
+    for include_none in (False, True):
+        create_calls.clear()
+        backend = AnthropicChat(
+            model="claude-stream-test",
+            max_tokens=1024,
+            client=_CreateOnlyClient(include_none_stream=include_none),
+        )
+        res = backend.complete_json(system="s", content=[text_block("p")], schema=_Reply)
+        assert res == _Reply(mood="steady", intensity=0.3)
+        assert len(create_calls) == 1
+        assert create_calls[0]["model"] == "claude-stream-test"
+        assert create_calls[0]["max_tokens"] == 1024
+
+
+def test_anthropic_stream_is_thread_safe_under_concurrent_requests() -> None:
+    lock = threading.Lock()
+    open_streams = 0
+    closed_streams = 0
+
+    class _TrackedStream(_SDK_HTTPX.SyncByteStream):
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self._closed = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            nonlocal open_streams
+            with lock:
+                open_streams += 1
+            for offset in range(0, len(self._payload), 41):
+                yield self._payload[offset : offset + 41]
+
+        def close(self) -> None:
+            nonlocal open_streams, closed_streams
+            with lock:
+                if not self._closed:
+                    self._closed = True
+                    open_streams -= 1
+                    closed_streams += 1
+
+    def _handler(request: Any) -> Any:
+        body = json.loads(request.content)
+        assert body["stream"] is True
+        worker_tag = body["messages"][0]["content"][0]["text"]
+        payload = _build_sse_stream(
+            text_chunks=[
+                f'{{"mood": "{worker_tag}", ',
+                f'"intensity": {body["max_tokens"] / 1000}}}',
+            ],
+            input_tokens=50,
+            output_tokens=12,
+        )
+        return _SDK_HTTPX.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_TrackedStream(payload),
+            request=request,
+        )
+
+    with _real_sdk_backend(_handler, max_tokens=4096) as backend:
+
+        def _worker(worker_id: int) -> None:
+            expected_tokens = 500 + worker_id * 10
+            reply = backend.complete_json(
+                system="s",
+                content=[text_block(f"worker-{worker_id}")],
+                schema=_Reply,
+                max_tokens=expected_tokens,
+                cache_system=(worker_id % 2 == 0),
+            )
+            assert reply == _Reply(mood=f"worker-{worker_id}", intensity=expected_tokens / 1000)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            futures = [pool.submit(_worker, idx) for idx in range(32)]
+            for fut in futures:
+                fut.result()
+
+    assert open_streams == 0
+    assert closed_streams == 32
 
 
 def test_anthropic_subclass_can_reuse_streaming_request_message() -> None:
@@ -682,9 +908,9 @@ def test_anthropic_subclass_can_reuse_streaming_request_message() -> None:
         cache_creation_input_tokens=300,
     )
 
-    def _handler(request: httpx2.Request) -> httpx2.Response:
+    def _handler(request: Any) -> Any:
         recorded.append(json.loads(request.content))
-        return httpx2.Response(
+        return _SDK_HTTPX.Response(
             200, headers={"content-type": "text/event-stream"}, content=ok_sse, request=request
         )
 
@@ -715,7 +941,7 @@ def test_anthropic_subclass_can_reuse_streaming_request_message() -> None:
                 usage=_anthropic_usage(response),
             )
 
-    http_client = httpx2.Client(transport=httpx2.MockTransport(_handler))
+    http_client = _SDK_HTTPX.Client(transport=_SDK_HTTPX.MockTransport(_handler))
     sdk_client = anthropic.Anthropic(api_key="test-key", max_retries=0, http_client=http_client)
     sub = _CustomCachingSubclass(model="claude-stream-test", max_tokens=2048, client=sdk_client)
     sub._owned_client = True
