@@ -28,9 +28,102 @@ from mvdirector.models import (
     Manifest,
     ShotType,
     ascii_fold,
+    has_safe_silent_listener_staging,
     sanitize_prompt_text,
 )
 from mvdirector.project import Project
+
+
+@dataclass(frozen=True)
+class ListenerBleedWarning:
+    """Pre-render warning for a multi-person solo-singer LIPSYNC shot with frontal listener risk."""
+
+    shot_id: str
+    active_singer: str
+    silent_listeners: tuple[str, ...]
+    framing: str
+    section: str
+    message: str
+    fix_guidance: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "shot_id": self.shot_id,
+            "active_singer": self.active_singer,
+            "silent_listeners": list(self.silent_listeners),
+            "framing": self.framing,
+            "section": self.section,
+            "message": self.message,
+            "fix_guidance": self.fix_guidance,
+        }
+
+
+def check_solo_lipsync_listener_bleed_risk(
+    manifest: Manifest,
+    shot_ids: Sequence[str] | None = None,
+) -> list[ListenerBleedWarning]:
+    """Flag multi-person solo-singer ``LIPSYNC`` shots lacking safe silent-listener staging.
+
+    Audio-driven lip-sync models animate every frontal face in frame. Any ``LIPSYNC`` shot with
+    1 active singer and 1+ additional visible cast members (including shots switched manually
+    from ``PERFORMANCE`` to ``LIPSYNC``) is flagged unless the silent listener(s) are staged away
+    from frontal camera view (over-the-shoulder on a 2-person shot, back turned, soft profile, or
+    out-of-focus background).
+    """
+    if len(manifest.characters) < 2:
+        return []
+    allowed_ids = set(shot_ids) if shot_ids is not None else None
+    warnings: list[ListenerBleedWarning] = []
+    for shot in manifest.shots:
+        if allowed_ids is not None and shot.id not in allowed_ids:
+            continue
+        if shot.type is not ShotType.LIPSYNC or shot.lock_mouth:
+            continue
+        visible = manifest.visible_characters(shot)
+        visible_ids = [cid for cid, _char, _state in visible if cid]
+        if len(visible_ids) <= 1:
+            continue
+        singing = manifest.singing_characters(shot)
+        singer_ids = [cid for cid, _char, _state in singing if cid]
+        if len(singer_ids) != 1:
+            continue
+        active_singer = singer_ids[0]
+        silent_listeners = tuple(cid for cid in visible_ids if cid != active_singer)
+        if not silent_listeners:
+            continue
+        if has_safe_silent_listener_staging(shot, silent_listener_count=len(silent_listeners)):
+            continue
+        singer_name = manifest.characters[active_singer].name or active_singer
+        listener_names = ", ".join(manifest.characters[cid].name or cid for cid in silent_listeners)
+        if len(silent_listeners) == 1:
+            fix_guidance = (
+                f"Frame '{shot.id}' as a solo single on {singer_name}, stage {listener_names} "
+                "turned away / in soft profile / over-the-shoulder, switch to PERFORMANCE, or add "
+                f"{listener_names} to shot.singers if singing together."
+            )
+        else:
+            fix_guidance = (
+                f"Frame '{shot.id}' as a solo single on {singer_name}, turn silent listeners "
+                f"({listener_names}) away / in soft profile / out-of-focus background, switch to "
+                "PERFORMANCE, or add co-singers to shot.singers if singing together."
+            )
+        message = (
+            f"Lip-sync shot '{shot.id}' features solo singer {singer_name} with visible silent "
+            f"listener(s) ({listener_names}) without safe listener staging; frontal listener "
+            f"faces risk audio lip-sync bleed. {fix_guidance}"
+        )
+        warnings.append(
+            ListenerBleedWarning(
+                shot_id=shot.id,
+                active_singer=active_singer,
+                silent_listeners=silent_listeners,
+                framing=shot.framing.value,
+                section=shot.section or "",
+                message=message,
+                fix_guidance=fix_guidance,
+            )
+        )
+    return warnings
 
 
 @dataclass
@@ -325,6 +418,9 @@ def check_assets(
             )
     if plates_image is not None and not plates_image.accepts("positive_prompt"):
         result.warnings.append("Optional workflow 'plates_image' has no 'positive_prompt' binding.")
+    if check_stills or check_videos:
+        for bleed_warning in check_solo_lipsync_listener_bleed_risk(manifest, shot_ids=shot_ids):
+            result.warnings.append(bleed_warning.message)
     return result
 
 

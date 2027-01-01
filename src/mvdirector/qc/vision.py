@@ -242,9 +242,12 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        video clips the reflection's hand, arm, head, or gaze movement lags behind or moves
        independently of the foreground performer across frames 2 -> N.
    11. Unprompted living beings: prominent or foreground animals, pets, birds, or extra people
-       that the specification does not ask for, and cloned crowd poses where background figures
+       that the specification does not ask for, cloned crowd poses where background figures
        repeat the identical pose, outfit, or face (do NOT penalize deliberate
-       synchronized choreography requested by the specification). Incidental background extras
+       synchronized choreography requested by the specification), and over-the-shoulder (OTS)
+       foreground cloning where a foreground corner shoulder or back-of-head silhouette duplicates
+       a cast member already visible in the midground or background (same hair, silhouette, or
+       wardrobe appearing twice). Incidental background extras
        consistent with a populated setting (e.g., street, bar, crowd, stadium) are not a tell;
        only flag prominent/foreground unprompted figures or duplicate/cloned subjects.
    12. Non-human body invariants: when the character description gives a non-human, robotic,
@@ -595,7 +598,8 @@ Describe concretely:
 - people_count: integer count of visible people or human figures (0 if empty scene).
 - framing: observed shot distance (extreme_close_up, close_up, medium_close, medium, wide).
 - subjects: who is visible (exact figure count and whether any background clone/duplicate
-  figure appears), their pose (dynamic action/jump biomechanics vs stiff straight-armed cutout
+  figure or foreground over-the-shoulder silhouette cloning a visible midground/background cast
+  member appears), their pose (dynamic action/jump biomechanics vs stiff straight-armed cutout
   stance), facing direction (relative to camera, doorways, exits, and props), lighting polarity on
   the subject (dark backlit silhouette vs front-lit illuminated face/front wardrobe), mouth state
   (open/singing vs closed), teeth clarity, eyelines and blink naturalness, skin texture
@@ -664,7 +668,8 @@ Score from 0 to 1:
   shots, a relaxed closed mouth is valid). Fail spec_match clearly below the active cutoff when
   the observer reports: (a) a front-lit/illuminated subject where backlit silhouette polarity was
   requested, (b) reversed subject facing relative to requested entrance/exit/motion direction,
-  (c) unrequested extra/clone figures or wrong visible cast parity, (d) missing symmetric or
+  (c) unrequested extra/clone figures, a foreground over-the-shoulder silhouette duplicating a
+  midground/background cast member, or wrong visible cast parity, (d) missing symmetric or
   per-character requested accessories (e.g., mismatched bare hand when matching gloves or paired
   items were specified), (e) a stiff front-facing straight-armed cutout stance when dynamic action
   or jumping was requested, or (f) grossly implausible prop scale or floating oversized focal props
@@ -2244,6 +2249,54 @@ def _build_shot_dynamic_spec(
                     f"({vis_names}) must appear in frame — fail spec_match (<= 0.35) if any "
                     "named performer is missing, duplicated/cloned onto two bodies, or replaced "
                     "by an unrequested extra person."
+                )
+        is_ots_shot = (
+            bool(shot.ots_shoulder)
+            or eff_compiled.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER
+            or any(
+                tok in (shot.camera_angle or "").casefold()
+                for tok in ("over-the-shoulder", "over the shoulder", "over_the_shoulder")
+            )
+        )
+        if is_ots_shot and not hands_detail and not approved_frame1_video and visible:
+            if len(visible) >= 2:
+                active_singers = (
+                    manifest.active_singer_ids(shot) if shot.type is ShotType.LIPSYNC else set()
+                )
+                fg_idx = next(
+                    (
+                        idx
+                        for idx in range(len(visible) - 1, -1, -1)
+                        if visible[idx][0] not in active_singers
+                    ),
+                    len(visible) - 1,
+                )
+                fg_id, fg_char, _ = visible[fg_idx]
+                fg_label = fg_char.name or fg_id or "foreground listener"
+                mg_names = join_names(
+                    [
+                        c.name or cid or "performer"
+                        for idx, (cid, c, _) in enumerate(visible)
+                        if idx != fg_idx
+                    ]
+                )
+                lines.append(
+                    f"Over-the-shoulder anti-cloning check: verify EXACTLY {len(visible)} "
+                    f"distinct people appear in frame — the foreground OTS shoulder belongs "
+                    f"solely to {fg_label} (back of head/shoulder only) looking past them toward "
+                    f"{mg_names} in the midground; HARD-FAIL spec_match <= 0.35 and "
+                    "artifact_free <= 0.40 (defect_tags: ['subject_count']) if the foreground "
+                    "OTS silhouette clones or duplicates any midground/background cast member."
+                )
+            else:
+                mg_id, mg_char, _ = visible[0]
+                mg_label = mg_char.name or mg_id or "performer"
+                lines.append(
+                    "Over-the-shoulder anti-cloning check: the foreground OTS shoulder "
+                    f"silhouette must be an anonymous dark foreground figure distinct from "
+                    f"{mg_label} in the midground; HARD-FAIL spec_match <= 0.35 and "
+                    "artifact_free <= 0.40 (defect_tags: ['subject_count']) if the foreground "
+                    f"shoulder clones or duplicates {mg_label}'s hairstyle or clothing."
                 )
         for sec_id, sec_char, sec_state in visible[1:]:
             if sec_char.appearance:

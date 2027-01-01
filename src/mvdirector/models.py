@@ -2381,6 +2381,65 @@ def allows_receding_rear_crowd(
     )
 
 
+_OTS_LISTENER_STAGING_PHRASES = (
+    "over-the-shoulder",
+    "over the shoulder",
+    "over_the_shoulder",
+)
+_SAFE_LISTENER_STAGING_PHRASES = (
+    "from behind",
+    "back turned",
+    "back of",
+    "rear view",
+    "in profile",
+    "side profile",
+    "soft profile",
+    "facing away",
+    "turned away",
+    "silhouette",
+    "out of focus in the background",
+    "blurred in the background",
+    "soft-focus background",
+)
+
+
+def has_safe_silent_listener_staging(shot: Shot, *, silent_listener_count: int = 1) -> bool:
+    """True when silent co-star(s) in ``shot`` are framed away from frontal lip-sync bleed.
+
+    Over-the-shoulder framing alone only shields a single foreground listener; when 2+ silent
+    listeners share the frame, explicit back/profile/out-of-focus staging in the scene is still
+    required so midground listeners do not receive frontal lip-sync bleed.
+    """
+    if silent_listener_count <= 1:
+        if shot.ots_shoulder:
+            return True
+        if shot.spec is not None and shot.spec.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER:
+            return True
+        angle = (shot.camera_angle or "").casefold()
+        if any(tok in angle for tok in _OTS_LISTENER_STAGING_PHRASES):
+            return True
+    if (
+        shot.raw_override is not None
+        and shot.raw_override.bypass_structured_render
+        and shot.raw_override.still
+    ):
+        scene = shot.raw_override.still
+    elif shot.still.prompt_override and shot.still.prompt_override.strip():
+        scene = shot.still.prompt_override
+    else:
+        scene = (
+            shot.spec.still_scene
+            if shot.spec is not None and shot.spec.still_scene
+            else shot.still_prompt
+        )
+    scene_low = (scene or "").casefold()
+    if silent_listener_count <= 1 and any(
+        phrase in scene_low for phrase in _OTS_LISTENER_STAGING_PHRASES
+    ):
+        return True
+    return any(phrase in scene_low for phrase in _SAFE_LISTENER_STAGING_PHRASES)
+
+
 class RawPromptOverride(StrictModel):
     """Explicit raw-prompt escape hatch for power users.
 
