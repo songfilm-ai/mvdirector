@@ -34,6 +34,7 @@ from mvdirector.models import (
     AssetKind,
     CheckResult,
     CheckStatus,
+    ContinuityMode,
     DefectTag,
     Manifest,
     MirrorDefect,
@@ -1085,11 +1086,17 @@ def vision_checks(
     if verdict is None:
         return _vision_unverified_results(str(last_exc or "unknown vision error"))
 
+    approved_frame1_video = (
+        kind is AssetKind.VIDEO
+        and shot.still.is_reviewer_approved
+        and shot.continuity is not ContinuityMode.CONTINUE
+    )
     effective_spec_match, merged_issues, beat_metrics = evaluate_direction_beats(
         verdict,
         kind=kind,
         spec_hard_min=effective_spec_min,
         supports_camera_motion=eff_supports_cam,
+        approved_frame1=approved_frame1_video,
     )
     issues = "; ".join(merged_issues)
     scored = [
@@ -1137,7 +1144,14 @@ def vision_checks(
             # whether to salvage, once every other check is known.
             check_metrics["grade_only_mismatch"] = 1.0
             check_metrics["spec_min"] = round(minimum, 4)
-        soft_warning = not failed and value < 0.85 and bool(issues)
+        soft_warning = (
+            not failed
+            and (
+                value < 0.85
+                or (name == "vision_spec" and beat_metrics.get("beats_soft_failed", 0.0) >= 0.5)
+            )
+            and bool(issues)
+        )
         results.append(
             CheckResult(
                 name=name,

@@ -27,6 +27,7 @@ from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import (
     MOUTH_HIDDEN_VIDEO_ROLES,
+    TEMPORAL_DEFECT_TAGS,
     AssetKind,
     CameraAnglePreset,
     Character,
@@ -149,23 +150,37 @@ _DIRECTION_BEATS_RUBRIC = """Structured direction adherence ('direction_beats'):
     hands, turning head, opening door). Mark 'missed' if never executed, or 'reversed' if the
     subject does the opposite (e.g., raises arms instead of lowering hands).
   * 'gaze_or_pose': explicit eyeline/facing/orientation (e.g., looking downcast, angled
-    screen-right, holding unbroken eye contact). Mark 'missed' or 'reversed' if clearly
-    contradicted (e.g., eyes close or look down when unbroken eye contact was requested, or
-    facing camera instead of angled away).
+    screen-right, holding unbroken eye contact). On video clips with an approved Frame 1
+    baseline, inherit Frame 1's starting eyeline, head/body facing, and resting posture/arm
+    placement; mark 'missed' or 'reversed' ONLY for new contradictory gaze or pose reversals
+    introduced across frames 2 -> N (relative to Frame 1), NOT for static eyeline, facing, or
+    resting posture already present in Frame 1 (if a starting gaze/pose issue was already present
+    in Frame 1, omit it or set 'present_in_frame1': true). On stills or unapproved starting
+    frames, mark 'missed' or 'reversed' if clearly contradicted.
   * 'mouth_state': explicit singing vs. closed-mouth constraint (e.g., mouth stays closed on a
     silent shot). On video clips with an approved Frame 1 baseline, inherit Frame 1's starting
     mouth posture and mark 'reversed' ONLY when new talking or singing articulation (jaw opening
     or lip flapping relative to Frame 1) begins across frames 2 -> N, NOT for a static open or
-    parted mouth already present in Frame 1. On stills or unapproved starting frames, mark
-    'reversed' if a silent subject opens their mouth wide or smiles toothily when closed lips
-    were specified.
+    parted mouth already present in Frame 1 (if already open statically in Frame 1, omit it or
+    set 'present_in_frame1': true). On stills or unapproved starting frames, mark 'reversed' if
+    a silent subject opens their mouth wide or smiles toothily when closed lips were specified.
   * 'prop_or_framing': explicit hero prop presence/interaction or framing scale (on videos, judge
     temporal prop/framing continuity across frames 2 -> N rather than static frame-1 layout).
 - Only include aspects explicitly requested in the shot specification (omit unrequested aspects).
 - Use status 'matched' (clearly executed), 'partial' (subtle or partially executed in the right
   direction), 'missed' (completely absent), or 'reversed' (contradicted/opposite).
-- Do NOT excuse a 'missed' explicit camera move (static camera on a dolly/crane/push-in/pull-back)
-  or a 'reversed' action, gaze, or mouth state as a minor polish imperfection.
+- Always set 'severity' on every beat to 'hard' or 'soft':
+  * 'hard': core continuity or production defects — ALL 'mouth_state' violations, ALL supported
+    'camera_move' misses/reversals, ALL 'prop_or_framing' failures, major 'primary_action'
+    omissions/reversals, and severe structural 'gaze_or_pose' contradictions (such as turning
+    completely back-to-camera when frontal framing was requested or reversing scene staging
+    orientation).
+  * 'soft': acting and micro-direction nuances — subtle 'gaze_or_pose' deviations (brief
+    glances, slight eyeline or head-angle variance, subtle posture or arm/hand placement —
+    especially on audio-driven stationary lip-sync clips where supports_camera_motion=false) and
+    minor 'primary_action' micro-gestures that do not break shot continuity.
+- Do NOT excuse a 'hard' missed camera move or a 'hard' reversed action, orientation, or mouth
+  state as a minor polish imperfection.
 """
 
 _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect explicitly for these AI
@@ -270,16 +285,22 @@ _VIDEO_SCOPE_NOTE = """
   dutch_tilt, overhead, or eye-level), baseline lighting polarity (such as front-lit
   vs. backlit silhouette), baseline costume exposure/colors, starting garment collar/lapel/button
   closure state, starting resting hand/arm placement (such as a hand already positioned near the
-  jaw/chin in frame 1), baseline starting mouth posture already present in frame 1 (such as an
+  jaw/chin in frame 1), baseline starting eyeline, head/body facing, and resting posture already
+  present in frame 1, baseline starting mouth posture already present in frame 1 (such as an
   approved still that begins with parted lips or an open mouth), set layout, background crowd
   presence or absence in frame 1, or minor left/right accessory placement inherited from frame 1.
   NEVER hard-fail spec_match, artifact_free, or character_match for static framing scale, static
   camera angle/elevation/tilt, lighting polarity, costume exposure/closure, starting hand
-  placement, static baseline mouth posture, or background crowd presence already present in
+  placement, static baseline gaze/facing/posture, static baseline mouth posture, or background
+  crowd presence already present in
   frame 1. Instead, judge spec_match and artifact_free strictly on temporal execution across
   frames 1 -> N: motion adherence, natural grounded human acting and locomotion (penalize nervous
   jitter, erratic head/shoulder twitching, aimless back-and-forth pacing or direction reversals,
-  or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
+  or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), gaze/pose
+  continuity (on clips animated from an approved frame 1, inherit frame 1's starting eyeline,
+  facing, and resting posture and penalize or mark direction_beats.gaze_or_pose='missed'/'reversed'
+  ONLY for new contradictory gaze or pose reversals introduced across frames 2 -> N, never for
+  static eyeline, facing, or resting posture already present in frame 1), lip-sync/expression
   (on non-singing or locked-mouth clips animated from an approved frame 1, inherit frame 1's
   baseline mouth posture and penalize ONLY new jaw drops or talking/singing mouth flaps introduced
   across frames 2 -> N — never fail spec_match or mark direction_beats.mouth_state='reversed'
@@ -328,11 +349,14 @@ _VIDEO_OBSERVER_NOTE = """
 - temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
   (initial framing/crop, static camera angle/elevation/horizon tilt, baseline front-lit vs.
   silhouette lighting polarity, baseline costume
-  colors/collar closure, starting hand placement, baseline starting mouth posture (closed vs.
+  colors/collar closure, starting hand placement, baseline starting eyeline, head/body facing,
+  and resting posture already present in frame 1, baseline starting mouth posture (closed vs.
   already parted/open in frame 1), baseline background crowd presence or absence, baseline
   practical light sources) from changes introduced across frames 2 -> N: note any nervous jitter,
   erratic head/body twitching, aimless back-and-forth pacing or direction reversals, abrupt
-  unintended 180-degree orientation flips, or new jaw opening or talking/singing mouth
+  unintended 180-degree orientation flips, new contradictory gaze/eyeline or posture reversals
+  introduced after frame 1 (distinguishing them from static eyeline or posture already present in
+  frame 1), or new jaw opening or talking/singing mouth
   articulation deltas introduced after frame 1 on silent shots; any unintended camera zoom-in,
   scale drift (>~25% tighter framing), or dolly overshoot
   cropping the subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1;
@@ -920,6 +944,12 @@ _VALID_BEAT_ASPECTS = frozenset(
     {"camera_move", "primary_action", "gaze_or_pose", "mouth_state", "prop_or_framing"}
 )
 _VALID_BEAT_STATUSES = frozenset({"matched", "partial", "missed", "reversed"})
+_VALID_BEAT_SEVERITIES = frozenset({"hard", "soft"})
+_HARD_BEAT_ASPECTS = frozenset({"mouth_state", "camera_move", "prop_or_framing"})
+_FRAME1_INHERITABLE_BEAT_ASPECTS = frozenset({"gaze_or_pose", "mouth_state"})
+_FRAME1_GAZE_POSE_TAGS = frozenset({DefectTag.SPATIAL_ORIENTATION, DefectTag.POSE_MISMATCH})
+_SOFT_BEAT_PENALTY_PER_BEAT = 0.03
+_SOFT_BEAT_PENALTY_MAX = 0.06
 _MAX_BEAT_TEXT_CHARS = 180
 _MAX_DIRECTION_BEATS = 6
 _MAX_TRADEMARK_MARKS = 5
@@ -936,6 +966,8 @@ class DirectionBeatCheck(BaseModel):
     requested: str = ""
     observed: str = ""
     status: Literal["matched", "partial", "missed", "reversed"]
+    severity: Literal["hard", "soft"] | None = None
+    present_in_frame1: bool = False
 
     @field_validator("aspect", mode="before")
     @classmethod
@@ -954,6 +986,26 @@ class DirectionBeatCheck(BaseModel):
             if norm in _VALID_BEAT_STATUSES:
                 return norm
         return value
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _normalize_severity(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in _VALID_BEAT_SEVERITIES:
+                return norm
+        return None
+
+    @field_validator("present_in_frame1", mode="before")
+    @classmethod
+    def _coerce_present_in_frame1(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes")
+        return False
 
     @field_validator("requested", "observed", mode="before")
     @classmethod
@@ -1122,74 +1174,188 @@ class VisionVerdict(BaseModel):
         return False
 
 
+def direction_beat_is_hard(
+    beat: DirectionBeatCheck,
+    *,
+    kind: AssetKind,
+    supports_camera_motion: bool = True,
+) -> bool:
+    """True when a failing ``beat`` enforces a hard cap below ``spec_hard_min``.
+
+    Tiered strictly from typed ``beat.aspect`` and typed ``beat.severity`` (never prose parsing):
+    - ``mouth_state``, supported ``camera_move``, and ``prop_or_framing`` are always hard
+      production/continuity beats.
+    - ``primary_action`` and ``gaze_or_pose`` follow ``beat.severity`` when the judge emits
+      ``"hard"`` or ``"soft"``.
+    - When a legacy or stub judge omits ``severity`` (``None``), a ``missed`` ``gaze_or_pose``
+      beat on stationary audio-driven video (``supports_camera_motion=False``) defaults to soft,
+      while all other omitted-severity beats stay hard for backwards compatibility.
+    """
+    if beat.aspect in _HARD_BEAT_ASPECTS:
+        return True
+    if beat.severity == "soft":
+        return False
+    if beat.severity == "hard":
+        return True
+    return not (
+        beat.aspect == "gaze_or_pose"
+        and beat.status == "missed"
+        and kind is AssetKind.VIDEO
+        and not supports_camera_motion
+    )
+
+
+def _format_direction_beat_issue(beat: DirectionBeatCheck, *, soft: bool) -> str:
+    label = f"{beat.aspect} {beat.status} (soft)" if soft else f"{beat.aspect} {beat.status}"
+    parts = [label]
+    if beat.requested and beat.observed:
+        parts.append(f"requested {beat.requested}; observed {beat.observed}")
+    elif beat.observed:
+        parts.append(beat.observed)
+    elif beat.requested:
+        parts.append(f"requested {beat.requested}")
+    return ": ".join(parts)
+
+
 def evaluate_direction_beats(
     verdict: VisionVerdict,
     *,
     kind: AssetKind,
     spec_hard_min: float,
     supports_camera_motion: bool = True,
+    approved_frame1: bool = False,
 ) -> tuple[float, list[str], dict[str, float]]:
-    """Enforce structured per-beat direction adherence on ``verdict.spec_match``.
+    """Enforce tiered structured per-beat direction adherence on ``verdict.spec_match``.
 
     When ``verdict.direction_beats`` is empty (legacy responses or stubs), this is a no-op.
-    A ``missed`` or ``reversed`` explicit direction beat deterministically caps ``spec_match``
-    below ``spec_hard_min`` so static cameras on dolly shots or opposite actions cannot pass.
-    ``partial`` and ``matched`` beats never trigger a hard failure.
-
-    When ``supports_camera_motion`` is ``False`` on a video clip (for example a stationary
-    talking-head lip-sync profile), ``camera_move`` beats and missed locomotion/camera-travel
-    ``primary_action`` beats are waived so unrenderable camera travel never triggers futile retries.
+    - Hard failing beats (``mouth_state``, supported ``camera_move``, ``prop_or_framing``, or
+      ``primary_action``/``gaze_or_pose`` with hard tier) deterministically cap ``spec_match``
+      below ``spec_hard_min``.
+    - Soft failing beats (e.g., ``gaze_or_pose`` or ``primary_action`` nuances with
+      ``severity="soft"``) apply a bounded advisory ranking penalty (never pushing an otherwise
+      passing ``spec_match >= spec_hard_min`` below ``spec_hard_min``) and record separate soft
+      telemetry without triggering retry exhaustion.
+    - On approved-Frame-1 video clips (``approved_frame1=True``), ``gaze_or_pose``/``mouth_state``
+      beats inherited from Frame 1 (``beat.present_in_frame1=True``, or ``gaze_or_pose`` when
+      ``verdict.frame1_defect=True`` with no temporal defect tags) are waived so video QC judges
+      frames 2 -> N deltas only.
+    - When ``supports_camera_motion`` is ``False`` on a video clip, ``camera_move`` beats and
+      missed locomotion/camera-travel ``primary_action`` beats are waived.
     """
     waive_camera_motion = kind is AssetKind.VIDEO and not supports_camera_motion
-    relevant = [
-        beat
-        for beat in verdict.direction_beats
-        if not (kind is AssetKind.STILL and beat.aspect == "camera_move")
-        and not (waive_camera_motion and beat.aspect == "camera_move")
-        and not (
+    inherit_frame1 = kind is AssetKind.VIDEO and approved_frame1
+    has_temporal_tag = any(tag in TEMPORAL_DEFECT_TAGS for tag in verdict.defect_tags)
+    frame1_gaze_pose_eligible = (
+        verdict.frame1_defect
+        and not has_temporal_tag
+        and (
+            not verdict.defect_tags
+            or any(tag in _FRAME1_GAZE_POSE_TAGS for tag in verdict.defect_tags)
+        )
+    )
+
+    relevant: list[DirectionBeatCheck] = []
+    waived_frame1 = 0
+    for beat in verdict.direction_beats:
+        if kind is AssetKind.STILL and beat.aspect == "camera_move":
+            continue
+        if waive_camera_motion and beat.aspect == "camera_move":
+            continue
+        if (
             waive_camera_motion
             and beat.aspect == "primary_action"
             and beat.status == "missed"
             and has_camera_or_subject_travel(beat.requested)
-        )
-    ]
-    if not relevant:
-        return verdict.spec_match, list(verdict.issues), {}
+        ):
+            continue
+        if inherit_frame1 and (
+            (beat.aspect in _FRAME1_INHERITABLE_BEAT_ASPECTS and beat.present_in_frame1)
+            or (beat.aspect == "gaze_or_pose" and frame1_gaze_pose_eligible)
+        ):
+            waived_frame1 += 1
+            continue
+        relevant.append(beat)
 
-    missed = [b for b in relevant if b.status == "missed"]
-    reversed_beats = [b for b in relevant if b.status == "reversed"]
-    failing = [*reversed_beats, *missed]
+    if not relevant:
+        base_metrics = {"beats_waived_frame1": float(waived_frame1)} if waived_frame1 else {}
+        return verdict.spec_match, list(verdict.issues), base_metrics
+
+    hard_missed = [
+        b
+        for b in relevant
+        if b.status == "missed"
+        and direction_beat_is_hard(b, kind=kind, supports_camera_motion=supports_camera_motion)
+    ]
+    hard_reversed = [
+        b
+        for b in relevant
+        if b.status == "reversed"
+        and direction_beat_is_hard(b, kind=kind, supports_camera_motion=supports_camera_motion)
+    ]
+    soft_missed = [
+        b
+        for b in relevant
+        if b.status == "missed"
+        and not direction_beat_is_hard(b, kind=kind, supports_camera_motion=supports_camera_motion)
+    ]
+    soft_reversed = [
+        b
+        for b in relevant
+        if b.status == "reversed"
+        and not direction_beat_is_hard(b, kind=kind, supports_camera_motion=supports_camera_motion)
+    ]
+    hard_failing = [*hard_reversed, *hard_missed]
+    soft_failing = [*soft_reversed, *soft_missed]
+
     metrics: dict[str, float] = {
         "beats_checked": float(len(relevant)),
-        "beats_missed": float(len(missed)),
-        "beats_reversed": float(len(reversed_beats)),
+        "beats_missed": float(len(hard_missed)),
+        "beats_reversed": float(len(hard_reversed)),
+        "beats_hard_failed": float(len(hard_failing)),
+        "beats_soft_missed": float(len(soft_missed)),
+        "beats_soft_reversed": float(len(soft_reversed)),
+        "beats_soft_failed": float(len(soft_failing)),
     }
+    if waived_frame1:
+        metrics["beats_waived_frame1"] = float(waived_frame1)
     # Per-aspect counts (only for aspects the judge checked) so hosts can track, e.g., how often
     # a requested camera move is judged missed without parsing issue text.
     for aspect in sorted({b.aspect for b in relevant}):
         metrics[f"beats_checked_{aspect}"] = float(sum(1 for b in relevant if b.aspect == aspect))
-        metrics[f"beats_failed_{aspect}"] = float(sum(1 for b in failing if b.aspect == aspect))
+        metrics[f"beats_failed_{aspect}"] = float(
+            sum(1 for b in hard_failing if b.aspect == aspect)
+        )
+        soft_aspect = sum(1 for b in soft_failing if b.aspect == aspect)
+        if soft_aspect:
+            metrics[f"beats_soft_failed_{aspect}"] = float(soft_aspect)
+
     issues = list(verdict.issues)
-    if not failing:
+    if not hard_failing and not soft_failing:
         return verdict.spec_match, issues, metrics
 
-    capped_score = min(verdict.spec_match, max(0.0, round(spec_hard_min - 0.05, 4)))
+    if hard_failing:
+        effective_score = min(verdict.spec_match, max(0.0, round(spec_hard_min - 0.05, 4)))
+    else:
+        penalty = min(_SOFT_BEAT_PENALTY_MAX, _SOFT_BEAT_PENALTY_PER_BEAT * len(soft_failing))
+        penalized = round(verdict.spec_match - penalty, 4)
+        effective_score = (
+            max(spec_hard_min, penalized)
+            if verdict.spec_match >= spec_hard_min
+            else max(0.0, penalized)
+        )
+
     existing_lower = " ".join(issues).lower()
-    for beat in failing:
-        summary_parts = [f"{beat.aspect} {beat.status}"]
-        if beat.requested and beat.observed:
-            summary_parts.append(f"requested {beat.requested}; observed {beat.observed}")
-        elif beat.observed:
-            summary_parts.append(beat.observed)
-        elif beat.requested:
-            summary_parts.append(f"requested {beat.requested}")
-        line = ": ".join(summary_parts)
+    for beat, is_soft in [
+        *((b, False) for b in hard_failing),
+        *((b, True) for b in soft_failing),
+    ]:
+        line = _format_direction_beat_issue(beat, soft=is_soft)
         if beat.aspect not in existing_lower and (
             not beat.observed or beat.observed.lower() not in existing_lower
         ):
             issues.append(line)
             existing_lower = f"{existing_lower} {line.lower()}"
-    return capped_score, issues, metrics
+    return effective_score, issues, metrics
 
 
 _MAX_IDENTITY_REASON_CHARS = 500
@@ -1810,15 +1976,25 @@ def _build_shot_dynamic_spec(
         lines.extend(
             [
                 "Approved Frame 1 baseline (locked — do NOT re-audit static framing, camera "
-                "angle, lighting, set fixtures, signage, windows, wardrobe, or starting mouth "
-                "posture already visible in Frame 1; judge frames 2 -> N motion, lip-sync, and "
-                "temporal fidelity only, and HARD-FAIL artifact_free <= 0.35 if semi-transparent "
-                "ghost silhouettes, double-exposure subject echoes, or blended translucent "
-                "duplicate torsos/heads emerge in frames 2 -> N): "
+                "angle, lighting, set fixtures, signage, windows, wardrobe, starting eyeline/gaze, "
+                "facing, resting posture, or starting mouth posture already visible in Frame 1; "
+                "judge frames 2 -> N motion, lip-sync, and temporal fidelity only, and HARD-FAIL "
+                "artifact_free <= 0.35 if semi-transparent ghost silhouettes, double-exposure "
+                "subject echoes, or blended translucent duplicate torsos/heads emerge in frames "
+                "2 -> N): "
                 f"{active_still}",
                 f"Action: {active_motion}",
             ]
         )
+        if has_subject:
+            lines.append(
+                "Gaze & posture (frames 2 -> N delta only): inherit each visible performer's "
+                "baseline eyeline, head/body facing, and resting arm/hand posture from the "
+                "approved Frame 1; penalize spec_match or mark "
+                "direction_beats.gaze_or_pose='missed'/'reversed' ONLY for new contradictory gaze "
+                "or pose reversals introduced across frames 2 -> N, NOT for static eyeline, "
+                "facing, or resting posture already present in Frame 1."
+            )
     else:
         lines.extend(
             [
