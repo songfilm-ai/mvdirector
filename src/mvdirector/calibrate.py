@@ -79,6 +79,12 @@ _IGNORED_METRICS = {
     "cross_shot_outliers",
     "hand_crops_checked",
     "hand_crops_failed",
+    "edge_border_score",
+    "edge_border_uniform_bars",
+    "edge_border_rounded_corners",
+    "edge_border_sprockets",
+    "edge_border_chromatic_bars",
+    "edge_border_max_depth_frac",
 }
 
 
