@@ -1380,8 +1380,15 @@ def lock_reference(
     *,
     panel_bounds: Mapping[str, tuple[int, int, int, int]] | None = None,
     inset: float | None = None,
+    layout: str | None = None,
 ) -> ReferenceSet:
-    """Lock a reference sheet, cut it into panels, and use it for this wardrobe state."""
+    """Lock a reference sheet, cut it into panels, and use it for this wardrobe state.
+
+    When ``layout`` is omitted (``None``), uses the candidate's ``<image>.layout.json`` sidecar
+    if present or falls back to ``project.config.reference.layout``. Pass an explicit layout
+    (``'row'``, ``'grid'``, ``'columns'``, or ``'headless_3panel'``) to override, or ``'auto'``
+    to infer an unambiguous sheet layout from metadata or aspect ratio.
+    """
     project = open_project(project_dir)
     with project.edit_manifest() as manifest:
         return reference_mod.lock_reference(
@@ -1393,6 +1400,7 @@ def lock_reference(
             character_id=character,
             panel_bounds=panel_bounds,
             inset=inset,
+            layout=layout,
         )
 
 
@@ -1458,6 +1466,11 @@ def audit_reference_sheet(
     """Audit a candidate character reference sheet for cross-panel and source-photo continuity."""
     project = open_project(project_dir)
     manifest = project.load_manifest()
+    # Describe the sheet to the judge by its recorded layout (e.g. a 2x2 grid turnaround on a
+    # default 'row' project), falling back to the project layout.
+    sheet_layout = (
+        reference_mod.recorded_sheet_layout(Path(image)) or project.config.reference.layout
+    )
     if llm_client is not None:
         judge = VisionJudge(llm_client, extra_learned_rules=project.config.planning.learned_rules)
         return reference_mod.audit_reference_sheet(
@@ -1466,7 +1479,7 @@ def audit_reference_sheet(
             judge=judge,
             character_id=character,
             state_id=state,
-            layout=project.config.reference.layout,
+            layout=sheet_layout,
             min_score=min_score,
             source_photos=source_photos,
         )
@@ -1480,7 +1493,7 @@ def audit_reference_sheet(
             judge=judge,
             character_id=character,
             state_id=state,
-            layout=project.config.reference.layout,
+            layout=sheet_layout,
             min_score=min_score,
             source_photos=source_photos,
         )

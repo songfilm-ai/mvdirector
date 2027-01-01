@@ -92,6 +92,7 @@ from mvdirector.models import (
     VisualBible,
     VocalDeliveryRegime,
     VocalDynamics,
+    VocalEffortTier,
     WardrobeState,
     allows_receding_rear_crowd,
     ascii_fold,
@@ -452,6 +453,13 @@ class PropReply(_Reply):
         default="",
         description="Comparative physical size relative to a human hand, body, or resting surface.",
     )
+    condition_invariant: str = Field(
+        default="",
+        description=(
+            "Locked surface/maintenance condition of a recurring instrument or hero set-piece "
+            "that must hold across PERFORMANCE and BROLL shots unless states[] changes it."
+        ),
+    )
     is_plural: bool = False
     sections: list[str] = Field(default_factory=list)
     states: list[PropStateReply] = Field(
@@ -459,7 +467,7 @@ class PropReply(_Reply):
         description="Chronological looks of a transforming prop, earliest first; empty if static.",
     )
 
-    @field_validator("scale_anchor", mode="before")
+    @field_validator("scale_anchor", "condition_invariant", mode="before")
     @classmethod
     def _coerce_prop_scale(cls, value: object) -> object:
         return _coerce_text(value)
@@ -2414,6 +2422,7 @@ def _write_bible(
             name=p.name,
             description=p.description,
             scale_anchor=p.scale_anchor.strip(),
+            condition_invariant=p.condition_invariant.strip(),
             is_plural=bool(p.is_plural),
             sections=p.sections,
             states=_unique_prop_states(p.states),
@@ -13088,6 +13097,86 @@ def _retime_shots_for_section_asl(
     manifest.shots = new_shots
 
 
+def _is_minor_somber_audio(analysis: Analysis | None) -> bool:
+    """True when structured ``Analysis.musical_features`` indicates a somber minor-key profile."""
+    if analysis is None or analysis.musical_features is None:
+        return False
+    mf = analysis.musical_features
+    is_minor = mf.mode == "minor" or (
+        mf.mode is None and isinstance(mf.key, str) and mf.key.strip().lower().endswith("minor")
+    )
+    if not is_minor:
+        return False
+    # Exempt bright, heavily percussive minor-key club/dance tracks from the somber smile guard.
+    return not (mf.brightness == "bright" and mf.percussiveness in ("rhythmic", "percussive"))
+
+
+def _compute_vocal_effort_tier(
+    shot: Shot,
+    analysis: Analysis,
+    regime: VocalDeliveryRegime,
+    clamped_intensity: float,
+) -> VocalEffortTier:
+    """Map discrete vocal regime or normalized per-shot RMS/peak energy to an effort tier."""
+    if regime == "belt":
+        return "belt_peak"
+    if regime == "whisper":
+        return "intimate"
+
+    # Normalized per-shot RMS/peak tier fallback from structured Analysis bar & sustain energies
+    # when no discrete stem_autopsy vocal_delivery_regime trigger fired on this shot.
+    shot_bars: list[float] = []
+    all_vocal_bars: list[float] = []
+    bars = analysis.bars
+    intensities = analysis.bar_intensity
+    n_bars = min(len(bars), len(intensities))
+    for idx in range(n_bars):
+        val = float(intensities[idx])
+        if not math.isfinite(val):
+            continue
+        b_start = float(bars[idx])
+        b_end = float(bars[idx + 1]) if idx + 1 < n_bars else max(b_start + 0.5, analysis.duration)
+        if min(shot.end, b_end) > max(shot.start, b_start):
+            shot_bars.append(val)
+        if not analysis.vocal_windows or any(
+            min(b_end, w.end) > max(b_start, w.start) for w in analysis.vocal_windows
+        ):
+            all_vocal_bars.append(val)
+
+    sustain_peaks = [
+        float(sp.peak_energy)
+        for sp in (analysis.vocal_sustains or ())
+        if min(shot.end, sp.end) > max(shot.start, sp.start) and math.isfinite(sp.peak_energy)
+    ]
+    if shot_bars:
+        shot_mean = sum(shot_bars) / len(shot_bars)
+        shot_peak = max(shot_bars)
+        if sustain_peaks:
+            shot_peak = max(shot_peak, max(sustain_peaks))
+        raw_energy = 0.60 * shot_mean + 0.40 * shot_peak
+    else:
+        shot_peak = (
+            max(clamped_intensity, max(sustain_peaks)) if sustain_peaks else clamped_intensity
+        )
+        raw_energy = 0.60 * clamped_intensity + 0.40 * shot_peak
+
+    effective_energy = raw_energy
+    if len(all_vocal_bars) >= 4:
+        ordered = sorted(all_vocal_bars)
+        p10 = ordered[max(0, int(round(0.10 * (len(ordered) - 1))))]
+        p90 = ordered[min(len(ordered) - 1, int(round(0.90 * (len(ordered) - 1))))]
+        spread = p90 - p10
+        if spread >= 0.15:
+            rel = max(0.0, min(1.0, (raw_energy - p10) / spread))
+            effective_energy = 0.55 * raw_energy + 0.45 * rel
+
+    if effective_energy >= 0.72 or (shot_peak >= 0.85 and clamped_intensity >= 0.62):
+        return "belt_peak"
+    if effective_energy < 0.34 and shot_peak < 0.48:
+        return "intimate"
+    return "moderate"
+
+
 def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCueBundle:
     clamped_intensity = round(max(0.0, min(1.0, float(shot.intensity))), 3)
     if analysis is None:
@@ -13342,8 +13431,11 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                 regime = "belt" if clamped_intensity >= 0.55 else "whisper"
         else:
             regime = "normal"
+        effort_tier = _compute_vocal_effort_tier(shot, analysis, regime, clamped_intensity)
         vocal_dynamics = VocalDynamics(
             delivery_regime=regime,
+            effort_tier=effort_tier,
+            minor_key_somber=_is_minor_somber_audio(analysis),
             breath_intake=has_breath_intake,
             vulnerability_peak=has_vulnerability_peak,
             intensity=clamped_intensity,

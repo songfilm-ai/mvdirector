@@ -525,6 +525,437 @@ def frame_differences(frames: list[np.ndarray]) -> np.ndarray:
     return np.array([np.abs(b - a).mean() / 255.0 for a, b in zip(small[:-1], small[1:])])
 
 
+_DISSOLVE_SIDE = 48
+_DISSOLVE_TARGET_HZ = 12.0
+_DISSOLVE_MAX_SAMPLED_FRAMES = 120
+_DISSOLVE_WINDOW_SECONDS: tuple[float, ...] = (0.45, 0.90, 1.50)
+_DISSOLVE_ZOOM_SCALES: tuple[float, ...] = (1.16, 1.35, 1.58, 1.85)
+_DISSOLVE_LOG_EPS = 0.02
+
+
+def _make_dissolve_border_mask(side: int) -> np.ndarray:
+    mask = np.ones((side, side), dtype=bool)
+    lo, hi = int(round(side * 0.22)), int(round(side * 0.78))
+    mask[lo:hi, lo:hi] = False
+    mask.setflags(write=False)
+    return mask
+
+
+_DISSOLVE_BORDER_MASK = _make_dissolve_border_mask(_DISSOLVE_SIDE)
+
+
+@dataclasses.dataclass(frozen=True)
+class MidClipDissolveReport:
+    """Multi-frame windowed dissolve / soft scene-cut diagnostics for single-take clips."""
+
+    detected: bool
+    kind: str = ""
+    start_seconds: float = 0.0
+    end_seconds: float = 0.0
+    struct_similarity: float = 1.0
+    border_similarity: float = 1.0
+    monotonicity: float = 0.0
+    blend_residual: float = 1.0
+    grad_dip_ratio: float = 1.0
+    detail: str = ""
+
+
+def _dissolve_border_mask(side: int = _DISSOLVE_SIDE) -> np.ndarray:
+    if side == _DISSOLVE_SIDE:
+        return _DISSOLVE_BORDER_MASK
+    return _make_dissolve_border_mask(side)
+
+
+def _linear_grad(luma: np.ndarray) -> np.ndarray:
+    gx = np.diff(luma, axis=1, prepend=luma[:, :1])
+    gy = np.diff(luma, axis=0, prepend=luma[:1, :])
+    return np.hypot(gx, gy)
+
+
+def _retinex_log_grad(luma: np.ndarray) -> np.ndarray:
+    """Illumination-invariant reflectance edge magnitude ``|grad(log(L + eps))|``."""
+    logged = np.log(np.maximum(luma, 0.0) + _DISSOLVE_LOG_EPS)
+    gx = np.diff(logged, axis=1, prepend=logged[:, :1])
+    gy = np.diff(logged, axis=0, prepend=logged[:1, :])
+    return np.hypot(gx, gy)
+
+
+def _normalized_corr(x: np.ndarray, y: np.ndarray) -> float:
+    xf = x.ravel()
+    yf = y.ravel()
+    if xf.size < 16:
+        return 0.0
+    xm = xf - float(np.mean(xf))
+    ym = yf - float(np.mean(yf))
+    denom = float(np.linalg.norm(xm) * np.linalg.norm(ym))
+    if denom < 1e-8:
+        return 1.0 if float(np.mean(np.abs(xf - yf))) < 0.04 else 0.0
+    return float(np.dot(xm, ym) / denom)
+
+
+def _phase_shift_pixels(a: np.ndarray, b: np.ndarray) -> tuple[int, int]:
+    """Integer ``(dx, dy)`` pixel translation between two 2D grids via FFT phase correlation."""
+    h, w = a.shape
+    dx_norm, dy_norm, _ = continuity_mod.estimate_frame_shift(a, b)
+    return int(round(dx_norm * w)), int(round(dy_norm * h))
+
+
+def _overlap_slices(length: int, shift: int) -> tuple[slice, slice]:
+    if shift >= 0:
+        return slice(0, length - shift), slice(shift, length)
+    return slice(-shift, length), slice(0, length + shift)
+
+
+def _shifted_overlap_ncc(a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> float:
+    h, w = a.shape
+    if abs(dx) >= w // 2 or abs(dy) >= h // 2:
+        return 0.0
+    best = -1.0
+    for sign in (1, -1):
+        ay, by = _overlap_slices(h, sign * dy)
+        ax, bx = _overlap_slices(w, sign * dx)
+        score = _normalized_corr(a[ay, ax], b[by, bx])
+        if score > best:
+            best = score
+    return best
+
+
+def _zoom_crop_2d(arr: np.ndarray, scale: float) -> np.ndarray:
+    """Center-crop ``arr`` by ``1 / scale`` and bilinear-resample back to ``arr.shape``."""
+    h, w = arr.shape
+    span_y = (h - 1.0) / scale
+    span_x = (w - 1.0) / scale
+    y0 = 0.5 * ((h - 1.0) - span_y)
+    x0 = 0.5 * ((w - 1.0) - span_x)
+    ys = np.linspace(y0, y0 + span_y, h)
+    xs = np.linspace(x0, x0 + span_x, w)
+    y_lo = np.floor(ys).astype(np.intp)
+    x_lo = np.floor(xs).astype(np.intp)
+    y_hi = np.minimum(y_lo + 1, h - 1)
+    x_hi = np.minimum(x_lo + 1, w - 1)
+    wy = (ys - y_lo)[:, None]
+    wx = (xs - x_lo)[None, :]
+    return (
+        arr[y_lo[:, None], x_lo[None, :]] * (1.0 - wy) * (1.0 - wx)
+        + arr[y_lo[:, None], x_hi[None, :]] * (1.0 - wy) * wx
+        + arr[y_hi[:, None], x_lo[None, :]] * wy * (1.0 - wx)
+        + arr[y_hi[:, None], x_hi[None, :]] * wy * wx
+    )
+
+
+def _motion_compensated_similarity(
+    la: np.ndarray,
+    ga: np.ndarray,
+    lb: np.ndarray,
+    gb: np.ndarray,
+    *,
+    early_struct_stop: float,
+    early_border_stop: float,
+) -> tuple[float, float]:
+    """Return ``(struct_sim, border_sim)`` invariant to pans, zooms, and lighting changes."""
+    border = _dissolve_border_mask(la.shape[0])
+    best_border = max(
+        _normalized_corr(la[border], lb[border]),
+        _normalized_corr(ga[border], gb[border]),
+    )
+    best_struct = max(_normalized_corr(la, lb), _normalized_corr(ga, gb))
+    if best_struct >= early_struct_stop or best_border >= early_border_stop:
+        return best_struct, best_border
+
+    dx, dy = _phase_shift_pixels(la, lb)
+    if dx == 0 and dy == 0:
+        dx, dy = _phase_shift_pixels(ga, gb)
+    if dx != 0 or dy != 0:
+        best_struct = max(
+            best_struct,
+            _shifted_overlap_ncc(la, lb, dx, dy),
+            _shifted_overlap_ncc(ga, gb, dx, dy),
+        )
+        if best_struct >= early_struct_stop:
+            return best_struct, best_border
+
+    for scale in _DISSOLVE_ZOOM_SCALES:
+        la_z = _zoom_crop_2d(la, scale)
+        best_struct = max(
+            best_struct,
+            _normalized_corr(la_z, lb),
+            _normalized_corr(_retinex_log_grad(la_z), gb),
+        )
+        if best_struct >= early_struct_stop:
+            return best_struct, best_border
+        lb_z = _zoom_crop_2d(lb, scale)
+        best_struct = max(
+            best_struct,
+            _normalized_corr(la, lb_z),
+            _normalized_corr(ga, _retinex_log_grad(lb_z)),
+        )
+        if best_struct >= early_struct_stop:
+            return best_struct, best_border
+
+    return best_struct, best_border
+
+
+def detect_mid_clip_dissolve(
+    frames: Sequence[np.ndarray],
+    *,
+    fps: float = 24.0,
+    struct_sim_max: float = 0.45,
+) -> MidClipDissolveReport:
+    """Detect gradual mid-clip dissolves, dips-to-black/white, or soft scene morphs.
+
+    Evaluates multi-frame windows (~0.45s, 0.90s, 1.50s) using motion-compensated luminance and
+    Retinex log-luminance gradient correlation so legitimate camera pans, tilts, zooms, lighting
+    pulses, spotlight sweeps, and foreground performer motion are tolerated while genuine
+    unintended mid-clip scene replacements on single-take clips are caught.
+    """
+    if (
+        len(frames) < 8
+        or isinstance(fps, bool)
+        or not isinstance(fps, (int, float))
+        or not math.isfinite(fps)
+        or fps <= 0.0
+        or isinstance(struct_sim_max, bool)
+        or not isinstance(struct_sim_max, (int, float))
+        or not math.isfinite(struct_sim_max)
+        or struct_sim_max <= 0.0
+    ):
+        return MidClipDissolveReport(detected=False)
+
+    safe_fps = float(fps)
+    sim_cap = min(1.0, float(struct_sim_max))
+    border_cap = min(1.0, sim_cap + 0.10)
+    revert_struct_min = min(1.0, sim_cap + 0.05)
+    revert_border_min = min(1.0, sim_cap + 0.15)
+    morph_struct_max = max(0.05, sim_cap - 0.10)
+
+    step = max(
+        1,
+        int(round(safe_fps / _DISSOLVE_TARGET_HZ)),
+        len(frames) // _DISSOLVE_MAX_SAMPLED_FRAMES,
+    )
+    sampled_indices: list[int] = []
+    rgbs: list[np.ndarray] = []
+    for idx in range(0, len(frames), step):
+        norm = _to_uint8_frame(frames[idx])
+        if norm is None:
+            continue
+        small = (
+            np.asarray(
+                Image.fromarray(norm)
+                .convert("RGB")
+                .resize((_DISSOLVE_SIDE, _DISSOLVE_SIDE), Image.Resampling.BILINEAR),
+                dtype=np.float64,
+            )
+            / 255.0
+        )
+        sampled_indices.append(idx)
+        rgbs.append(small)
+
+    n = len(rgbs)
+    if n < 6:
+        return MidClipDissolveReport(detected=False)
+
+    eff_fps = safe_fps / float(step)
+    lumas = [0.2126 * r[:, :, 0] + 0.7152 * r[:, :, 1] + 0.0722 * r[:, :, 2] for r in rgbs]
+    log_grads = [_retinex_log_grad(luma) for luma in lumas]
+    lin_grads = [_linear_grad(luma) for luma in lumas]
+    luma_stds = [float(np.std(luma)) for luma in lumas]
+    luma_means = [float(np.mean(luma)) for luma in lumas]
+    lin_grad_means = [float(np.mean(grad)) for grad in lin_grads]
+
+    step_mads = [float(np.mean(np.abs(lumas[k + 1] - lumas[k]))) for k in range(n - 1)]
+    step_shifts = [_phase_shift_pixels(lumas[k], lumas[k + 1]) for k in range(n - 1)]
+    step_aligned_nccs = [
+        _shifted_overlap_ncc(lumas[k], lumas[k + 1], dx, dy)
+        for k, (dx, dy) in enumerate(step_shifts)
+    ]
+
+    win_sizes = sorted(
+        {
+            max(4, min(n - 2, int(round(dur * eff_fps))))
+            for dur in _DISSOLVE_WINDOW_SECONDS
+            if int(round(dur * eff_fps)) < n
+        }
+    )
+    if not win_sizes and n >= 6:
+        win_sizes = [n - 2]
+
+    best: MidClipDissolveReport | None = None
+    best_score = -1.0
+    for w in win_sizes:
+        if w < 4 or w >= n:
+            continue
+        stride = max(1, w // 4)
+        starts = list(range(0, n - w, stride))
+        last_start = n - 1 - w
+        if last_start >= 0 and (not starts or starts[-1] != last_start):
+            starts.append(last_start)
+        for i in starts:
+            j = i + w
+            if luma_stds[i] < 0.025 or luma_stds[j] < 0.025:
+                continue
+            ra, rb = rgbs[i], rgbs[j]
+            ab_mad = float(np.mean(np.abs(rb - ra)))
+            rel_mad = ab_mad / max(0.5 * (luma_stds[i] + luma_stds[j]), 0.04)
+            if ab_mad < 0.045 or rel_mad < 0.55:
+                continue
+
+            # Require change spread across multiple frames (1-frame hard cuts are handled by
+            # _temporal_checks and never carry interior blending frames).
+            win_mads = step_mads[i:j]
+            mad_sum = sum(win_mads)
+            if mad_sum < 1e-6:
+                continue
+            max_step_frac = max(win_mads) / mad_sum
+            step_floor = max(0.0015, 0.25 * (mad_sum / w))
+            active_steps = sum(1 for m in win_mads if m >= step_floor)
+            if max_step_frac >= 0.55 or active_steps < 3:
+                continue
+
+            # Reject sustained coherent camera pans/tilts where consecutive steps translate
+            # steadily with high overlap correlation.
+            win_shifts = step_shifts[i:j]
+            shift_mags = [math.hypot(dx, dy) for dx, dy in win_shifts]
+            nonzero_steps = sum(1 for mag in shift_mags if mag >= 0.5)
+            path_len = sum(shift_mags)
+            net_shift = math.hypot(
+                sum(dx for dx, _ in win_shifts),
+                sum(dy for _, dy in win_shifts),
+            )
+            dir_coherence = net_shift / (path_len + 1e-6)
+            max_step_shift = max(shift_mags) if shift_mags else 0.0
+            p15_step_ncc = float(np.percentile(step_aligned_nccs[i:j], 15))
+            if (
+                nonzero_steps >= max(3, int(round(0.45 * w)))
+                and net_shift >= 4.0
+                and dir_coherence >= 0.70
+                and max_step_shift <= 0.45 * max(path_len, 1e-6)
+                and p15_step_ncc >= 0.65
+            ):
+                continue
+
+            la, ga = lumas[i], log_grads[i]
+            lb, gb = lumas[j], log_grads[j]
+            struct_sim, border_sim = _motion_compensated_similarity(
+                la,
+                ga,
+                lb,
+                gb,
+                early_struct_stop=sim_cap,
+                early_border_stop=border_cap,
+            )
+            if struct_sim >= sim_cap or border_sim >= border_cap:
+                continue
+
+            # Require sustained scene replacement: reject transient flashes/occlusions that return
+            # to the pre-window scene later in the clip.
+            tail_step = max(1, (n - j) // 4)
+            reverted = False
+            for tk in range(j + 1, n, tail_step):
+                if luma_stds[tk] < 0.025:
+                    continue
+                t_struct, t_border = _motion_compensated_similarity(
+                    la,
+                    ga,
+                    lumas[tk],
+                    log_grads[tk],
+                    early_struct_stop=revert_struct_min,
+                    early_border_stop=revert_border_min,
+                )
+                if t_struct >= revert_struct_min or t_border >= revert_border_min:
+                    reverted = True
+                    break
+            if reverted:
+                continue
+
+            mids_r = rgbs[i + 1 : j]
+            prog = [0.0]
+            for mr in mids_r:
+                da = float(np.mean(np.abs(mr - ra)))
+                db = float(np.mean(np.abs(mr - rb)))
+                prog.append(da / (da + db + 1e-6))
+            prog.append(1.0)
+            prog_arr = np.asarray(prog, dtype=np.float64)
+            if float(np.std(prog_arr)) > 1e-6:
+                t_axis = np.arange(prog_arr.size, dtype=np.float64)
+                raw_mono = float(np.corrcoef(t_axis, prog_arr)[0, 1])
+                mono_r = raw_mono if math.isfinite(raw_mono) else 0.0
+            else:
+                mono_r = 0.0
+
+            diff_ab = rb - ra
+            ab_norm2 = float(np.sum(diff_ab * diff_ab))
+            ab_norm = math.sqrt(max(ab_norm2, 1e-12))
+            blend_resids: list[float] = []
+            for mr in mids_r:
+                alpha = float(np.clip(np.sum((mr - ra) * diff_ab) / max(ab_norm2, 1e-9), 0.0, 1.0))
+                blend_resids.append(float(np.linalg.norm(mr - (ra + alpha * diff_ab)) / ab_norm))
+            med_blend_resid = float(np.median(blend_resids))
+
+            end_grad = 0.5 * (lin_grad_means[i] + lin_grad_means[j])
+            min_mid_grad = min(lin_grad_means[i + 1 : j])
+            grad_dip_ratio = min_mid_grad / max(end_grad, 1e-6)
+
+            end_luma_min = min(luma_means[i], luma_means[j])
+            end_luma_max = max(luma_means[i], luma_means[j])
+            min_mid_luma = min(luma_means[i + 1 : j])
+            max_mid_luma = max(luma_means[i + 1 : j])
+
+            is_dip_black = (
+                min_mid_luma <= 0.12
+                and (
+                    end_luma_min - min_mid_luma >= 0.12
+                    or (end_luma_min >= 0.08 and min_mid_luma <= end_luma_min * 0.35)
+                )
+                and grad_dip_ratio <= 0.40
+            )
+            is_dip_white = (
+                max_mid_luma >= 0.90
+                and max_mid_luma - end_luma_max >= 0.12
+                and grad_dip_ratio <= 0.40
+            )
+            is_crossfade = med_blend_resid <= 0.35 and mono_r >= 0.85
+            is_morph = (
+                mono_r >= 0.85
+                and struct_sim <= morph_struct_max
+                and border_sim <= sim_cap
+                and grad_dip_ratio <= 0.88
+            )
+            if not (is_dip_black or is_dip_white or is_crossfade or is_morph):
+                continue
+
+            kind = (
+                "dip-to-black soft cut"
+                if is_dip_black
+                else "dip-to-white soft cut"
+                if is_dip_white
+                else "crossfade dissolve"
+                if is_crossfade
+                else "gradual scene morph"
+            )
+            candidate_score = 1.0 - struct_sim
+            if candidate_score > best_score:
+                best_score = candidate_score
+                start_s = round(sampled_indices[i] / safe_fps, 2)
+                end_s = round(sampled_indices[j] / safe_fps, 2)
+                best = MidClipDissolveReport(
+                    detected=True,
+                    kind=kind,
+                    start_seconds=start_s,
+                    end_seconds=end_s,
+                    struct_similarity=round(struct_sim, 4),
+                    border_similarity=round(border_sim, 4),
+                    monotonicity=round(mono_r, 4),
+                    blend_residual=round(med_blend_resid, 4),
+                    grad_dip_ratio=round(grad_dip_ratio, 4),
+                    detail=(
+                        f"unintended mid-clip {kind} detected ({start_s:.2f}s-{end_s:.2f}s; "
+                        f"struct sim {struct_sim:.2f}, mono {mono_r:.2f})"
+                    ),
+                )
+    return best if best is not None else MidClipDissolveReport(detected=False)
+
+
 def _temporal_thresholds(
     cfg: VideoQCConfig,
     *,
@@ -915,6 +1346,10 @@ class VideoQC:
                 else self._temporal_checks(frames, allow_cuts=shot.allow_cuts)
             )
         checks = [*technical, *temporal_checks]
+        if self._cfg.dissolve_detection_enabled and not shot.allow_cuts:
+            dissolve_check = self._mid_clip_dissolve_check(frames, fps, allow_cuts=shot.allow_cuts)
+            if dissolve_check is not None:
+                checks.append(dissolve_check)
         if self._cfg.motion_jitter_enabled and not shot.allow_cuts:
             jitter_check = self._motion_smoothness_check(frames, fps, shot, compiled=eff_compiled)
             if jitter_check is not None:
@@ -1240,6 +1675,48 @@ class VideoQC:
                 else:
                     results.append(skipped(name, f"plugin error: {exc}"))
         return results
+
+    def _mid_clip_dissolve_check(
+        self,
+        frames: list[np.ndarray],
+        fps: float,
+        *,
+        allow_cuts: bool = False,
+    ) -> CheckResult | None:
+        """Detect gradual unintended mid-clip dissolves or soft cuts on single-take clips."""
+        if allow_cuts:
+            return None
+        report = detect_mid_clip_dissolve(
+            frames,
+            fps=fps,
+            struct_sim_max=self._cfg.dissolve_struct_sim_max,
+        )
+        metrics: dict[str, float] = {
+            "dissolve_detected": 1.0 if report.detected else 0.0,
+            "dissolve_struct_similarity": report.struct_similarity,
+            "dissolve_border_similarity": report.border_similarity,
+            "dissolve_monotonicity": report.monotonicity,
+            "dissolve_blend_residual": report.blend_residual,
+            "dissolve_grad_dip_ratio": report.grad_dip_ratio,
+        }
+        if report.detected:
+            metrics["dissolve_start_seconds"] = report.start_seconds
+            metrics["dissolve_end_seconds"] = report.end_seconds
+        return CheckResult(
+            name="temporal_dissolve",
+            status=CheckStatus.FAILED if report.detected else CheckStatus.PASSED,
+            score=0.0 if report.detected else None,
+            weight=0.0,
+            hard=report.detected,
+            detail=report.detail,
+            fix_hint=(
+                "Keep one continuous unbroken take in a single location with no dissolves, "
+                "crossfades, fade-through-black transitions, or mid-clip scene morphs."
+                if report.detected
+                else None
+            ),
+            metrics=metrics,
+        )
 
     def _motion_smoothness_check(
         self,

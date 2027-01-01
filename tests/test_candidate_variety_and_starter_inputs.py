@@ -276,6 +276,8 @@ def test_plates_and_references_send_distinct_prompts_for_ab_candidates(
     }
     proj.save_manifest(manifest)
 
+    from mvdirector.retry import knuth_seed
+
     # 1. Plates: Candidate 1 is canonical, Candidate 2 gets art-direction variety + distinct seed.
     comfy_plates, recorded_plates = _capture_comfy(sample_png)
     templates = load_templates(proj, ["t2i", "still"])
@@ -285,7 +287,8 @@ def test_plates_and_references_send_distinct_prompts_for_ab_candidates(
     assert len(paths["Canyon Overlook"]) == 2
     assert len(recorded_plates) == 2
     assert recorded_plates[0][0] != recorded_plates[1][0]
-    assert recorded_plates[0][1] + 1 == recorded_plates[1][1]
+    assert knuth_seed(recorded_plates[0][1], 1) == recorded_plates[1][1]
+    assert all(0 < seed < 2**31 - 1 for _, seed in recorded_plates)
     assert "Alternate art-direction take:" not in recorded_plates[0][0]
     assert "Alternate art-direction take:" in recorded_plates[1][0]
 
@@ -296,7 +299,8 @@ def test_plates_and_references_send_distinct_prompts_for_ab_candidates(
     )
     assert len(ref_paths) == 2
     assert recorded_ref[0][0] != recorded_ref[1][0]
-    assert recorded_ref[0][1] + 1 == recorded_ref[1][1]
+    assert knuth_seed(recorded_ref[0][1], 1) == recorded_ref[1][1]
+    assert all(0 < seed < 2**31 - 1 for _, seed in recorded_ref)
     assert "Alternate casting and styling take:" in recorded_ref[1][0]
 
     # 3. Derived wardrobe state: Candidate 2 keeps identity locked while varying wardrobe styling.
@@ -496,6 +500,183 @@ def test_reference_generation_passes_pinned_guard_and_headless_layout(
     )
     assert "no head visible" in recorded_h[1][0]
     assert "facial bone structure" not in recorded_h[1][0]
+
+
+@pytest.mark.parametrize(
+    ("style", "is_realistic"),
+    [
+        ("Gritty 35mm live-action cinema", True),
+        ("Stylized 3D CG animated feature", False),
+        ("Painterly gouache storybook illustration", False),
+        ("19th-century period drama on 16mm film", True),
+    ],
+)
+def test_reference_candidate_prompts_front_loading_style_awareness_and_punctuation(
+    style: str, is_realistic: bool
+) -> None:
+    """Option 2+ directives front-load cleanly after layout header across diverse styles."""
+    from mvdirector.models import Manifest, VisualBible
+
+    lead = Character(
+        name="Soloist",
+        appearance="Performer with dark eyes and medium build.",
+        invariants="Silver ring on left thumb.",
+        wardrobe=[
+            WardrobeState(
+                id="base",
+                description="Layered wool coat. High collar and scuffed leather boots.",
+            ),
+            WardrobeState(
+                id="encore",
+                description="Tailored velvet jacket. Embroidered cuffs and dark trousers.",
+            ),
+        ],
+    )
+    co = Character(
+        name="Companion",
+        appearance="Performer with short wavy hair.",
+        parent_character="lead",
+        wardrobe=[WardrobeState(id="base", description="Structured linen vest and dark boots.")],
+    )
+    manifest = Manifest(
+        title="Generalized Styling Test",
+        duration=12.0,
+        fps=24,
+        character=lead,
+        characters={"lead": lead, "co": co},
+        visual_bible=VisualBible(style=style, is_realistic_style=is_realistic),
+    )
+
+    # 1) Base sheet_prompt across layouts: layout header stays at token 1, directive front-loaded
+    #    ahead of appearance/wardrobe, locked-details guard stays at very end.
+    for layout in ("grid", "row", "columns"):
+        base_sheet = prompts.sheet_prompt(manifest, layout, state_id="base", character_id="lead")
+        variants = prompts.reference_candidate_prompts(
+            base_sheet,
+            4,
+            preserve_identity=False,
+            has_locked_details=True,
+            is_realistic=is_realistic,
+        )
+        assert variants[0] == base_sheet
+        assert len(set(variants)) == 4
+        layout_prefix = prompts.PANEL_LAYOUT[layout]
+        for cand in variants[1:]:
+            assert cand.startswith(f"{layout_prefix} (")
+            take_pos = cand.index("Alternate casting and styling take:")
+            appear_pos = cand.index("Performer with dark eyes")
+            assert take_pos < appear_pos
+            assert cand.endswith("Never alter any locked detail stated above.")
+            assert ".." not in cand and ".," not in cand and "  " not in cand
+            assert "editorial" not in cand.lower()
+            if not is_realistic:
+                assert "Natural skin texture" not in cand
+
+    # 2) Multi-sentence wardrobe in state_sheet_prompt is NEVER split mid-wear.
+    state_base = prompts.state_sheet_prompt(manifest, "encore", "grid", character_id="lead")
+    state_variants = prompts.reference_candidate_prompts(
+        state_base,
+        4,
+        preserve_identity=True,
+        has_locked_details=True,
+        is_realistic=is_realistic,
+    )
+    assert state_variants[0] == state_base
+    assert len(set(state_variants)) == 4
+    for cand in state_variants[1:]:
+        assert "Tailored velvet jacket. Embroidered cuffs and dark trousers" in cand
+        assert cand.endswith("Never alter any locked detail stated above.")
+        assert cand.index("Alternate styling take:") < cand.index("Style:")
+        assert ".." not in cand and ".," not in cand and "  " not in cand
+        if is_realistic:
+            assert "keep the exact same face and identity locked from the reference" in cand.lower()
+        else:
+            assert "structural facial identity" in cand.lower()
+            assert "target visual style" in cand.lower()
+            assert "exact same face and identity locked" not in cand.lower()
+            assert "Natural skin texture" not in cand
+
+    # 3) derived_sheet_prompt front-loads cleanly right after its fixed lead clause.
+    derived_base = prompts.derived_sheet_prompt(
+        manifest, "grid", state_id="base", character_id="co"
+    )
+    derived_variants = prompts.reference_candidate_prompts(
+        derived_base, 3, preserve_identity=True, is_realistic=is_realistic
+    )
+    assert derived_variants[0] == derived_base
+    for cand in derived_variants[1:]:
+        assert cand.startswith("Edit reference into ")
+        assert cand.index("Alternate styling take:") < cand.index("Performer with short wavy hair")
+        assert ".." not in cand and ".," not in cand and "  " not in cand
+
+
+def test_reference_candidate_prompts_edge_cases_and_seed_from_photos_no_casting_drift(
+    project: Any, analysis: Analysis, tmp_path: Path, sample_png: bytes
+) -> None:
+    """Empty/punctuation base prompts stay clean; seed_from_photos omits base-casting drift."""
+    from mvdirector.retry import knuth_seed
+
+    # count <= 1 returns [base_prompt] unchanged
+    assert prompts.reference_candidate_prompts("Custom prompt", 1) == ["Custom prompt"]
+    assert prompts.reference_candidate_prompts("", 1) == [""]
+
+    # Empty, whitespace, and trailing-punctuation inputs produce zero `..` / `.,` artifacts.
+    for weird_base in ("", "   ", "Custom sheet.,", "Custom sheet.."):
+        out = prompts.reference_candidate_prompts(weird_base, 3, has_locked_details=True)
+        assert out[0] == weird_base
+        for cand in out[1:]:
+            assert cand.endswith("Never alter any locked detail stated above.")
+            assert ".." not in cand and ".," not in cand and "  " not in cand
+            assert not cand.startswith(".")
+
+    # Headless sheet_prompt front-loads after header and stays free of face/facial/hair terms.
+    manifest = build_manifest(project.config, analysis, "[Verse]\nOpen road", "", None)
+    manifest.characters = {
+        "lead": Character(
+            name="Lead",
+            appearance="Performer with dark jacket",
+            wardrobe=[WardrobeState(id="base", description="Structured matte overcoat")],
+        )
+    }
+    manifest.character = manifest.characters["lead"]
+    h_base = prompts.sheet_prompt(manifest, "headless_3panel", state_id="base", character_id="lead")
+    h_variants = prompts.reference_candidate_prompts(h_base, 4, headless=True)
+    assert h_variants[0] == h_base
+    assert len(set(h_variants)) == 4
+    for cand in h_variants[1:]:
+        assert cand.startswith(f"{prompts.PANEL_LAYOUT['headless_3panel']} (")
+        assert cand.index("Alternate wardrobe take:") < cand.index("Performer with dark jacket")
+        # Extract only the inserted directive to verify zero face/facial/hair tokens.
+        take_start = cand.index("Alternate wardrobe take:")
+        take_end = cand.index("Performer with dark jacket")
+        directive_lower = cand[take_start:take_end].lower()
+        assert "face" not in directive_lower
+        assert "facial" not in directive_lower
+        assert "hair" not in directive_lower
+        assert "no head visible" in directive_lower
+
+    # seed_from_photos(mode="generate", count=2) disperses seeds with knuth_seed and never injects
+    # base-casting divergence prompts (uploaded photos own the likeness).
+    photo = tmp_path / "seed_photo.png"
+    Image.new("RGB", (256, 256), (150, 120, 100)).save(photo)
+    templates = load_templates(project, ["still"])
+    comfy, recorded = _capture_comfy(sample_png)
+    res = reference_mod.seed_from_photos(
+        project,
+        manifest,
+        [photo],
+        character_id="lead",
+        mode="generate",
+        layout="columns",
+        count=2,
+        lock=False,
+        comfy=comfy,
+        templates=templates,
+    )
+    assert len(res.candidates) == 2
+    assert len(recorded) == 2
+    assert knuth_seed(recorded[0][1], 1) == recorded[1][1]
+    assert all("Alternate casting and styling take:" not in p for p, _ in recorded)
 
 
 def test_transcription_ignores_starter_lyrics_as_whisper_vocab_hint(

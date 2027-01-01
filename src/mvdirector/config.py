@@ -2115,6 +2115,9 @@ class VideoQCConfig(_Section):
     jump_cut_threshold: float = 0.25
     flicker_good: float = 0.03
     flicker_bad: float = 0.12
+    # Deterministic mid-clip dissolve / soft scene-cut guardrails (when allow_cuts is False).
+    dissolve_detection_enabled: bool = True
+    dissolve_struct_sim_max: float = Field(default=0.45, gt=0.0, le=1.0, allow_inf_nan=False)
     # Deterministic motion-smoothness (jitter / direction-reversal) guardrails.
     motion_jitter_enabled: bool = True
     motion_reversal_hard_max: float = Field(default=0.55, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -2129,6 +2132,7 @@ class VideoQCConfig(_Section):
     mouth_leak_std_max: float = Field(default=0.018, gt=0.0, le=0.5, allow_inf_nan=False)
 
     @field_validator(
+        "dissolve_struct_sim_max",
         "motion_reversal_hard_max",
         "motion_jerk_hard_max",
         "color_drift_luma_max",

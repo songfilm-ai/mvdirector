@@ -649,6 +649,7 @@ def test_render_candidate_batch_parallel_preserves_order(tmp_path, template) -> 
     import threading
 
     from mvdirector.generation.candidates import render_candidate_batch
+    from mvdirector.retry import knuth_seed
 
     barrier = threading.Barrier(3, timeout=5.0)
     active = 0
@@ -688,7 +689,9 @@ def test_render_candidate_batch_parallel_preserves_order(tmp_path, template) -> 
         "lead_candidate_02.png",
         "lead_candidate_03.png",
     ]
-    assert [p.read_text(encoding="utf-8") for p in paths] == ["100", "101", "102"]
+    assert [p.read_text(encoding="utf-8") for p in paths] == [
+        str(knuth_seed(100, i)) for i in range(3)
+    ]
 
 
 def test_render_candidate_batch_boundary_and_security(tmp_path, template) -> None:
@@ -785,6 +788,7 @@ def test_render_candidate_batch_64x_stress(tmp_path, template) -> None:
     import threading
 
     from mvdirector.generation.candidates import render_candidate_batch
+    from mvdirector.retry import knuth_seed
 
     barrier = threading.Barrier(64, timeout=10.0)
     active = 0
@@ -821,4 +825,7 @@ def test_render_candidate_batch_64x_stress(tmp_path, template) -> None:
     assert peak_active == 64
     assert len(paths) == 64
     assert [p.name for p in paths] == [f"stress_candidate_{i:02d}.png" for i in range(1, 65)]
-    assert [p.read_text(encoding="utf-8") for p in paths] == [str(1000 + i) for i in range(64)]
+    seeds = [p.read_text(encoding="utf-8") for p in paths]
+    expected = [str(knuth_seed(1000, i)) for i in range(64)]
+    assert seeds == expected
+    assert len(set(seeds)) == 64
