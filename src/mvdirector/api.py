@@ -87,7 +87,13 @@ from mvdirector.generation import upscale as upscale_mod
 from mvdirector.generation.candidates import atomic_save_png, load_rgb_candidate
 from mvdirector.generation.draft_grid import DraftGridResult
 from mvdirector.generation.plates import DualPlateResult, PlateEditResult, PlateTurnaroundResult
-from mvdirector.generation.preflight import CoverageFinding, check_assets, lint_reference_coverage
+from mvdirector.generation.preflight import (
+    CoverageFinding,
+    ListenerBleedWarning,
+    check_assets,
+    check_solo_lipsync_listener_bleed_risk,
+    lint_reference_coverage,
+)
 from mvdirector.generation.reference import SeedReferenceResult
 from mvdirector.generation.runner import (
     RunBudget,
@@ -188,6 +194,7 @@ __all__ = [
     "EnvironmentReport",
     "GenerateResult",
     "LLMCheckOutcome",
+    "ListenerBleedWarning",
     "MergeDirection",
     "Observer",
     "PlateEditResult",
@@ -215,6 +222,7 @@ __all__ = [
     "calibrate",
     "check_comfy_wiring",
     "check_llm",
+    "check_solo_lipsync_listener_bleed_risk",
     "clean",
     "export_captions",
     "export_schemas",

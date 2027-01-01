@@ -43,6 +43,7 @@ from mvdirector.audio.stem_pack import active_stems_in_span
 from mvdirector.comfy.profiles import ProfileCapabilities
 from mvdirector.config import PlanningConfig, ProjectConfig, VideoConfig
 from mvdirector.errors import LLMError, LLMUnavailableError
+from mvdirector.generation.preflight import check_solo_lipsync_listener_bleed_risk
 from mvdirector.llm import (
     LLMClient,
     call_complete_json,
@@ -96,6 +97,7 @@ from mvdirector.models import (
     bound_prose,
     coerce_enum_value,
     current_motion_facts,
+    has_safe_silent_listener_staging,
     normalize_exclusions,
     resolve_stem_presence,
     sanitize_prompt_text,
@@ -7080,24 +7082,6 @@ _SOLO_VERSE_SECTION_TOKENS = frozenset(
         "bメロ",
     }
 )
-_SAFE_LISTENER_STAGING_PHRASES = (
-    "over-the-shoulder",
-    "over the shoulder",
-    "over_the_shoulder",
-    "from behind",
-    "back turned",
-    "back of",
-    "rear view",
-    "in profile",
-    "side profile",
-    "soft profile",
-    "facing away",
-    "turned away",
-    "silhouette",
-    "out of focus in the background",
-    "blurred in the background",
-    "soft-focus background",
-)
 
 
 def _alnum_tokens(text: str | None) -> list[str]:
@@ -7151,22 +7135,39 @@ def _is_solo_verse_section(section: str | None) -> bool:
     return any(tok in _SOLO_VERSE_SECTION_TOKENS for tok in tokens)
 
 
-def _has_safe_silent_listener_staging(shot: Shot) -> bool:
-    """True when a silent co-star in ``shot`` is already framed away from frontal lip-sync bleed."""
-    if shot.ots_shoulder:
-        return True
-    if shot.spec is not None and shot.spec.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER:
-        return True
-    angle = (shot.camera_angle or "").casefold()
-    if any(tok in angle for tok in ("over-the-shoulder", "over the shoulder", "over_the_shoulder")):
-        return True
-    scene = (
-        shot.spec.still_scene
-        if shot.spec is not None and shot.spec.still_scene
-        else shot.still_prompt
+_has_safe_silent_listener_staging = has_safe_silent_listener_staging
+
+
+def _guard_crowded_ots_framing(shot: Shot, manifest: Manifest) -> str | None:
+    """Clear over-the-shoulder framing on 3+ person shots to prevent foreground cast cloning."""
+    if (
+        not shot.type.shows_singer
+        or shot.user_locked_type
+        or (shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+    ):
+        return None
+    visible = manifest.visible_characters(shot)
+    if len(visible) < 3:
+        return None
+    has_ots_shoulder = bool(shot.ots_shoulder)
+    has_spec_ots = (
+        shot.spec is not None and shot.spec.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER
     )
-    scene_low = (scene or "").casefold()
-    return any(phrase in scene_low for phrase in _SAFE_LISTENER_STAGING_PHRASES)
+    angle_low = (shot.camera_angle or "").casefold()
+    has_angle_ots = any(
+        tok in angle_low for tok in ("over-the-shoulder", "over the shoulder", "over_the_shoulder")
+    )
+    if not (has_ots_shoulder or has_spec_ots or has_angle_ots):
+        return None
+    shot.ots_shoulder = ""
+    if has_spec_ots:
+        update_shot_spec(shot, camera_angle=CameraAnglePreset.EYE_LEVEL)
+    if has_angle_ots:
+        shot.camera_angle = "eye_level"
+    return (
+        f"{shot.id}: cleared over-the-shoulder framing on {len(visible)}-person shot to prevent "
+        "foreground cast cloning"
+    )
 
 
 def _section_singers_for_shot(
@@ -7356,6 +7357,9 @@ def validate_manifest_vocalists(
         if shot.type is not ShotType.LIPSYNC and shot.singers:
             shot.singers = []
             notes.append(f"{shot.id}: cleared stale singers on {shot.type.value}")
+        ots_note = _guard_crowded_ots_framing(shot, manifest)
+        if ots_note:
+            notes.append(ots_note)
 
     if not manifest.characters:
         return notes
@@ -7489,10 +7493,8 @@ def validate_manifest_vocalists(
                 if shot.framing is Framing.CLOSE_UP and len(next_chars) > 1:
                     next_chars = [vocalist]
                     notes.append(f"{shot.id}: clamped solo close_up cast to [{vocalist}]")
-                elif (
-                    len(next_chars) > 1
-                    and _is_solo_verse_section(shot.section)
-                    and not _has_safe_silent_listener_staging(shot)
+                elif len(next_chars) > 1 and not has_safe_silent_listener_staging(
+                    shot, silent_listener_count=len(next_chars) - 1
                 ):
                     scene_text = (
                         shot.spec.still_scene
@@ -7576,6 +7578,9 @@ def validate_manifest_vocalists(
                 shot.character_wardrobes = {
                     cid: w for cid, w in shot.character_wardrobes.items() if cid in kept_set
                 }
+            solo_ots_note = _guard_crowded_ots_framing(shot, manifest)
+            if solo_ots_note:
+                notes.append(solo_ots_note)
             continue
 
         # Unison / ensemble declared vocalists (2+ singers, including unison finales).
@@ -7606,6 +7611,9 @@ def validate_manifest_vocalists(
         if shot.framing is Framing.CLOSE_UP and len(next_chars) >= 2:
             update_shot_spec(shot, framing=Framing.MEDIUM_CLOSE)
             notes.append(f"{shot.id}: widened unison closeup to medium_close")
+        ensemble_ots_note = _guard_crowded_ots_framing(shot, manifest)
+        if ensemble_ots_note:
+            notes.append(ensemble_ots_note)
 
     return notes
 
@@ -8568,6 +8576,20 @@ def _direct_shots(
     for warning in check_axis_continuity(manifest.shots):
         log.warning("Camera 180-degree axis: %s", warning)
     shots_by_id = {s.id: s for s in manifest.shots}
+    for bleed in check_solo_lipsync_listener_bleed_risk(manifest):
+        log.warning("Solo lip-sync listener bleed risk: %s", bleed.message)
+        emit_prompt_event(
+            prompt_event_sink,
+            PromptQualityEvent(
+                stage="plan_lint",
+                modality="both",
+                shot_id=sanitize_enum_token(bleed.shot_id) or "manifest",
+                shot_type=ShotType.LIPSYNC.value,
+                rule_or_check="solo_lipsync_listener_bleed",
+                severity="warning",
+                action_taken="reported",
+            ),
+        )
     for warning in check_stem_instrument_staging(manifest, analysis):
         log.warning("Stem instrument staging: %s", warning)
         warn_shot_id = warning.split(":", 1)[0].strip()
@@ -9724,12 +9746,14 @@ def _ask_for_batch(
                 )
                 singer_hint = f"vocal='together' singers=[{joined}]{finale_note} "
             elif len(resolved_singers) == 1:
-                solo_guard = (
-                    " (solo verse: prefer single-performer framing, or place any silent "
-                    "listener turned in soft side profile so only the vocalist faces camera)"
-                    if s.type is ShotType.LIPSYNC and _is_solo_verse_section(s.section)
-                    else ""
-                )
+                if s.type is ShotType.LIPSYNC:
+                    solo_label = "solo verse" if _is_solo_verse_section(s.section) else "solo vocal"
+                    solo_guard = (
+                        f" ({solo_label}: prefer single-performer framing, or place any silent "
+                        "listener turned in soft side profile so only the vocalist faces camera)"
+                    )
+                else:
+                    solo_guard = ""
                 singer_hint = f"vocal='solo' singer={resolved_singers[0]!r}{solo_guard} "
             elif not solo_vocals and s.section and section_cue(s.section)[0]:
                 sec_chars = _characters_in_text(s.section, manifest.characters)

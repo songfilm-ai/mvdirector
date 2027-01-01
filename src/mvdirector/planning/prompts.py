@@ -183,21 +183,21 @@ Hard ShotSpec rules:
    architectural B-roll edges clear of flush pillars, stage stair ascents with
    camera_angle=high_angle from upper landing, and favor off-center rule-of-thirds blocking on wide
    performance shots.
-2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
-   worms_eye.
+2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder (2-person shots only with the
+   foreground shoulder anchored to one distinct listener; omit on 3+ person groups), dutch_tilt,
+   overhead, or worms_eye. On multi-person solo lip-sync shots, turn silent listeners away or in
+   soft profile.
 3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
    pan_right, tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop).
    Use static on stationary lip-sync profiles. Never push or track through narrow doorways or
    archways (parallax warp); stage cleanly inside or outside thresholds.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
-   none (for b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots that
-   stage a background crowd or procession moving away in the same direction (false for audiences,
-   bystanders, facing crowds, or OTS shots). Set mirror_staging=true when a performer faces or
-   touches a mirror/reflective surface; prefer three_quarter or rear on non-lipsync shots (keep
-   frontal/three_quarter on lipsync shots); omit non-essential mirrors.
-5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
-   interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
-   lighting polarity inside still_scene.
+   none (b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots with a
+   receding crowd (false for facing crowds/OTS). Set mirror_staging=true when facing/touching a
+   mirror (prefer three_quarter/rear on non-lipsync, frontal/three_quarter on lipsync; omit
+   non-essential mirrors).
+5. still_scene: <= 40 words for subject pose, expression, blocking, and focal prop interaction;
+   never repeat framing labels, camera moves, or lighting polarity.
 6. motion_action: <= 25 words describing ONE continuous physical action matching song energy
    (dynamic for high-energy songs, restrained for ballads).
    NEVER write camera moves ("camera orbits", "locked-off camera", "gentle lateral glide") or

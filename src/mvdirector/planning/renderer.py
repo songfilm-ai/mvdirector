@@ -44,6 +44,7 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "mouth_state",
     "scene",
     "blocking",
+    "ots_staging",
     "rear_crowd",
     "mirror",
     "composited_surface",
@@ -2147,6 +2148,7 @@ def _sanitize_uninhabited_palette(palette: str, active_prop_tokens: set[str]) ->
 _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "framing": "governed",
     "mouth_state": "governed",
+    "ots_staging": "governed",
     "rear_crowd": "governed",
     "mirror": "governed",
     "composited_surface": "governed",
@@ -2204,6 +2206,43 @@ def composited_surface_clause(
             "(plain empty background with no letters, symbols, or graphics)."
         )
     return ""
+
+
+def ots_anti_cloning_clause(resolved: ResolvedShotIntent) -> str:
+    """Anchor foreground OTS shoulder framing so midground cast never clones into the foreground."""
+    is_ots = resolved.camera_angle is CameraAnglePreset.OVER_THE_SHOULDER or bool(
+        resolved.ots_shoulder
+    )
+    if not is_ots or not resolved.shot_type.shows_singer or not resolved.characters:
+        return ""
+    side = (
+        f"foreground {resolved.ots_shoulder} edge"
+        if resolved.ots_shoulder in ("left", "right")
+        else "foreground edge"
+    )
+    if len(resolved.characters) == 1:
+        mg_name = (resolved.characters[0].name or "").strip() or "the midground subject"
+        return (
+            f"Over-the-shoulder staging: frame an anonymous dark out-of-focus shoulder at the "
+            f"{side} in distinct silhouette and clothing from {mg_name}, looking past it toward "
+            f"{mg_name} in the midground as the sole named subject."
+        )
+    fg_name = (resolved.characters[-1].name or "").strip() or "the foreground listener"
+    mg_names = [(c.name or "").strip() for c in resolved.characters[:-1] if (c.name or "").strip()]
+    if not mg_names:
+        mg_label = "the midground subject"
+    elif len(mg_names) == 1:
+        mg_label = mg_names[0]
+    elif len(mg_names) == 2:
+        mg_label = f"{mg_names[0]} and {mg_names[1]}"
+    else:
+        mg_label = f"{', '.join(mg_names[:-1])}, and {mg_names[-1]}"
+    total = len(resolved.characters)
+    return (
+        f"Over-the-shoulder staging ({total} distinct people total): frame only the back of "
+        f"{fg_name}'s head and shoulder at the {side}, facing away from camera, looking past "
+        f"{fg_name} toward {mg_label} in the midground so each named person appears exactly once."
+    )
 
 
 def mirror_staging_clause(reflection_view: str, *, video: bool) -> str:
@@ -2595,6 +2634,7 @@ def render_still_prompt_detailed(
         "mouth_state": still_mouth_clause,
         "scene": scene_text,
         "blocking": wide_perf_blocking_clause,
+        "ots_staging": ots_anti_cloning_clause(resolved),
         "rear_crowd": rear_crowd_clause,
         "mirror": (
             ""
