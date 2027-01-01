@@ -1194,8 +1194,6 @@ def _infer_is_uninhabited_broll(
             return not bool(spec.contains_people)
         if spec.is_uninhabited is not None:
             return bool(spec.is_uninhabited)
-        if inhabited_background_requested:
-            return False
     facts = (
         motion_facts
         if motion_facts is not None
@@ -1203,6 +1201,9 @@ def _infer_is_uninhabited_broll(
     )
     if facts is not None and facts.people_visible is not None:
         return not bool(facts.people_visible)
+    # A set/shot-level inhabited default only applies once no typed people fact says otherwise.
+    if still_matches_spec and inhabited_background_requested:
+        return False
     combined = " ".join(p for p in (still_scene, atmosphere_cue) if p and p.strip())
     if not combined:
         return True
@@ -2576,7 +2577,12 @@ def resolve_shot_intent(
         (*manifest.visual_bible.rules, *active_rules),
     )
     is_mix_mode = manifest.mode is ProjectMode.MIX
-    set_inhabited = set_design.inhabited_background if set_design is not None else None
+    # The set-level default only decorates planner-authored prose: a user prompt override or a
+    # retry rewrite (both land in still.prompt_override) must not gain extras it never asked for,
+    # nor lose an explicit ShotSpec solitude flag to the communal set default.
+    set_inhabited = (
+        set_design.inhabited_background if (set_design is not None and still_matches_spec) else None
+    )
     spec_inhabited = spec.inhabited_background if still_matches_spec else None
     is_ots_shot = bool(shot.ots_shoulder) or camera_angle is CameraAnglePreset.OVER_THE_SHOULDER
     inhabited_for_broll = resolve_inhabited_background(

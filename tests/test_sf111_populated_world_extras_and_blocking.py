@@ -508,3 +508,56 @@ def test_planner_system_prompts_steer_inhabited_background_and_grounded_blocking
     assert '"locked-off camera"' in shots
     assert "prefer close_up/medium_close/medium and ONE instant beat" in shots
     assert "chair backrest" in shots.lower()
+
+
+# =============================================================================
+# 6. Review regressions: typed people facts and prose overrides beat the set default
+# =============================================================================
+
+
+def test_typed_people_visible_false_keeps_communal_broll_uninhabited() -> None:
+    from mvdirector.models import MotionFacts, shot_prose_fingerprint
+
+    s_detail = _make_shot(
+        "s01",
+        shot_type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        face_visibility=FaceVisibilityMode.NONE,
+        characters=[],
+        still_scene="A chipped ceramic cup steams on the brass counter.",
+    )
+    assert s_detail.spec is not None
+    s_detail.spec = s_detail.spec.model_copy(
+        update={
+            "motion_facts": MotionFacts(
+                people_visible=False,
+                prose_hash=shot_prose_fingerprint(
+                    s_detail.spec.still_scene, s_detail.spec.motion_action
+                ),
+            )
+        }
+    )
+    manifest = _make_manifest([s_detail], set_inhabited=True)
+    res = resolve_shot_intent(manifest, s_detail, kind=AssetKind.STILL)
+    assert res.is_uninhabited_broll is True
+    assert res.inhabited_background is False
+    still, _ = render_still_prompt_with_report(res)
+    assert "Soft-focus anonymous background figures" not in still
+
+
+@pytest.mark.parametrize("spec_flag", [None, False])
+def test_prompt_override_never_inherits_communal_set_extras(spec_flag: bool | None) -> None:
+    # Retry rewrites and user edits both land in still.prompt_override.
+    shot = _make_shot(
+        "s01",
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        inhabited_background=spec_flag,
+    )
+    shot.still.prompt_override = "Nora stands alone on the deserted terrace at dawn."
+    manifest = _make_manifest([shot], set_inhabited=True)
+    res = resolve_shot_intent(manifest, shot, kind=AssetKind.STILL)
+    assert res.inhabited_background is False
+    still, _ = render_still_prompt_with_report(res)
+    assert "Soft-focus anonymous background figures" not in still
+    assert compile_shot_for_qc(manifest, shot, kind=AssetKind.STILL).inhabited_background is False
