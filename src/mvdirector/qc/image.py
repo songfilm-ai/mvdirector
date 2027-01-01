@@ -33,6 +33,7 @@ from mvdirector.models import (
 from mvdirector.planning.compiled import CompiledAttempt, compile_shot_for_qc
 from mvdirector.planning.prompts import has_stylized_proportions
 from mvdirector.qc import lipsync
+from mvdirector.qc.borders import edge_border_check
 from mvdirector.qc.common import (
     dimensions_check,
     hand_crop_check,
@@ -569,6 +570,18 @@ class ImageQC:
                 expect_face=_expects_visible_face_for_sharpness_hint(shot, eff_compiled, manifest),
             ),
         ]
+        if self._cfg.edge_border_check:
+            checks.append(
+                edge_border_check(
+                    rgb,
+                    hard=self._cfg.edge_border_hard,
+                    letterbox_aspect=self._video.letterbox_aspect,
+                    framing_device=bool(
+                        eff_compiled.framing_device
+                        or (shot.spec is not None and shot.spec.framing_device)
+                    ),
+                )
+            )
         deferred_faces: list[Face] | None = None
         if shot.type.shows_singer:
             face_checks, deferred_faces = self._deterministic_face_checks(

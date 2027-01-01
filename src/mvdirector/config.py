@@ -1946,6 +1946,25 @@ class ImageQCConfig(_Section):
             "Maximum allowed absolute horizontal head yaw in degrees on frontal LIPSYNC stills."
         ),
     )
+    edge_border_check: bool = Field(
+        default=True,
+        strict=True,
+        description=(
+            "Run deterministic full-bleed perimeter artifact detection (uniform letterbox/"
+            "pillarbox/frame bars, rounded dark corner masks, film-edge sprocket strips, and "
+            "narrow chromatic edge bars) on stills. Automatically skipped when "
+            "video.letterbox_aspect != 'none' or ShotSpec.framing_device is true."
+        ),
+    )
+    edge_border_hard: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Make a failed deterministic edge_border check a hard still QC gate (routing "
+            "border-only failures to repair_still when in_place_repair is enabled). Off by "
+            "default: the check is advisory (weight 0) and only reported until calibrated."
+        ),
+    )
 
     @field_validator(
         "hand_crop_hard_min",

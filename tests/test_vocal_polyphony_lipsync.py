@@ -781,7 +781,8 @@ def test_llm_direction_receives_vocal_polyphony_cue_and_cannot_revert_demoted_sh
         visual_bible=VisualBible(concept="Live stage", style="Film", lighting="Warm"),
     )
     config = ProjectConfig(
-        planning=PlanningConfig(max_lipsync_share=1.0),
+        # Standard lip-sync budget (< 0.90) so background polyphonic_windows demotion is active.
+        planning=PlanningConfig(max_lipsync_share=0.70),
         video=VideoConfig(min_clip_seconds=3.0, max_clip_seconds=3.0, cut_mode="bars"),
     )
     result = planner.direct_manifest_shots(
