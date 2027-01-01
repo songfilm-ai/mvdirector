@@ -69,6 +69,7 @@ from mvdirector.planning.resolver import (
     parse_face_visibility,
     resolve_shot_intent,
 )
+from mvdirector.qc.borders import EDGE_BORDER_REPAIR_INSTRUCTION
 
 if TYPE_CHECKING:
     from mvdirector.comfy.profiles import ProfileCapabilities
@@ -231,6 +232,7 @@ class AttemptPlan:
     target_profile_id: str | None = None
     restart_still: bool = False
     restart_note: str | None = None
+    repair_instruction: str | None = None
     structural_simplify: bool = False
     propose_cut_redesign: bool = False
     redesign_suggestion: str | None = None
@@ -1049,8 +1051,34 @@ _REPAIRABLE_STILL_CHECKS = frozenset(
         "vision_character",
         "vision_trademark",
         "hand_anatomy_crop",
+        "edge_border",
     }
 )
+
+
+def is_edge_border_only_failure(qc: QCReport | None) -> bool:
+    """True when a failed QC report's only blocking failure is ``edge_border``."""
+    if qc is None or qc.passed:
+        return False
+    blocking = [
+        c
+        for c in qc.failed_checks
+        if (c.hard or c.weight > 0.0) and not is_vision_unverified_check(c)
+    ]
+    return bool(blocking) and all(c.name == "edge_border" for c in blocking)
+
+
+def edge_border_repair_instruction(qc: QCReport | None) -> str | None:
+    """Return the full-bleed edge-extension instruction for border-only still failures."""
+    if not is_edge_border_only_failure(qc):
+        return None
+    assert qc is not None
+    for check in qc.failed_checks:
+        if check.name == "edge_border" and check.fix_hint and check.fix_hint.strip():
+            return check.fix_hint.strip()
+    return EDGE_BORDER_REPAIR_INSTRUCTION
+
+
 _REPAIRABLE_CHARACTER_MIN_SCORE = 0.25
 _PLATEAU_MIN_SCORE_GAIN = 0.03
 
@@ -1228,10 +1256,19 @@ class RetryPolicy:
             and not conditioning_preempt
             and self.can_repair_still(state, after_fallback=after_fallback)
         ):
+            repair_qc = last_qc or next(
+                (
+                    a.qc
+                    for a in reversed(state.pass_attempts(after_fallback=after_fallback))
+                    if a.error is None and a.qc is not None
+                ),
+                None,
+            )
             return AttemptPlan(
                 number=number,
                 strategy=RetryStrategy.REPAIR_STILL,
                 seed=self.seed_for(shot, kind, number),
+                repair_instruction=edge_border_repair_instruction(repair_qc),
             )
         if not has_note and available_escalation is not None and available_escalation.strip():
             return AttemptPlan(
