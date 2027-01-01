@@ -1913,7 +1913,7 @@ def _render_character_clause_detailed(
         and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
     ):
         names_str = ", ".join(display_names) if display_names else ""
-        if _BACKGROUND_CROWD_RE.search(scene_text):
+        if resolved.inhabited_background or _BACKGROUND_CROWD_RE.search(scene_text):
             prefix = (
                 f"All {len(resolved.characters)} named foreground performers ({names_str}): "
                 if names_str

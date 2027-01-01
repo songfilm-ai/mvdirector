@@ -174,26 +174,27 @@ NARRATIVE_BIBLE_ADDENDUM = (
 )
 
 SHOTS_SYSTEM = """Direct a music video shot batch using the hybrid v2.0 ShotSpec contract.
-Return one entry per shot id. Typed fields OWN framing, camera_angle, camera_move, face_visibility,
-mouth_state, and lighting_polarity; prose holds creative detail.
+Return exactly one entry per shot id. Typed fields OWN framing, camera_angle, camera_move,
+face_visibility, mouth_state, and lighting_polarity; prose holds creative detail.
 
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
    cuts (no repeated same-character framing). Lip-sync shots MUST be close_up or medium_close with
    face_visibility=frontal (mouth unobstructed). Keep waist/hip/floor props to medium/wide, omit
-   second prop-carrying figures beside the lead in tight portraits, match wardrobe to still_scene,
-   and ground footing beside railings (never "paces the rail"). Seated close-ups: keep hands before
-   torso or out of frame, never gripping a chair backrest. Honor required_framing.
-   Match each shot's setting to its lyric's location/time across chapters. Close-up rain: damp
-   skin/mist, never chin streams. Keep B-roll edges pillar-free, shoot stair ascents high_angle
-   from upper landings, and use rule-of-thirds blocking on wide performance shots.
+   second prop-carrying figures beside the lead's shoulder in tight portraits, match wardrobe to
+   still_scene, and ground footing beside railings or parapets (never "paces the rail"). Seated
+   close-ups: keep hands before torso or out of frame, never gripping a chair backrest. Honor
+   required_framing. Match each shot's setting to its lyric's location/time across chapters.
+   Close-up rain: damp skin/mist, never chin streams. Keep B-roll edges pillar-free, shoot stair
+   ascents high_angle from upper landings, and use rule-of-thirds blocking on wide performance
+   shots.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder (2-person shots only;
    foreground shoulder anchored to one distinct listener; omit on 3+ person groups), dutch_tilt,
    overhead, or worms_eye. On multi-person solo lip-sync shots, turn silent listeners away or in
    soft profile.
-3. camera_move: ONE typed move (static, slow_push_in, slow_pull_back, pan_left, pan_right, tilt_up,
-   tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop); static on stationary
-   lip-sync. Stage cleanly inside or outside doorways, never pushing through thresholds.
+3. camera_move: ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left, pan_right,
+   tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop); static on
+   stationary lip-sync. Stage cleanly inside or outside doorways, never pushing through thresholds.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
    none (b-roll). background_crowd_receding=true ONLY on non-OTS rear-view singer shots with
    receding crowds. mirror_staging=true when facing/touching a mirror (three_quarter/rear
@@ -205,15 +206,15 @@ Hard ShotSpec rules:
    handling a prop) rather than stiff standing-at-attention posture.
 6. motion_action: <= 25 words for ONE continuous physical action matching song energy (dynamic for
    high-energy songs, restrained for ballads). Never write camera moves ("camera orbits",
-   "locked-off camera") or mouth-state notes, or quote lyrics (cue by musical beat). Ultra-short
-   clips (<= 1.5s, short_clip=true): prefer close_up/medium_close/medium and ONE instant beat
-   (<= 15 words, 1 sentence). Close_up/medium_close vocal shots: keep hands relaxed out of frame
-   with open-eyed grounded upper-body rhythm matching tempo/energy (avoid rigid holds or hand
-   chops). Translate negative acting/eyeline bans from director guidance into positive visual
-   direction (grounded vocal phrasing on stationary lip-sync), never copying negative micro-bans
-   verbatim. Align travel with Frame-1 facing unless turning; keep singular props singular; avoid
-   single-take pouring/splashing or multi-stage sequences; keep resting props still on locked-off
-   B-roll; match section emotion.
+   "locked-off camera", "gentle lateral glide") or mouth-state notes; NEVER quote or cite lyrics
+   (cue by musical beat). Ultra-short clips (<= 1.5s, short_clip=true): prefer
+   close_up/medium_close/medium and ONE instant beat (<= 15 words, 1 sentence).
+   Close_up/medium_close vocal shots: keep hands relaxed out of frame with open-eyed grounded
+   upper-body rhythm matching tempo/energy (avoid rigid holds or hand chops). Translate negative
+   acting/eyeline bans from director guidance into positive visual direction (grounded vocal
+   phrasing on stationary lip-sync), never copying negative micro-bans verbatim. Align travel with
+   Frame-1 facing unless turning; keep singular props singular; avoid single-take pouring/splashing
+   or multi-stage sequences; keep resting props still on locked-off B-roll; match section emotion.
 7. Omit bracketed tags, snake_case IDs, or text overlays unless setting diegetic_text. Set
    composited_surface ("screen", "mirror", or "sign") ONLY for blank planar replacement (never with
    diegetic_text/mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for

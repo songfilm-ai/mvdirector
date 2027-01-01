@@ -607,7 +607,7 @@ class ImageQC:
                 )
                 if readiness is not None:
                     checks.append(readiness)
-        else:
+        elif not eff_compiled.inhabited_background:
             checks += self._broll_face_checks(rgb)
         return RemoteImageQCResult(checks=checks, deferred_faces=deferred_faces)
 

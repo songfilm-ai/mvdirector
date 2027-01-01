@@ -4952,6 +4952,13 @@ class SetDesign(StrictModel):
             out[key] = val
         return out
 
+    @field_validator("inhabited_background", mode="before")
+    @classmethod
+    def _check_inhabited_background_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, info)
+
     @field_validator("scale_bounds", mode="before")
     @classmethod
     def _normalize_scale_bounds(cls, value: Any) -> str:
@@ -4963,6 +4970,8 @@ class SetDesign(StrictModel):
         data: dict[str, Any] = handler(self)
         if data.get("weather") is None:
             data.pop("weather", None)
+        if data.get("inhabited_background") is None:
+            data.pop("inhabited_background", None)
         if not data.get("scale_bounds"):
             data.pop("scale_bounds", None)
         if not data.get("panel_sources"):

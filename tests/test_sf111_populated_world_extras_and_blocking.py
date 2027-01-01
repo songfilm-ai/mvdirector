@@ -158,8 +158,13 @@ def test_typed_inhabited_background_schema_roundtrip_and_reply_coercion() -> Non
     with pytest.raises(ValidationError):
         ShotSpec(framing=Framing.MEDIUM, inhabited_background="yes")  # type: ignore[arg-type]
 
+    sd_default = SetDesign(name="Jazz Club")
+    assert "inhabited_background" not in sd_default.model_dump()
     sd = SetDesign(name="Jazz Club", inhabited_background=True)
     assert sd.inhabited_background is True
+    assert sd.model_dump()["inhabited_background"] is True
+    with pytest.raises(ValidationError):
+        SetDesign(name="Jazz Club", inhabited_background="yes")  # type: ignore[arg-type]
 
     set_reply = SetReply.model_validate({"name": "Plaza", "inhabited_background": "true"})
     assert set_reply.inhabited_background is True
@@ -216,6 +221,9 @@ def test_communal_setting_populates_soft_focus_background_plane_on_narrative_and
     res_duo = resolve_shot_intent(manifest, s_duo, kind=AssetKind.STILL)
     assert res_duo.inhabited_background is True
     assert "sharply focused foreground subjects" in inhabited_background_clause(res_duo)
+    still_duo, _ = render_still_prompt_with_report(res_duo)
+    assert "All 2 named foreground performers" in still_duo
+    assert "sole figures in frame" not in still_duo
 
     res_broll = resolve_shot_intent(manifest, s_broll, kind=AssetKind.STILL)
     assert res_broll.is_uninhabited_broll is False
@@ -448,6 +456,34 @@ def test_image_qc_exempts_communal_background_faces_without_relaxing_closeup_or_
         assert any(
             c.name == "face_present" and c.status is CheckStatus.FAILED for c in rep.checks
         ), f"Expected face_present FAILED on {strict_shot.id}, got {rep.checks}"
+
+    # Communal establishing B-roll skips no_people rejection; solitary B-roll still rejects faces!
+    s_broll_comm = _make_shot(
+        "b01",
+        shot_type=ShotType.BROLL,
+        framing=Framing.WIDE,
+        face_visibility=FaceVisibilityMode.NONE,
+        characters=[],
+        still_scene="Sunlit corner cafe tables overlooking harbor steps.",
+    )
+    s_broll_sol = _make_shot(
+        "b02",
+        shot_type=ShotType.BROLL,
+        framing=Framing.WIDE,
+        face_visibility=FaceVisibilityMode.NONE,
+        characters=[],
+        still_scene="Empty cafe tables at dawn.",
+        inhabited_background=False,
+    )
+    m_broll = _make_manifest([s_broll_comm, s_broll_sol], set_inhabited=True)
+    rep_broll_comm = qc.evaluate(img_path, s_broll_comm, m_broll, None, expected_size=(640, 360))
+    assert not any(
+        c.name == "no_people" and c.status is CheckStatus.FAILED for c in rep_broll_comm.checks
+    )
+    rep_broll_sol = qc.evaluate(img_path, s_broll_sol, m_broll, None, expected_size=(640, 360))
+    assert any(
+        c.name == "no_people" and c.status is CheckStatus.FAILED for c in rep_broll_sol.checks
+    )
 
 
 # =============================================================================
