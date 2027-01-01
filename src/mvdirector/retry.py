@@ -1351,12 +1351,15 @@ class RetryPolicy:
             and not has_note
             and has_consecutive_pose_mismatch(state, after_fallback=after_fallback)
         ):
+            prior_repairs = any(
+                a.error is None and a.strategy is RetryStrategy.REPAIR_STILL for a in cycle_prior
+            )
             if (
                 can_repair
                 and self._config.in_place_repair
                 and last_non_error is not None
                 and last_non_error.path is not None
-                and last_non_error.strategy is not RetryStrategy.REPAIR_STILL
+                and not prior_repairs
             ):
                 log.info(
                     "%s still: escalating after consecutive POSE_MISMATCH failures to "

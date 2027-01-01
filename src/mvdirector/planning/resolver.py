@@ -1499,28 +1499,47 @@ def _strip_uncast_close_up_characters(
     if len(visible) != 1 or not visible[0][0]:
         return still_text
     active_cid, active_char, _ = visible[0]
+    uncast_entries: list[tuple[tuple[str, ...], list[tuple[str, ...]]]] = []
+    uncast_tokens: set[str] = set()
+    for cid, char in manifest.characters.items():
+        if cid == active_cid:
+            continue
+        u_name = _plain_alnum_tokens(char.name or "")
+        u_aliases = [t for a in char.role_aliases if (t := _plain_alnum_tokens(a))]
+        uncast_entries.append((u_name, u_aliases))
+        uncast_tokens.update(u_name)
+        for alias_toks in u_aliases:
+            uncast_tokens.update(alias_toks)
+
     active_phrases: list[tuple[str, ...]] = []
     active_tokens: set[str] = set()
-    for raw in (active_char.name, active_cid, *active_char.role_aliases):
+    active_name_toks = _plain_alnum_tokens(active_char.name or "")
+    if active_name_toks:
+        active_phrases.append(active_name_toks)
+        active_tokens.update(active_name_toks)
+        if (
+            len(active_name_toks) >= 2
+            and len(active_name_toks[0]) >= 3
+            and active_name_toks[0] not in uncast_tokens
+        ):
+            active_phrases.append((active_name_toks[0],))
+    elif cid_toks := _plain_alnum_tokens(active_cid or ""):
+        active_phrases.append(cid_toks)
+        active_tokens.update(cid_toks)
+    for raw in active_char.role_aliases:
         toks = _plain_alnum_tokens(raw or "")
         if toks:
             active_phrases.append(toks)
             active_tokens.update(toks)
-            if len(toks) >= 2 and len(toks[0]) >= 3:
-                active_phrases.append((toks[0],))
 
     uncast_phrases: list[tuple[str, ...]] = []
-    for cid, char in manifest.characters.items():
-        if cid == active_cid:
-            continue
-        name_toks = _plain_alnum_tokens(char.name or "")
+    for name_toks, alias_toks_list in uncast_entries:
         if name_toks and not all(t in active_tokens for t in name_toks):
             uncast_phrases.append(name_toks)
             if len(name_toks) >= 2 and len(name_toks[0]) >= 3 and name_toks[0] not in active_tokens:
                 uncast_phrases.append((name_toks[0],))
-        for alias in char.role_aliases:
-            alias_toks = _plain_alnum_tokens(alias)
-            if alias_toks and not all(t in active_tokens for t in alias_toks):
+        for alias_toks in alias_toks_list:
+            if not all(t in active_tokens for t in alias_toks):
                 uncast_phrases.append(alias_toks)
     if not uncast_phrases:
         return still_text

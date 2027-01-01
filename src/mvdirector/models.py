@@ -3604,6 +3604,8 @@ class VocalDynamics(StrictModel):
             data.pop("pre_onset_silence_seconds", None)
         if not self.sustained_vowel:
             data.pop("sustained_vowel", None)
+        if self.tempo_bpm is None:
+            data.pop("tempo_bpm", None)
         return data
 
 

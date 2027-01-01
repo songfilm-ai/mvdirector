@@ -291,6 +291,33 @@ def test_solo_closeup_strips_leaked_uncast_manifest_characters_without_word_list
         _make_manifest([single_clause]), single_clause, kind=AssetKind.STILL
     ).still_scene
 
+    # Shared first names and multi-word active role-alias lead tokens must not shield uncast names.
+    shared_first_shot = _make_shot(
+        "s006",
+        framing=Framing.CLOSE_UP,
+        characters=["lead"],
+        still_scene=(
+            "Maya Lin sings warmly into the condenser mic. "
+            "Maya Park plays lead guitar by a young oak desk."
+        ),
+    )
+    shared_manifest = _make_manifest([shared_first_shot], multi_cast=False)
+    shared_manifest.characters["lead"] = Character(
+        name="Maya Lin",
+        appearance="Vocalist in tailored navy coat.",
+        role_aliases=["the lead singer", "young woman"],
+        wardrobe=[WardrobeState(id="base", description="Tailored navy coat.")],
+    )
+    shared_manifest.characters["co_lead"] = Character(
+        name="Maya Park",
+        appearance="Guitarist in rust jacket.",
+        role_aliases=["the guitarist"],
+        wardrobe=[WardrobeState(id="base", description="Rust jacket.")],
+    )
+    shared_resolved = resolve_shot_intent(shared_manifest, shared_first_shot, kind=AssetKind.STILL)
+    assert "Maya Lin" in shared_resolved.still_scene
+    assert "Maya Park" not in shared_resolved.still_scene
+
 
 def test_solo_vision_qc_parity_guard_and_negative_boundaries() -> None:
     """Solo shots emit Solo cast parity rejecting blurred heads/clones; crowds/OTS/BROLL exempt."""
@@ -441,7 +468,40 @@ def test_pose_gravity_escalation_driven_strictly_by_typed_defect_tag() -> None:
     assert plan_rep.strategy is RetryStrategy.REPAIR_STILL
     assert plan_rep.repair_instruction == POSE_GRAVITY_REPAIR_INSTRUCTION
 
+    # 3b. After pose-gravity REPAIR_STILL fails and REWRITE_PROMPT also fails, do NOT oscillate
+    # back into REPAIR_STILL a second time in the same cycle (progress cleanly to NEW_SEED).
+    shot.still.attempts.append(
+        Attempt(
+            number=3,
+            strategy=RetryStrategy.REPAIR_STILL,
+            seed=3,
+            prompt="p3",
+            path="a3.png",
+            qc=pose_qc,
+        )
+    )
+    plan_after_rep = policy.preview_plan(
+        shot, AssetKind.STILL, can_repair=True, available_escalation=None
+    )
+    assert plan_after_rep.strategy is RetryStrategy.REWRITE_PROMPT
+    assert plan_after_rep.structural_simplify is True
+    shot.still.attempts.append(
+        Attempt(
+            number=4,
+            strategy=RetryStrategy.REWRITE_PROMPT,
+            seed=4,
+            prompt="p4",
+            path="a4.png",
+            qc=pose_qc,
+        )
+    )
+    plan_after_rew = policy.preview_plan(
+        shot, AssetKind.STILL, can_repair=True, available_escalation=None
+    )
+    assert plan_after_rew.strategy is RetryStrategy.NEW_SEED
+
     # 4. If can_repair=False (or in_place_repair=False) -> structural REWRITE_PROMPT!
+    shot.still.attempts = shot.still.attempts[:2]
     plan_rew = policy.preview_plan(
         shot, AssetKind.STILL, can_repair=False, available_escalation=None
     )
@@ -577,6 +637,8 @@ def test_vocal_dynamics_tempo_and_renderer_rhythm_clause_across_upbeat_vs_ballad
     """Upbeat/frozen-facts LIPSYNC shots get grounded rhythm; intimate ballads stay calm."""
     with pytest.raises(ValueError):
         VocalDynamics(tempo_bpm=True)  # type: ignore[arg-type]
+    assert "tempo_bpm" not in VocalDynamics().model_dump()
+    assert VocalDynamics(tempo_bpm=122.0).model_dump()["tempo_bpm"] == pytest.approx(122.0)
 
     # 1. Upbeat rhythmic track (122 BPM, moderate/high energy) -> open-eyed grounded rhythm cue!
     upbeat_shot = _make_shot(
