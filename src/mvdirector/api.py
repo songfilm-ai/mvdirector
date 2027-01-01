@@ -1369,8 +1369,15 @@ def lock_reference(
     *,
     panel_bounds: Mapping[str, tuple[int, int, int, int]] | None = None,
     inset: float | None = None,
+    layout: str | None = None,
 ) -> ReferenceSet:
-    """Lock a reference sheet, cut it into panels, and use it for this wardrobe state."""
+    """Lock a reference sheet, cut it into panels, and use it for this wardrobe state.
+
+    When ``layout`` is omitted (``None``), uses the candidate's ``<image>.layout.json`` sidecar
+    if present or falls back to ``project.config.reference.layout``. Pass an explicit layout
+    (``'row'``, ``'grid'``, ``'columns'``, or ``'headless_3panel'``) to override, or ``'auto'``
+    to infer an unambiguous sheet layout from metadata or aspect ratio.
+    """
     project = open_project(project_dir)
     with project.edit_manifest() as manifest:
         return reference_mod.lock_reference(
@@ -1382,6 +1389,7 @@ def lock_reference(
             character_id=character,
             panel_bounds=panel_bounds,
             inset=inset,
+            layout=layout,
         )
 
 

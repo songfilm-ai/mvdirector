@@ -785,3 +785,318 @@ def test_split_sheet_and_lock_reference_validate_bounds_and_preserve_disk_state(
     loop.symlink_to("loop.png")
     with pytest.raises(ConfigError):
         api.lock_reference(project.root, loop, state="cape")
+
+
+def _make_grid_sheet(path, size=(1536, 1536)):
+    """Create a 2x2 grid turnaround sheet with four distinct quadrant colors."""
+    width, height = size
+    image = Image.new("RGB", (width, height), "white")
+    for index, color in enumerate(PANEL_COLORS):
+        x, y = index % 2, index // 2
+        box = (x * width // 2, y * height // 2, (x + 1) * width // 2, (y + 1) * height // 2)
+        image.paste(Image.new("RGB", (box[2] - box[0], box[3] - box[1]), color), box[:2])
+    image.save(path)
+    return path
+
+
+def test_lock_reference_explicit_grid_layout_on_default_row_project(
+    project, staged, tmp_path, sample_mp4
+) -> None:
+    import json
+
+    from mvdirector import api
+
+    assert project.config.reference.layout == "row"
+    grid_path = _make_grid_sheet(tmp_path / "turnaround_1536.png", (1536, 1536))
+
+    # 1) Direct generation.reference.lock_reference with explicit layout="grid" and inset=0.0
+    locked = reference.lock_reference(
+        project, staged, grid_path, state_id="cape", layout="grid", inset=0.0
+    )
+    assert locked.layout == "grid"
+    assert list(locked.panels) == ["front", "profile", "three_quarter", "face"]
+    for idx, name in enumerate(("front", "profile", "three_quarter", "face")):
+        panel_img = Image.open(project.path(locked.panels[name]))
+        assert panel_img.size == (768, 768)
+        assert _center(panel_img) == PANEL_COLORS[idx]
+
+    sidecar = reference.sheet_metadata_sidecar_path(project.path(locked.sheet))
+    assert sidecar.is_file()
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == {"layout": "grid"}
+
+    # 2) api.lock_reference with explicit layout="grid" on default 'row' project
+    project.save_manifest(staged)
+    api_locked = api.lock_reference(project.root, grid_path, state="bare", layout="grid")
+    assert api_locked.layout == "grid"
+    assert list(api_locked.panels) == ["front", "profile", "three_quarter", "face"]
+    inset_px = int(768 * project.config.reference.panel_inset)
+    expected_dim = 768 - 2 * inset_px
+    for idx, name in enumerate(("front", "profile", "three_quarter", "face")):
+        panel_img = Image.open(project.path(api_locked.panels[name]))
+        assert panel_img.size == (expected_dim, expected_dim)
+        assert _center(panel_img) == PANEL_COLORS[idx]
+
+    reloaded = project.load_manifest()
+    assert reloaded.character.references["bare"].layout == "grid"
+
+    # 3) CLI `mvd reference lock --layout grid`
+    cli_res = CliRunner().invoke(
+        app,
+        [
+            "reference",
+            "lock",
+            str(grid_path),
+            "--state",
+            "cape",
+            "--layout",
+            "grid",
+            "-p",
+            str(project.root),
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    assert "4 panel(s)" in cli_res.output
+    assert project.load_manifest().character.references["cape"].layout == "grid"
+
+    # 4) Turnaround video generation forwards the locked sheet's effective layout (e.g.
+    #    headless_3panel on a default 'row' project triggers neck-down turnaround phrasing).
+    h3_path = tmp_path / "headless_1536x1024.png"
+    Image.new("RGB", (1536, 1024), (120, 140, 160)).save(h3_path)
+    api.lock_reference(project.root, h3_path, state="bare", layout="headless_3panel")
+    fake = FakeComfy(mp4=sample_mp4)
+    templates = load_templates(project, ["i2v"])
+    with comfy_client(project, fake) as comfy:
+        reference.generate_video_candidates(
+            project, project.load_manifest(), comfy, templates, "bare", count=1
+        )
+    video_prompt = fake.queued[0]["1"]["inputs"]["text"]
+    assert "three neck-down full-body panels" in video_prompt
+
+
+def test_lock_reference_explicit_row_columns_and_headless_3panel_layouts(
+    project, staged, tmp_path
+) -> None:
+    import json
+
+    from mvdirector import api
+
+    project.save_manifest(staged)
+    row_path = make_sheet(tmp_path / "row_sheet.png", "row")
+    grid_path = _make_grid_sheet(tmp_path / "grid_sheet.png", (1536, 1536))
+    # Attach a grid sidecar to verify explicit layout="row" always overrides sidecar metadata.
+    reference.sheet_metadata_sidecar_path(grid_path).write_text(
+        json.dumps({"layout": "grid"}), encoding="utf-8"
+    )
+
+    # Explicit layout="row" succeeds on a row sheet (even when config.reference.layout='grid').
+    project.config.reference.layout = "grid"
+    locked_row = reference.lock_reference(project, staged, row_path, state_id="cape", layout="row")
+    assert locked_row.layout == "row"
+    assert list(locked_row.panels) == ["front", "profile", "three_quarter", "face"]
+
+    # Explicit layout="row" rejects a 1536x1536 square sheet even with a 'grid' sidecar.
+    with pytest.raises(ConfigError, match="does not look like a 'row' sheet"):
+        reference.lock_reference(project, staged, grid_path, state_id="cape", layout="row")
+
+    # Explicit layout="grid" rejects a 2048x896 row sheet.
+    with pytest.raises(ConfigError, match="does not look like a 'grid' sheet"):
+        reference.lock_reference(project, staged, row_path, state_id="cape", layout="grid")
+
+    # Explicit layout="columns" / "headless_3panel" on 1536x1024 sheets on a default 'row' project.
+    project.config.reference.layout = "row"
+    wide_3_2 = tmp_path / "sheet_1536x1024.png"
+    Image.new("RGB", (1536, 1024), (120, 140, 160)).save(wide_3_2)
+    locked_cols = api.lock_reference(
+        project.root, wide_3_2, state="cape", layout="columns", inset=0.0
+    )
+    assert locked_cols.layout == "columns"
+    assert list(locked_cols.panels) == ["face", "profile", "front", "back"]
+    assert Image.open(project.path(locked_cols.panels["face"])).size == (512, 512)
+    assert Image.open(project.path(locked_cols.panels["front"])).size == (512, 1024)
+
+    locked_h3 = api.lock_reference(
+        project.root, wide_3_2, state="bare", layout="headless_3panel", inset=0.0
+    )
+    assert locked_h3.layout == "headless_3panel"
+    assert list(locked_h3.panels) == ["front", "side", "back"]
+    assert Image.open(project.path(locked_h3.panels["side"])).size == (512, 1024)
+
+
+def test_lock_reference_invalid_layout_rejected_without_disk_mutation(
+    project, staged, tmp_path
+) -> None:
+    from mvdirector import api
+
+    project.save_manifest(staged)
+    good_row = make_sheet(tmp_path / "good.png", "row")
+    locked = api.lock_reference(project.root, good_row, state="cape")
+    before_bytes = project.path(locked.sheet).read_bytes()
+
+    replacement = _make_grid_sheet(tmp_path / "replacement.png", (1536, 1536))
+    for bad_layout in ("bogus", "", "GRID", "2x2", 123, True):
+        for single in (False, True):
+            with pytest.raises(ConfigError, match="Unknown sheet layout"):
+                api.lock_reference(
+                    project.root,
+                    replacement,
+                    state="cape",
+                    single=single,
+                    layout=bad_layout,  # type: ignore[arg-type]
+                )
+    assert project.path(locked.sheet).read_bytes() == before_bytes
+    assert project.load_manifest().character.references["cape"].layout == "row"
+
+
+def test_lock_reference_auto_layout_detection_and_strict_rejections(
+    project, staged, tmp_path
+) -> None:
+    import json
+
+    assert project.config.reference.layout == "row"
+
+    # 1) layout="auto" resolves 1536x1536 grid sheet cleanly on a default 'row' project.
+    grid_path = _make_grid_sheet(tmp_path / "auto_grid.png", (1536, 1536))
+    locked_grid = reference.lock_reference(
+        project, staged, grid_path, state_id="cape", layout="auto", inset=0.0
+    )
+    assert locked_grid.layout == "grid"
+    assert [
+        _center(Image.open(project.path(locked_grid.panels[n])))
+        for n in ("front", "profile", "three_quarter", "face")
+    ] == PANEL_COLORS
+
+    # 2) layout="auto" resolves 2048x896 row sheet cleanly on a 'row' project and a 'grid' project.
+    row_path = make_sheet(tmp_path / "auto_row.png", "row")
+    locked_row = reference.lock_reference(project, staged, row_path, state_id="bare", layout="auto")
+    assert locked_row.layout == "row"
+
+    project.config.reference.layout = "grid"
+    locked_row_on_grid = reference.lock_reference(
+        project, staged, row_path, state_id="cape", layout="auto"
+    )
+    assert locked_row_on_grid.layout == "row"
+    project.config.reference.layout = "row"
+
+    # 3) layout="auto" rejects genuinely non-sheet aspect ratios (portrait & ultra-wide strip).
+    portrait = tmp_path / "tall_portrait.png"
+    Image.new("RGB", (768, 1280), "gray").save(portrait)
+    with pytest.raises(ConfigError, match="does not look like any supported reference sheet"):
+        reference.lock_reference(project, staged, portrait, state_id="cape", layout="auto")
+
+    banner = tmp_path / "banner.png"
+    Image.new("RGB", (5000, 100), "gray").save(banner)
+    with pytest.raises(ConfigError, match="does not look like any supported reference sheet"):
+        reference.lock_reference(project, staged, banner, state_id="cape", layout="auto")
+
+    # 4) layout="auto" refuses ambiguous 1536x1024 (columns vs headless_3panel) without metadata,
+    #    and succeeds once a layout sidecar disambiguates it.
+    ambig = tmp_path / "ambig_3_2.png"
+    Image.new("RGB", (1536, 1024), "gray").save(ambig)
+    with pytest.raises(ConfigError, match="matches multiple sheet layouts"):
+        reference.lock_reference(project, staged, ambig, state_id="cape", layout="auto")
+
+    reference.sheet_metadata_sidecar_path(ambig).write_text(
+        json.dumps({"layout": "headless_3panel"}), encoding="utf-8"
+    )
+    locked_disambig = reference.lock_reference(
+        project, staged, ambig, state_id="cape", layout="auto"
+    )
+    assert locked_disambig.layout == "headless_3panel"
+    assert list(locked_disambig.panels) == ["front", "side", "back"]
+
+    # 5) Sidecar claiming 'grid' on a tall portrait STILL fails aspect validation under 'auto'.
+    reference.sheet_metadata_sidecar_path(portrait).write_text(
+        json.dumps({"layout": "grid"}), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="does not look like its recorded 'grid' sheet layout"):
+        reference.lock_reference(project, staged, portrait, state_id="cape", layout="auto")
+
+
+def test_lock_reference_sidecar_metadata_and_security_guards(project, staged, tmp_path) -> None:
+    import json
+
+    assert project.config.reference.layout == "row"
+
+    # 1) Unannotated 1536x1536 square image with layout=None STILL fails on default 'row' project
+    #    so an accidental single square portrait is never silently sliced into quarters.
+    plain_square = _make_grid_sheet(tmp_path / "unannotated_1536.png", (1536, 1536))
+    with pytest.raises(ConfigError, match="does not look like a 'row' sheet.*--single"):
+        reference.lock_reference(project, staged, plain_square, state_id="cape")
+
+    # 2) Known grid candidate with .layout.json sidecar locks cleanly with layout=None.
+    cand_grid = _make_grid_sheet(tmp_path / "cand_grid.png", (1536, 1536))
+    reference.sheet_metadata_sidecar_path(cand_grid).write_text(
+        json.dumps({"layout": "grid", "panel_names": list(reference.SEED_GRID_PANEL_NAMES)}),
+        encoding="utf-8",
+    )
+    locked = reference.lock_reference(project, staged, cand_grid, state_id="cape", inset=0.0)
+    assert locked.layout == "grid"
+    assert list(locked.panels) == ["front", "profile", "back", "face"]
+
+    # 3) Re-locking / recropping the locked grid sheet in place with panel_bounds works with
+    #    layout=None because lock_reference persisted <sheet>.layout.json.
+    locked_sheet_path = project.path(locked.sheet)
+    recropped = reference.lock_reference(
+        project,
+        staged,
+        locked_sheet_path,
+        state_id="cape",
+        inset=0.0,
+        panel_bounds={
+            "front": (0, 0, 700, 700),
+            "profile": (768, 0, 1500, 700),
+            "back": (0, 768, 700, 1500),
+            "face": (768, 768, 1500, 1500),
+        },
+    )
+    assert recropped.layout == "grid"
+    assert Image.open(project.path(recropped.panels["front"])).size == (700, 700)
+
+    # 4) Switching to split=False (single portrait) clears stale .layout.json and sets layout=None.
+    single_portrait = tmp_path / "single.png"
+    Image.new("RGB", (800, 800), (90, 90, 90)).save(single_portrait)
+    locked_single = reference.lock_reference(
+        project, staged, single_portrait, state_id="cape", split=False, layout="grid"
+    )
+    assert locked_single.panels == {}
+    assert locked_single.layout is None
+    assert not reference.sheet_metadata_sidecar_path(locked_sheet_path).exists()
+
+    # 5) Corrupted or invalid-layout sidecar falls back to config.layout (never bypasses check).
+    bad_meta_img = _make_grid_sheet(tmp_path / "bad_meta.png", (1536, 1536))
+    reference.sheet_metadata_sidecar_path(bad_meta_img).write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ConfigError, match="does not look like a 'row' sheet"):
+        reference.lock_reference(project, staged, bad_meta_img, state_id="cape")
+
+    reference.sheet_metadata_sidecar_path(bad_meta_img).write_text(
+        json.dumps({"layout": "unknown_layout"}), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="does not look like a 'row' sheet"):
+        reference.lock_reference(project, staged, bad_meta_img, state_id="cape")
+
+    # 6) Unsafe panel_names in sidecar (path traversal) are ignored; falls back to safe defaults.
+    traversal_img = _make_grid_sheet(tmp_path / "traversal_names.png", (1536, 1536))
+    reference.sheet_metadata_sidecar_path(traversal_img).write_text(
+        json.dumps({"layout": "grid", "panel_names": ["../escape", "profile", "back", "face"]}),
+        encoding="utf-8",
+    )
+    safe_locked = reference.lock_reference(project, staged, traversal_img, state_id="bare")
+    assert list(safe_locked.panels) == ["front", "profile", "three_quarter", "face"]
+
+    # 7) Symlinked input sidecar and destination sidecar are refused without mutating disk.
+    secret_target = tmp_path / "secret.json"
+    secret_target.write_text(json.dumps({"layout": "grid"}), encoding="utf-8")
+    sym_img = _make_grid_sheet(tmp_path / "sym_in.png", (1536, 1536))
+    reference.sheet_metadata_sidecar_path(sym_img).symlink_to(secret_target)
+    with pytest.raises(ConfigError, match="symlinked reference layout sidecar"):
+        reference.lock_reference(project, staged, sym_img, state_id="cape")
+
+    before_bytes = locked_sheet_path.read_bytes()
+    dest_sidecar = reference.sheet_metadata_sidecar_path(locked_sheet_path)
+    dest_sidecar.symlink_to(secret_target)
+    try:
+        with pytest.raises(ConfigError, match="symlinked reference layout sidecar"):
+            reference.lock_reference(project, staged, plain_square, state_id="cape", layout="grid")
+        assert locked_sheet_path.read_bytes() == before_bytes
+    finally:
+        dest_sidecar.unlink(missing_ok=True)

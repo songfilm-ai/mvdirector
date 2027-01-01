@@ -240,3 +240,76 @@ def test_seed_sheet_prompt_only_requests_back_view_when_layout_has_back_panel(
 
     cols_prompt = prompts.seed_sheet_prompt(manifest, "columns", include_back=True)
     assert "rear/back view" in cols_prompt
+
+
+def test_seed_generate_grid_nolock_then_lock_reference_on_default_row_project(
+    project, analysis, tmp_path
+) -> None:
+    """Synthesizing a 1536x1536 grid candidate with lock=False locks cleanly on a 'row' project."""
+    import io
+    import json
+
+    from mvdirector.generation import reference as ref_mod
+
+    assert project.config.reference.layout == "row"
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    manifest.character = Character(name="Performer", appearance="Dark curly hair, matte coat.")
+    project.save_manifest(manifest)
+
+    quadrant_colors = [(210, 40, 40), (40, 210, 40), (40, 40, 210), (210, 210, 40)]
+    grid_img = Image.new("RGB", (1536, 1536), "white")
+    for idx, color in enumerate(quadrant_colors):
+        qx, qy = idx % 2, idx // 2
+        grid_img.paste(Image.new("RGB", (768, 768), color), (qx * 768, qy * 768))
+    buf = io.BytesIO()
+    grid_img.save(buf, format="PNG")
+    grid_png_bytes = buf.getvalue()
+
+    photos = _make_photos(tmp_path, 1)
+
+    # 1) include_back=True -> candidate sidecar records layout="grid" + SEED_GRID_PANEL_NAMES
+    res_back = api.seed_reference_from_photos(
+        project.root,
+        photos,
+        mode="generate",
+        layout="grid",
+        include_back=True,
+        lock=False,
+        comfy_provider=_FakeProvider(FakeComfy(png=grid_png_bytes), project),
+    )
+    assert res_back.reference is None
+    assert len(res_back.candidates) == 1
+    sidecar_back = ref_mod.sheet_metadata_sidecar_path(res_back.candidates[0])
+    assert json.loads(sidecar_back.read_text(encoding="utf-8")) == {
+        "layout": "grid",
+        "panel_names": list(ref_mod.SEED_GRID_PANEL_NAMES),
+    }
+
+    # Locking without an explicit layout succeeds on default 'row' project and slices all 4 panels.
+    locked_back = api.lock_reference(project.root, res_back.candidates[0], inset=0.0)
+    assert locked_back.layout == "grid"
+    assert list(locked_back.panels) == ["front", "profile", "back", "face"]
+    for idx, name in enumerate(ref_mod.SEED_GRID_PANEL_NAMES):
+        panel_img = Image.open(project.path(locked_back.panels[name]))
+        assert panel_img.size == (768, 768)
+        assert (
+            panel_img.getpixel((panel_img.width // 2, panel_img.height // 2))
+            == quadrant_colors[idx]
+        )
+
+    # 2) include_back=False -> candidate sidecar records layout="grid" without back override
+    res_noback = api.seed_reference_from_photos(
+        project.root,
+        photos,
+        mode="generate",
+        layout="grid",
+        include_back=False,
+        lock=False,
+        comfy_provider=_FakeProvider(FakeComfy(png=grid_png_bytes), project),
+    )
+    sidecar_noback = ref_mod.sheet_metadata_sidecar_path(res_noback.candidates[0])
+    assert json.loads(sidecar_noback.read_text(encoding="utf-8")) == {"layout": "grid"}
+
+    locked_noback = api.lock_reference(project.root, res_noback.candidates[0], inset=0.0)
+    assert locked_noback.layout == "grid"
+    assert list(locked_noback.panels) == ["front", "profile", "three_quarter", "face"]

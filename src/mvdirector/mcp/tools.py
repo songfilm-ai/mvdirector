@@ -683,10 +683,16 @@ def build_tool_registry(
         state = _opt_str(args, "state")
         character = _opt_str(args, "character")
         single = _opt_bool(args, "single", False)
+        layout = _opt_str(args, "layout")
         ref = api.lock_reference(
-            project_dir, image, state=state, character=character, single=single
+            project_dir, image, state=state, character=character, single=single, layout=layout
         )
-        return {"sheet": ref.sheet, "panels": list(ref.panels), "video": ref.video}
+        return {
+            "sheet": ref.sheet,
+            "panels": list(ref.panels),
+            "video": ref.video,
+            "layout": ref.layout,
+        }
 
     def h_generate_reference_videos(args: dict[str, Any]) -> dict[str, Any]:
         project_dir = guard.resolve_project(args.get("project_dir"))
@@ -1203,6 +1209,10 @@ def build_tool_registry(
                     "state": {"type": "string"},
                     "character": {"type": "string"},
                     "single": {"type": "boolean", "default": False},
+                    "layout": {
+                        "type": "string",
+                        "enum": ["row", "grid", "columns", "headless_3panel", "auto"],
+                    },
                 },
                 required=["image"],
             ),
