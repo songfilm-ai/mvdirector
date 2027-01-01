@@ -130,7 +130,9 @@ Structured fields you MUST populate accurately:
   unless text is central. Set is_plural=true for pairs/sets (gloves, boots, earrings, drumsticks,
   glasses). Transforming props list states[] earliest first (e.g. intact, igniting, ash).
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
-- rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
+- rules: short, affirmative visual, camera, and continuity rules (<= 20 words each); translate
+  negative acting, posture, or eyeline bans from director guidance into positive visual staging
+  rather than repeating negative micro-bans.
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
   policy-trigger phrasing).
 - characters: original fictional personas with consistent appearance, comparative
@@ -195,28 +197,28 @@ Hard ShotSpec rules:
    bystanders, facing crowds, or OTS shots). Set mirror_staging=true when a performer faces or
    touches a mirror/reflective surface; prefer three_quarter or rear on non-lipsync shots (keep
    frontal/three_quarter on lipsync shots); omit non-essential mirrors.
-5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
-   interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
-   lighting polarity inside still_scene.
+5. still_scene: <= 40 words for subject pose, expression, blocking, and prop interaction; never
+   repeat framing labels, camera moves, or lighting polarity.
 6. motion_action: <= 25 words describing ONE continuous physical action matching song energy
-   (dynamic for high-energy songs, restrained for ballads).
-   NEVER write camera moves ("camera orbits", "locked-off camera", "gentle lateral glide") or
-   mouth-state instructions inside motion_action. NEVER quote or cite lyric words inside
-   motion_action (cue timing by musical beat). On ultra-short clips (<= 1.5s, marked
-   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words, 1
-   sentence). On close_up/medium_close vocal shots default to composed stillness (hands relaxed out
-   of frame; no rhythmic hand chops/fiddling). Align travel with Frame-1 facing unless turning;
-   keep singular props singular; avoid single-take liquid pouring/splashing or multi-stage
-   sequences; keep resting props stationary on locked-off B-roll; align mood with section emotion.
-7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
-   diegetic_text for an in-world sign/note. Set composited_surface ("screen", "mirror", or "sign")
-   ONLY to reserve a blank display/mirror/sign for planar replacement (never with diegetic_text or
-   mirror_staging). Set is_flashback=true on flashbacks, character_wardrobes for multi-cast,
-   forward-only prop_states {prop: state}, prop_placements {prop: carried|mounted|resting} held
-   steady across same-set shots unless moved, list distinct physical hero objects in focal_objects
-   (omit characters, wardrobe, architecture, lighting), leave smile_intended null unless a vocal
-   shot intends a visible smile (true) or a suppressed one (false), and write visual descriptions
-   in English.
+   (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
+   orbits", "locked-off camera", "gentle lateral glide") or mouth-state notes;
+   NEVER quote or cite lyrics (cue by musical beat). On ultra-short clips (<= 1.5s, marked
+   short_clip=true), prefer close_up/medium_close/medium and ONE instant beat (<= 15 words,
+   1 sentence). On close_up/medium_close vocal shots default to composed stillness (hands
+   relaxed out of frame; no rhythmic hand chops/fiddling). Translate dense
+   negative acting/eyeline bans from director guidance into positive visual direction (composed
+   posture and natural vocal phrasing on stationary lip-sync shots) rather than copying negative
+   micro-bans verbatim. Align travel with Frame-1 facing unless turning; keep singular props
+   singular; avoid single-take liquid pouring/splashing or multi-stage sequences; keep resting props
+   stationary on locked-off B-roll; align mood with section emotion.
+7. Omit bracketed tags, snake_case ids, or text overlays unless setting diegetic_text for in-world
+   signage. Set composited_surface ("screen", "mirror", or "sign") ONLY for blank planar-replacement
+   surfaces (never with diegetic_text/mirror_staging). Set is_flashback=true on flashbacks,
+   character_wardrobes for multi-cast, forward-only prop_states {prop: state}, prop_placements
+   {prop: carried|mounted|resting} held steady across same-set shots unless moved, list distinct
+   physical hero objects in focal_objects (omit characters, wardrobe, architecture, lighting), leave
+   smile_intended null unless intending a visible (true) or suppressed (false) smile; write
+   descriptions in English.
 8. Semantics & motion_facts: set contains_people, subject_locomotion
    (stationary|in_place|traveling), optional QC hints (lighting_change:
    none|darken|brighten|strobe|moving_source, expected_open_mouth, expected_oscillation,
