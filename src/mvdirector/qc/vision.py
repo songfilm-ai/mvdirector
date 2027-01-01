@@ -67,6 +67,7 @@ from mvdirector.planning.prompts import (
 from mvdirector.planning.prompts import (
     forbids_text_or_logo as _forbids_text_or_logo,
 )
+from mvdirector.planning.resolver import is_manifest_realistic_style
 from mvdirector.planning.wardrobe import (
     absent_accessories_for_state,
     compute_per_character_absent_accessories,
@@ -708,9 +709,11 @@ side/profile, three-quarter, back, and close-up face) plus an optional locked re
 
 Score from 0 to 1:
 - spec_match: every requested turnaround angle is clearly readable with consistent studio
-  background, flat diffuse lighting, and stable framing (no unintended cuts, text, or props).
+  background, flat diffuse lighting, uniform rendering medium and surface finish matching the
+  requested Look across all angles, and stable framing (no unintended cuts, text, or props).
 - artifact_free: no anatomical distortions, warped hands/faces, teeth collapse, waxy/plastic skin
-  drift, shadow pops, extra handheld props, or panel/divider warping across angles.
+  drift (in realistic styles), shadow pops, extra handheld props, or panel/divider warping across
+  angles.
 - character_match: the same person, body proportions, hairline, hair cut, headwear/hood state
   (bareheaded vs. raised hood or hat MUST match identically across EVERY angle), wardrobe
   construction (collar, sleeves, outerwear layers, hemlines, footwear), neckwear/jewelry/pendants,
@@ -731,23 +734,29 @@ _TURNAROUND_SHEET_SYSTEM = (
     """You are a character-continuity supervisor auditing a multi-panel character reference
 turnaround sheet BEFORE it is locked as visual ground truth for an entire video. Every panel in
 the sheet (front, profile, three-quarter/back, and close-up face) MUST depict the exact same
-person wearing the exact same outfit and accessories so downstream shots never flicker between
-conflicting wardrobe states. One or more 'UPLOADED SOURCE PHOTO (ground truth identity):' images
-may precede the candidate turnaround sheet.
+person wearing the exact same outfit and accessories in a uniform rendering medium and surface
+finish so downstream shots never flicker between conflicting wardrobe states or rendering domains.
+One or more 'UPLOADED SOURCE PHOTO (ground truth identity):' images may precede the candidate
+turnaround sheet.
 
 Score from 0 to 1:
 - spec_match: panel layout and views match the requested turnaround specification on a clean
-  uniform studio background with even lighting, full-body feet intact where requested, and no
-  extra text, captions, labels, or stray props.
+  uniform studio background with even lighting, uniform rendering medium and surface finish across
+  ALL panels matching the requested Look, full-body feet intact where requested, and no extra
+  text, captions, labels, or stray props. Fail (spec_match <= 0.4) and name the offending panels
+  in 'issues' on cross-panel rendering-domain splits (for example, a photographic live-action
+  front panel paired with stylized, 3D CG, painterly, or illustrated side/close-up panels, or
+  vice versa).
 - artifact_free: no duplicate panels, warped faces or hands, cropped feet in full-body panels,
   waxy/plastic skin (in realistic styles), or broken panel dividers.
 - character_match: facial identity, age, hair cut/parting, headwear/hood state, wardrobe layers,
-  neckwear/pendants/jewelry, and exact left/right chirality are 100% consistent across EVERY panel
-  and faithful to the character specification. Score <= 0.4 and name the exact contradicting panels
-  in 'issues' if ANY panel contradicts another on headwear or hoods (for example, bareheaded in
-  front/close-up panels while wearing a raised hood, hat, or cap in profile or three-quarter
-  panels), outerwear layers, neckwear/pendant shape, hair length, or facial identity, or if any
-  declared absent accessory from another wardrobe state bleeds into any panel.
+  neckwear/pendants/jewelry, rendering medium/surface finish, and exact left/right chirality are
+  100% consistent across EVERY panel and faithful to the character specification. Score <= 0.4 and
+  name contradicting panels in 'issues' if ANY panel contradicts another on headwear or hoods (for
+  example, bareheaded in front/close-up panels while wearing a raised hood, hat, or cap in profile
+  or three-quarter panels), outerwear layers, neckwear/pendant shape, hair length, rendering
+  medium/surface finish, or facial identity, or if any declared absent accessory from another
+  wardrobe state bleeds into any panel.
   * Ground-truth source-photo identity check: whenever one or more 'UPLOADED SOURCE PHOTO (ground
     truth identity)' images are attached ahead of the candidate sheet, treat those uploaded source
     photo(s) as strict visual ground truth for the person's identity across EVERY turnaround angle
@@ -758,9 +767,12 @@ Score from 0 to 1:
     candidate sheet agree with one another, a lookalike sheet whose eye color, bone structure,
     skin tone, hair, or age visibly drifts from the uploaded source photo(s) MUST fail
     (character_match <= 0.4) with each concrete facial drift named in 'issues' and an affirmative
-    correction in 'fix'. Do NOT penalize intentional costume/wardrobe or studio-background changes
-    explicitly requested by the Wardrobe or Look specification when facial identity faithfully
-    matches the uploaded source photo(s).
+    correction in 'fix'. Do NOT penalize intentional costume/wardrobe changes, studio-background
+    changes, or intentional rendering-medium / art-style translation explicitly requested by the
+    Wardrobe or Look specification (for example, translating a photographic source photo into a
+    stylized target medium): verify recognizable structural identity (bone structure, proportions,
+    eye color, hair silhouette/color, and apparent age) adapted faithfully into the target medium
+    rather than penalizing non-photographic skin texture, brushwork, or stylized shading.
 
 """
     + _SCORING_CALIBRATION
@@ -2894,6 +2906,11 @@ class VisionJudge:
                 )
         if bible.style:
             spec_lines.append(f"Look: {bible.style}")
+        if not is_manifest_realistic_style(manifest):
+            spec_lines.append(
+                "Style mode: stylized (do not penalize non-photographic skin texture or stylized "
+                "shading; require uniform rendering medium and surface finish across all angles)."
+            )
         if bible.camera_bans:
             spec_lines.append("Banned camera choices: " + "; ".join(bible.camera_bans))
         if bible.lighting_bans:
@@ -2951,15 +2968,33 @@ class VisionJudge:
             )
         if pinned := character.pinned():
             spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
+        is_realistic = is_manifest_realistic_style(manifest)
         if bible.style:
-            spec_lines.append(f"Look: {bible.style}")
-        if validated_sources:
             spec_lines.append(
-                f"Uploaded source photos attached as identity ground truth: "
-                f"{len(validated_sources)} (score character_match across EVERY angle against "
-                "the uploaded source photo(s) for eye color, bone structure, skin tone, hair, "
-                "and apparent age; fail character_match <= 0.4 if the sheet depicts a lookalike)."
+                f"Look: {bible.style} (rendering medium and surface finish MUST be uniform across "
+                "EVERY panel; fail cross-panel domain splits such as photographic + stylized "
+                "panels)."
             )
+        if validated_sources:
+            if is_realistic:
+                spec_lines.append(
+                    f"Uploaded source photos attached as identity ground truth: "
+                    f"{len(validated_sources)} (score character_match across EVERY angle against "
+                    "the uploaded source photo(s) for eye color, bone structure, skin tone, hair, "
+                    "and apparent age; fail character_match <= 0.4 if the sheet depicts a "
+                    "lookalike)."
+                )
+            else:
+                spec_lines.append(
+                    f"Uploaded source photos attached as identity ground truth: "
+                    f"{len(validated_sources)} (target Look is stylized: do NOT penalize "
+                    "intentional rendering-medium or art-style translation from photographic "
+                    "source photos such as non-photographic skin texture or stylized shading; "
+                    "verify recognizable structural identity — bone structure, proportions, eye "
+                    "color, hair silhouette/color, and apparent age — adapted uniformly into the "
+                    "target medium across EVERY panel, and fail character_match <= 0.4 if "
+                    "identity drifts into a lookalike or panels split across rendering domains)."
+                )
         content: list[dict[str, Any]] = []
         total_sources = len(validated_sources)
         for idx, photo in enumerate(validated_sources, start=1):
