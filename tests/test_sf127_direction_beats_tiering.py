@@ -761,3 +761,91 @@ def test_planner_prompts_normalize_negative_director_guidance_without_word_bloat
     assert "director guidance" in bible_norm and "positive visual staging" in bible_norm
     assert "director guidance" in shots_norm and "positive visual direction" in shots_norm
     assert "negative micro-bans" in shots_norm
+
+
+def test_frame1_waiver_does_not_drop_passing_matched_or_partial_beats() -> None:
+    """Only failing (missed/reversed) Frame-1 beats are waived; passing beats stay checked."""
+    verdict = VisionVerdict(
+        spec_match=0.90,
+        artifact_free=0.94,
+        character_match=0.92,
+        frame1_defect=True,
+        direction_beats=[
+            DirectionBeatCheck(
+                aspect="gaze_or_pose",
+                requested="steady frontal eyeline",
+                observed="maintained frontal eyeline",
+                status="matched",
+                severity="soft",
+            ),
+            DirectionBeatCheck(
+                aspect="mouth_state",
+                requested="mouth closed",
+                observed="mouth stayed closed from Frame 1",
+                status="partial",
+                severity="hard",
+                present_in_frame1=True,
+            ),
+        ],
+    )
+    score, _, metrics = evaluate_direction_beats(
+        verdict, kind=AssetKind.VIDEO, spec_hard_min=0.70, approved_frame1=True
+    )
+    assert score == pytest.approx(0.90)
+    assert metrics["beats_checked"] == 2.0
+    assert "beats_waived_frame1" not in metrics
+    assert metrics["beats_hard_failed"] == 0.0
+    assert metrics["beats_soft_failed"] == 0.0
+
+
+def test_soft_beat_detail_scoped_to_vision_spec_and_failing_score_never_lifted(
+    tmp_path: Path,
+) -> None:
+    """Soft beat summaries stay on vision_spec (never leaking onto clean artifact/character checks),
+    and an already-failing spec_match (< spec_hard_min) is never lifted to passing by soft beats.
+    """
+    png = _dummy_png(tmp_path)
+    manifest = _make_manifest()
+    shot = _make_shot(approved_still=True)
+    soft_beat = DirectionBeatCheck(
+        aspect="gaze_or_pose",
+        requested="steady lens eyeline",
+        observed="brief glance downward",
+        status="missed",
+        severity="soft",
+    )
+    passing_verdict = VisionVerdict(
+        spec_match=0.88,
+        artifact_free=0.82,
+        character_match=0.82,
+        issues=[],
+        direction_beats=[soft_beat],
+    )
+    checks = vision_checks(
+        VisionJudge(_StubVisionLLM(passing_verdict)),  # type: ignore[arg-type]
+        [png, png],
+        shot,
+        manifest,
+        AssetKind.VIDEO,
+        hard_min=0.70,
+        character_hard_min=0.65,
+        spec_hard_min=0.70,
+        supports_camera_motion=False,
+    )
+    by_name = {c.name: c for c in checks}
+    assert by_name["vision_spec"].status is CheckStatus.PASSED
+    assert "gaze_or_pose missed (soft)" in by_name["vision_spec"].detail
+    assert by_name["vision_artifacts"].detail == ""
+    assert by_name["vision_character"].detail == ""
+
+    already_failing = VisionVerdict(
+        spec_match=0.60,
+        artifact_free=0.90,
+        character_match=0.90,
+        direction_beats=[soft_beat],
+    )
+    eff_score, _, _ = evaluate_direction_beats(
+        already_failing, kind=AssetKind.VIDEO, spec_hard_min=0.70, supports_camera_motion=False
+    )
+    assert eff_score == pytest.approx(0.57)
+    assert eff_score < 0.70

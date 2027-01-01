@@ -1098,7 +1098,8 @@ def vision_checks(
         supports_camera_motion=eff_supports_cam,
         approved_frame1=approved_frame1_video,
     )
-    issues = "; ".join(merged_issues)
+    spec_issues = "; ".join(merged_issues)
+    verdict_issues = "; ".join(verdict.issues)
     scored = [
         ("vision_spec", effective_spec_match, True, effective_spec_min),
         ("vision_artifacts", verdict.artifact_free, True, hard_min),
@@ -1128,6 +1129,7 @@ def vision_checks(
             continue
         failed = value < minimum
         fallback_detail = f"{name} score {value:.2f} below threshold {minimum:.2f}"
+        check_issues = spec_issues if name == "vision_spec" else verdict_issues
         check_metrics: dict[str, float] = {name: round(value, 4)}
         if name == "vision_spec" and beat_metrics:
             check_metrics.update(beat_metrics)
@@ -1150,7 +1152,7 @@ def vision_checks(
                 value < 0.85
                 or (name == "vision_spec" and beat_metrics.get("beats_soft_failed", 0.0) >= 0.5)
             )
-            and bool(issues)
+            and bool(check_issues)
         )
         results.append(
             CheckResult(
@@ -1158,7 +1160,11 @@ def vision_checks(
                 status=CheckStatus.FAILED if failed else CheckStatus.PASSED,
                 hard=is_hard,
                 score=value,
-                detail=(issues or fallback_detail) if failed else (issues if soft_warning else ""),
+                detail=(
+                    (check_issues or fallback_detail)
+                    if failed
+                    else (check_issues if soft_warning else "")
+                ),
                 fix_hint=(verdict.fix or None) if (failed or soft_warning) else None,
                 metrics=check_metrics,
                 repair_scope=repair_scope if failed else None,

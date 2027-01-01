@@ -1268,9 +1268,13 @@ def evaluate_direction_beats(
             and has_camera_or_subject_travel(beat.requested)
         ):
             continue
-        if inherit_frame1 and (
-            (beat.aspect in _FRAME1_INHERITABLE_BEAT_ASPECTS and beat.present_in_frame1)
-            or (beat.aspect == "gaze_or_pose" and frame1_gaze_pose_eligible)
+        if (
+            inherit_frame1
+            and beat.status in ("missed", "reversed")
+            and (
+                (beat.aspect in _FRAME1_INHERITABLE_BEAT_ASPECTS and beat.present_in_frame1)
+                or (beat.aspect == "gaze_or_pose" and frame1_gaze_pose_eligible)
+            )
         ):
             waived_frame1 += 1
             continue
