@@ -17,7 +17,9 @@ import logging
 import math
 import os
 import shutil
+import stat
 import tempfile
+import threading
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +61,24 @@ _FASTSTART_HEADROOM_MULTIPLIER = 2.5
 # Single-pass MP4 (trailing moov) writes the file once; 1.15x covers container/AAC variance.
 _SINGLE_PASS_HEADROOM_MULTIPLIER = 1.15
 
+_ACTIVE_MUX_PARTS_LOCK = threading.Lock()
+_ACTIVE_MUX_PARTS: set[Path] = set()
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True when ``pid`` refers to a live process on this host."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
 
 @dataclass(frozen=True)
 class MixDiskSpacePlan:
@@ -83,10 +103,20 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def _is_enospc_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` indicates an out-of-disk-space (ENOSPC) failure."""
-    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
-        return True
-    return "no space left on device" in str(exc).lower()
+    """Return True when ``exc`` (or a chained cause) indicates an ENOSPC failure."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and cur.errno == errno.ENOSPC:
+            return True
+        msg = str(cur).lower()
+        if "no space left on device" in msg or "error code: -28" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def estimate_mix_output_bytes(
@@ -100,7 +130,7 @@ def estimate_mix_output_bytes(
             st = seg_path.stat()
         except OSError:
             continue
-        if st.st_size > 0:
+        if stat.S_ISREG(st.st_mode) and st.st_size > 0:
             segments_bytes += st.st_size
     safe_seconds = (
         float(video_seconds)
@@ -194,20 +224,47 @@ def check_mix_mux_disk_space(
 
 
 def _cleanup_orphan_mux_parts(output: Path) -> int:
-    """Remove stale ``.mvd_<stem>_*.part.mp4`` files left in ``output.parent`` by crashed muxes."""
-    prefix = f".mvd_{output.stem}_"
+    """Remove stale ``.mvd_<stem>...part.mp4`` files left in ``output.parent`` by crashed muxes.
+
+    Protects concurrent runs on sibling stems (e.g. ``MyMix.mp4`` vs ``MyMix_draft.mp4``), active
+    in-process threads, live cross-process PIDs, directories, and symlinks.
+    """
+    pid_prefix = f".mvd_{output.stem}..p"
+    legacy_prefix = f".mvd_{output.stem}_"
     suffix = ".part.mp4"
+    my_pid = os.getpid()
     removed = 0
     try:
         entries = list(output.parent.iterdir())
     except OSError:
         return 0
+    with _ACTIVE_MUX_PARTS_LOCK:
+        active_snapshot = set(_ACTIVE_MUX_PARTS)
     for entry in entries:
-        if not (entry.name.startswith(prefix) and entry.name.endswith(suffix)):
+        name = entry.name
+        if not name.endswith(suffix):
+            continue
+        if name.startswith(pid_prefix):
+            rest = name[len(pid_prefix) : -len(suffix)]
+            pid_str, sep, _rand = rest.partition("_")
+            if not sep or not pid_str.isdigit():
+                continue
+            owner_pid = int(pid_str)
+            if owner_pid != my_pid and _is_pid_alive(owner_pid):
+                continue
+        elif name.startswith(legacy_prefix):
+            rem = name[len(legacy_prefix) : -len(suffix)]
+            # Legacy mkstemp tokens are 8 chars; longer tokens with "_" belong to sibling stems
+            # such as "<stem>_draft_<rand8>.part.mp4".
+            if not rem or ("_" in rem and len(rem) > 8):
+                continue
+        else:
             continue
         if entry.is_symlink():
             continue
         try:
+            if entry.resolve() in active_snapshot:
+                continue
             if entry.is_file():
                 entry.unlink(missing_ok=True)
                 removed += 1
@@ -216,14 +273,20 @@ def _cleanup_orphan_mux_parts(output: Path) -> int:
     return removed
 
 
-def _prune_rendered_segments(plans: Sequence[MixChapterPlan]) -> int:
+def _prune_rendered_segments(plans: Sequence[MixChapterPlan], segments_dir: Path) -> int:
     """Remove rendered chapter segment MP4s and stamps safely after a successful mux."""
+    try:
+        segments_root = segments_dir.resolve()
+    except OSError:
+        return 0
     removed = 0
     for plan in plans:
         for target in (plan.seg_path, plan.stamp_path):
             if target.is_symlink():
                 continue
             try:
+                if not target.resolve().is_relative_to(segments_root):
+                    continue
                 if target.is_file():
                     target.unlink(missing_ok=True)
                     removed += 1
@@ -1399,7 +1462,7 @@ def assemble_mix(
 
     segment_paths = [plan.seg_path for plan in plans]
     estimated_output_bytes = estimate_mix_output_bytes(segment_paths, video_seconds)
-    reclaimed = False
+    reclaimed_phases: set[str] = set()
 
     def _assess_disk() -> MixDiskSpacePlan | None:
         try:
@@ -1408,19 +1471,18 @@ def assemble_mix(
             log.warning("Could not check free disk space on %s: %s", output.parent, exc)
             return None
 
-    def _try_reclaim(needed_bytes: int) -> None:
-        nonlocal reclaimed
-        if reclaimed or reclaim_disk is None:
+    def _try_reclaim(needed_bytes: int, *, phase: str) -> None:
+        if phase in reclaimed_phases or reclaim_disk is None:
             return
-        reclaimed = True
+        reclaimed_phases.add(phase)
         try:
             reclaim_disk(needed_bytes)
         except Exception as exc:  # noqa: BLE001
-            log.warning("Disk reclamation hook failed: %s", exc)
+            log.warning("Disk reclamation hook failed (%s): %s", phase, exc)
 
     disk_plan = _assess_disk()
     if disk_plan is not None and not disk_plan.use_faststart:
-        _try_reclaim(disk_plan.faststart_required_bytes)
+        _try_reclaim(disk_plan.faststart_required_bytes, phase="preflight")
         disk_plan = _assess_disk()
 
     if disk_plan is not None and not disk_plan.sufficient:
@@ -1447,13 +1509,30 @@ def assemble_mix(
     concat_path: Path | None = None
     meta_path: Path | None = None
     out_part: Path | None = None
+    tracked_parts: list[Path] = []
 
     def _new_out_part() -> Path:
         fd_part, tmp_name = tempfile.mkstemp(
-            prefix=f".mvd_{output.stem}_", suffix=".part.mp4", dir=output.parent
+            prefix=f".mvd_{output.stem}..p{os.getpid()}_", suffix=".part.mp4", dir=output.parent
         )
         os.close(fd_part)
-        return Path(tmp_name)
+        created = Path(tmp_name)
+        resolved = created.resolve()
+        with _ACTIVE_MUX_PARTS_LOCK:
+            _ACTIVE_MUX_PARTS.add(resolved)
+        tracked_parts.append(resolved)
+        return created
+
+    def _release_out_part(part: Path | None) -> None:
+        if part is None:
+            return
+        part.unlink(missing_ok=True)
+        try:
+            resolved = part.resolve()
+        except OSError:
+            return
+        with _ACTIVE_MUX_PARTS_LOCK:
+            _ACTIVE_MUX_PARTS.discard(resolved)
 
     try:
         fd_c, concat_tmp = tempfile.mkstemp(
@@ -1484,12 +1563,16 @@ def assemble_mix(
                 )
             )
         except (MediaToolError, OSError) as exc:
-            out_part.unlink(missing_ok=True)
+            _release_out_part(out_part)
+            out_part = None
             if not (use_faststart and _is_enospc_error(exc)):
                 raise
             # Mid-mux ENOSPC during +faststart (e.g. concurrent disk contention): reclaim space
             # if possible and retry once in single-pass MP4 mode without +faststart.
-            _try_reclaim(math.ceil(estimated_output_bytes * _SINGLE_PASS_HEADROOM_MULTIPLIER))
+            _try_reclaim(
+                math.ceil(estimated_output_bytes * _SINGLE_PASS_HEADROOM_MULTIPLIER),
+                phase="enospc_retry",
+            )
             retry_plan = _assess_disk()
             if retry_plan is not None and not retry_plan.sufficient:
                 raise MediaToolError(
@@ -1520,11 +1603,14 @@ def assemble_mix(
             concat_path.unlink(missing_ok=True)
         if meta_path is not None:
             meta_path.unlink(missing_ok=True)
-        if out_part is not None:
-            out_part.unlink(missing_ok=True)
+        _release_out_part(out_part)
+        if tracked_parts:
+            with _ACTIVE_MUX_PARTS_LOCK:
+                for tracked in tracked_parts:
+                    _ACTIVE_MUX_PARTS.discard(tracked)
 
     if prune_segments_after_mux:
-        pruned = _prune_rendered_segments(plans)
+        pruned = _prune_rendered_segments(plans, project.segments_dir)
         log.info("Pruned %d rendered chapter segment file(s) after mux.", pruned)
 
     if project.config.mix.chapters_sidecar:

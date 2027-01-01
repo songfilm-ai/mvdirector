@@ -420,3 +420,84 @@ def test_orphan_part_cleanup_and_prune_segments_after_mux_via_api(
     assert symlink_part.is_symlink() and symlink_target.read_bytes() == b"do-not-delete"
     assert all(not p.exists() for p in seg_paths)
     assert _temp_artifacts(project, project.output_dir) == [symlink_part]
+
+
+def test_orphan_cleanup_protects_sibling_stems_live_pids_and_enospc_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Orphan cleanup never deletes sibling-stem/live-PID/in-flight temps; ENOSPC detects -28."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    final_output = out_dir / "Longform_Mix.mp4"
+
+    # Sibling Draft cut temp files (both legacy and PID-tagged) MUST survive Final cleanup.
+    sibling_legacy = out_dir / ".mvd_Longform_Mix_draft_abcd1234.part.mp4"
+    sibling_pid = out_dir / ".mvd_Longform_Mix_draft..p99999999_abcd1234.part.mp4"
+    live_other_pid = out_dir / ".mvd_Longform_Mix..p424242_abcd1234.part.mp4"
+    dead_other_pid = out_dir / ".mvd_Longform_Mix..p989898_abcd1234.part.mp4"
+    in_flight_part = out_dir / ".mvd_Longform_Mix..p12345_active01.part.mp4"
+    own_legacy = out_dir / ".mvd_Longform_Mix_deadbeef.part.mp4"
+    for p in (
+        sibling_legacy,
+        sibling_pid,
+        live_other_pid,
+        dead_other_pid,
+        in_flight_part,
+        own_legacy,
+    ):
+        p.write_bytes(b"part")
+
+    monkeypatch.setattr(mix_assemble, "_is_pid_alive", lambda pid: pid == 424242)
+    with mix_assemble._ACTIVE_MUX_PARTS_LOCK:
+        mix_assemble._ACTIVE_MUX_PARTS.add(in_flight_part.resolve())
+    try:
+        removed = mix_assemble._cleanup_orphan_mux_parts(final_output)
+    finally:
+        with mix_assemble._ACTIVE_MUX_PARTS_LOCK:
+            mix_assemble._ACTIVE_MUX_PARTS.discard(in_flight_part.resolve())
+
+    assert removed == 2
+    assert sibling_legacy.exists()
+    assert sibling_pid.exists()
+    assert live_other_pid.exists()
+    assert in_flight_part.exists()
+    assert not dead_other_pid.exists()
+    assert not own_legacy.exists()
+
+    # Localized FFmpeg error code -28 and chained OSError(ENOSPC) are recognized cleanly.
+    assert mix_assemble._is_enospc_error(
+        MediaToolError("ffmpeg failed (exit 228): Task finished with error code: -28 (localized)")
+    )
+    chained = MediaToolError("ffmpeg mux failed")
+    chained.__cause__ = OSError(errno.ENOSPC, "disk full")
+    assert mix_assemble._is_enospc_error(chained)
+    assert not mix_assemble._is_enospc_error(MediaToolError("Invalid codec parameter"))
+
+    # _prune_rendered_segments refuses symlinks and out-of-tree targets.
+    seg_dir = tmp_path / "segments"
+    seg_dir.mkdir()
+    outside = tmp_path / "outside_secret.mp4"
+    outside.write_bytes(b"keep")
+    sym_seg = seg_dir / "ch01.mp4"
+    sym_seg.symlink_to(outside)
+    real_stamp = seg_dir / "ch01.json"
+    real_stamp.write_text("{}", encoding="utf-8")
+    dummy_plan = mix_assemble.MixChapterPlan(
+        chapter=None,  # type: ignore[arg-type]
+        chapter_id="ch01",
+        frames=24,
+        seg_path=sym_seg,
+        stamp_path=real_stamp,
+        stamp={},
+        sources=(),
+        source_rels=(),
+        needs_mix_audio=False,
+        is_cached=True,
+        width=320,
+        height=180,
+        fps=12,
+    )
+    pruned_n = mix_assemble._prune_rendered_segments([dummy_plan], seg_dir)
+    assert pruned_n == 1
+    assert sym_seg.is_symlink() and outside.read_bytes() == b"keep"
+    assert not real_stamp.exists()
