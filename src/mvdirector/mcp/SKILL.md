@@ -37,6 +37,7 @@ Use the `mvdirector` MCP tools (`mvd_*`) to drive an end-to-end music video proj
    - Check overall progress with `mvd_status(project_dir)` and per-check metrics with `mvd_qc_report(project_dir)`.
    - Inspect any problematic shot with `mvd_get_shot(project_dir, shot_id=...)`.
    - Use `mvd_approve(project_dir, shot_ids=[...])` or `mvd_reject(project_dir, shot_id=..., note=..., target="still" | "video")` and re-run `mvd_generate`.
+   - After reviewing a batch, run `mvd_calibrate(project_dir)` to get QC threshold suggestions from your decisions (or a labels CSV).
 
 5. **Upscale, Assemble & Clean**
    - Optional draft-to-final upscale: `mvd_upscale(project_dir)`.

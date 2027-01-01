@@ -40,14 +40,14 @@ Semver applies (`v2.0.0+`; manifests are written at `MANIFEST_SCHEMA_VERSION = 2
 
 | Name | Purpose |
 | --- | --- |
-| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails, and `generate`, `regenerate_still`, `repair_still`, and `upscale` accept `hold_project_lock` (see [Lock-free renders](#lock-free-renders-hold_project_lockfalse)); `generate`, `regenerate_still`, and `repair_still` also accept `overlay_hook`, `prompt_event_sink`, `attempt_cost_estimator`, and `qc_llm_cost_estimator`, and `generate` additionally accepts `pre_escalation_tie_breaker` (`plan` and `plan_shots_from_treatment` accept `prompt_event_sink`). |
+| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `audit_cross_shot_stills`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `lock_plate_panel`, `edit_plate`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `export_timeline`, `post_assemble`, `export_captions`, `merge_or_delete_shot`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails, and `generate`, `regenerate_still`, `repair_still`, and `upscale` accept `hold_project_lock` (see [Lock-free renders](#lock-free-renders-hold_project_lockfalse)); `generate`, `regenerate_still`, and `repair_still` also accept `overlay_hook`, `prompt_event_sink`, `attempt_cost_estimator`, and `qc_llm_cost_estimator`, and `generate` additionally accepts `pre_escalation_tie_breaker`, `shot_workflow_overrides`, and `video_params_hook` (`plan` and `plan_shots_from_treatment` accept `prompt_event_sink`). |
 | `mvdirector.shot_edit` | Model-agnostic shot timeline editing (v2.15.0): `merge_or_delete_shot_in_manifest()` / `merge_or_delete_shot_in_manifest_dict()` remove a shot and fold its span into the `prev` or `next` neighbor with zero gaps or overlaps, keep the neighbor's still, invalidate and supersede only the neighbor's video, fold lyrics and mute spans, clean chapter, draft-grid and cutaway references, and return a validated `Manifest` without mutating the input (raising `ShotMergeError` with a suggested HTTP `status`). `resolve_max_merged_shot_seconds(config)` gives the duration cap. `api.merge_or_delete_shot(project, shot_id, merge_into=...)` applies it under the project run lock and saves atomically. |
 | `mvdirector.captions` | Non-burned lyric captions and single-song YouTube chapters (v2.15.0): `build_caption_cues`, `format_srt`, `format_vtt`, `build_song_chapters`, `format_song_youtube_chapters`, and `write_caption_sidecars` (atomic, project-root-confined). `api.export_captions(...)` and `mvd captions` wrap them. |
 | `use_profile_filter` / `ProfileFilterHook` | `ContextVar`-scoped workflow profile eligibility filter (`mvdirector.api.use_profile_filter`) letting host applications enforce custom routing or policy checks without embedding host-specific gating in OSS core. |
 | `Project` | A workspace folder plus its config, state store and asset storage. |
 | `StateStore` | Where `analysis` and `manifest` live, plus the single-writer lock. |
 | `AssetStorage` | Hook for synchronizing the local workspace with external storage. |
-| `ComfyEndpointProvider` | Where each stage gets its `ComfyClient` (including `ComfyClient.interrupt()` and cooperative `cancel_event` cancellation raising `ComfyCancelledError`, plus `ComfyTimeoutError`). |
+| `ComfyEndpointProvider`, `StaticComfyProvider` | Where each stage gets its `ComfyClient` (including `ComfyClient.interrupt()` and cooperative `cancel_event` cancellation raising `ComfyCancelledError`, plus `ComfyTimeoutError`). |
 | `Manifest`, `Analysis`, `RunEvent`, `MVDError` | Data and error types (`MVDError` subclasses include `BudgetExceeded`, `ComfyTimeoutError`, `ComfyCancelledError`, etc.). |
 
 Everything else, including `mvdirector.generation`, `.qc`, `.planning` and `.comfy.client`, is
@@ -171,7 +171,7 @@ core internals:
 
 ### Entry-point plugins (`plugins`)
 
-Optional downstream extensions can register Python entry points in five groups without modifying
+Optional downstream extensions can register Python entry points in six groups without modifying
 `mvdirector`:
 
 - `mvdirector.qc_checks` (`plugins.qc_checks`) — extra video QC checks `(frames, fps, shot, manifest, audio_slice) -> list[CheckResult]`.
@@ -179,6 +179,7 @@ Optional downstream extensions can register Python entry points in five groups w
 - `mvdirector.audio_conditioners` (`plugins.audio_conditioner`) — conditioning-only vocal DSP for `LIPSYNC` shots (QC still scores the raw slice).
 - `mvdirector.pacing` (`plugins.pacing`) — post-processing of cut timestamps, re-validated against min/max clip rules with fallback on error.
 - `mvdirector.clip_selectors` (`plugins.clip_selector`) — selects `Attempt.optimal_in_offset` within handle slack on non-lip-sync shots.
+- `mvdirector.post_assemble` (`plugins.post_assemble`) — sequential post-assembly finishing hooks run by `mvd post` / `api.post_assemble()` (ships with built-in `framing_overlays` and `device_transitions`).
 
 Config refers to plugins by registered allowlisted name (`^[a-z][a-z0-9_]{0,63}$`), never by import path.
 

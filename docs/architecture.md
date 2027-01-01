@@ -37,7 +37,7 @@ flowchart TB
         Comfy["ComfyEndpointProvider -> ComfyClient + WorkflowTemplate + ComfyRenderCache"]
         LLM["LLMClient (Ollama / Anthropic / Gemini / OpenAI / OpenAI-Compatible)"]
         Media["media.py (ffmpeg / ffprobe wrappers)"]
-        Plugins["plugins.py (qc_checks, audio_conditioners, pacing, clip_selectors)"]
+        Plugins["plugins.py (qc_checks, qc_tiebreakers, audio_conditioners, pacing, clip_selectors, post_assemble)"]
     end
 
     subgraph Foundation["Foundation Layer"]
@@ -181,7 +181,7 @@ flowchart TD
   - `mvd bench lint-prompts` — run the zero-GPU static prompt linter on a project manifest or across the 15-song canary corpus (`bench/canary_corpus.py`)
   - `mvd bench snapshot-prompts` — capture deterministic compiled prompt snapshots across the canary corpus (`bench/prompt_snapshots.py`)
   - `mvd bench eval-gate` & `scripts/verify_prompt_candidate.py` — multi-seed canary ship gate comparing candidate prompt changes against per-genre baseline noise bands (`bench/baselines/v2_0_noise_bands.json`) before merge
-- **Entry-Point Plugins (`plugins.py`):** Four allowlisted Python entry-point groups (`mvdirector.qc_checks`, `mvdirector.audio_conditioners`, `mvdirector.pacing`, `mvdirector.clip_selectors`) let external packages extend QC, vocal conditioning, cut pacing, and clip in-point selection without modifying core code.
+- **Entry-Point Plugins (`plugins.py`):** Six allowlisted Python entry-point groups (`mvdirector.qc_checks`, `mvdirector.qc_tiebreakers`, `mvdirector.audio_conditioners`, `mvdirector.pacing`, `mvdirector.clip_selectors`, `mvdirector.post_assemble`) let external packages extend QC, pre-escalation lip-sync tie-breaking, vocal conditioning, cut pacing, clip in-point selection, and post-assembly finishing without modifying core code.
 
 ---
 
@@ -206,6 +206,8 @@ src/mvdirector/
   report.py           per-check tallies and rejection-aware attempt statistics (`mvd qc-report`)
   cleanup.py          superseded and orphaned asset cleanup with --retention-days (`mvd clean`)
   calibrate.py        QC threshold suggestions from review labels (`mvd calibrate`)
+  captions.py         non-burned `.srt`/`.vtt` lyric captions and single-song YouTube `.chapters.txt`
+  shot_edit.py        model-agnostic `merge_or_delete_shot` timeline primitive
   assemble.py         standard-mode FFmpeg frame-exact conform, intercut, grade, and mux
   mix_assemble.py     long-form mix circular loop synthesis, HUD cards, and chapter segment cache
   timeline.py         declarative timeline.json built from the resolved edit plan (source_video
@@ -213,22 +215,26 @@ src/mvdirector/
   post.py             post-assembly hook runner (`mvd post`, `mvdirector.post_assemble` entry points)
   framing_post.py     built-in framing-device hooks: clock/countdown/counter badges and device
                       transitions (`framing_overlays`, `device_transitions`)
-  audio/              analysis.py (beats, vocals, diarization, key/Camelot), genre.py (song genre
-                      resolution), cut_features.py, blind_gut.py, stem_autopsy.py, cues.py,
-                      lyrics.py, alignment_qa.py, broadcast_qa.py, foley.py, stems.py (Demucs),
-                      stem_pack.py, prepare.py (`mvd prepare`), tracklist.py, mix_analysis.py
+  compat/             legacy.py (backward-compatibility shims for deprecated pre-2.0 keys/presets)
+  audio/              analysis.py (beats, vocals, diarization, key/Camelot), downbeats.py (Viterbi
+                      Beat 1 / meter tracking), harmony.py (key & harmonic-change analysis),
+                      genre.py (song genre resolution), cut_features.py, blind_gut.py,
+                      stem_autopsy.py, cues.py, lyrics.py, alignment_qa.py, broadcast_qa.py,
+                      foley.py, stems.py (Demucs), stem_pack.py, prepare.py (`mvd prepare`),
+                      tracklist.py, mix_analysis.py
   planning/           segmenter.py (timing, dynamic pacing, sections), scored_cutter.py (scored
                       DP cutting, genre profiles, L/J cuts), planner.py (Visual Bible & shot
                       direction), mix_planner.py, prompts.py (v2.0 prompt facade & de-biased system
                       prompts), resolver.py (Stage 2 Tier 0/1 intent resolver & RuleProposal gate),
-                      renderer.py (Stage 3 deterministic dialect-driven renderer), prompt_lint.py
-                      (zero-GPU static linter), prompt_repair.py (Pass A/B self-healing loop),
-                      prompt_audit.py (LLM-as-parser contradiction backstop), glitch_guard.py,
-                      prompt_intent.py, telemetry.py (privacy-safe PromptQualityEvent sink),
-                      coverage.py (multi-take coverage), wardrobe.py (regex-free state-bound
-                      accessories & transition negatives), section_lock.py (section set/lighting/
-                      screen-side/weather continuity lock), prop_continuity.py (hero-prop state
-                      progression), age.py, brief.py, previz.py (3D camera)
+                      renderer.py (Stage 3 deterministic dialect-driven renderer), compiled.py
+                      (`CompiledAttempt` single source of truth & prompt_outcomes.jsonl log),
+                      prompt_lint.py (zero-GPU static linter), prompt_repair.py (Pass A/B
+                      self-healing loop), prompt_audit.py (LLM-as-parser contradiction backstop),
+                      glitch_guard.py, prompt_intent.py, telemetry.py (privacy-safe
+                      PromptQualityEvent sink), coverage.py (multi-take coverage), wardrobe.py
+                      (regex-free state-bound accessories & transition negatives), section_lock.py
+                      (section set/lighting/screen-side/weather continuity lock), prop_continuity.py
+                      (hero-prop state progression), age.py, brief.py, previz.py (3D camera)
   comfy/              workflow.py (templates, bindings, UI-to-API converter, optional-node & switch
                       pruning), profiles.py (declarative workflow profile & PromptDialectSpec),
                       router.py (capability-based ProfileRouter & ProfileFilterHook), client.py
@@ -241,7 +247,9 @@ src/mvdirector/
                       preflight.py (asset checks + structured lint_reference_coverage),
                       cutout.py (BackgroundRemovalHook, neutral-grey cutouts bound to source digest)
   qc/                 scoring.py, common.py, image.py, video.py, continuity.py, color_drift.py,
-                      lipsync.py, syncnet.py (LatentSync StableSyncNet + MediaPipe), faces.py,
+                      dedup.py (128-bit dHash advisory duplicate-clip guard), lipsync.py,
+                      syncnet.py (LatentSync StableSyncNet + MediaPipe), tiebreaker.py
+                      (`PreEscalationTieBreaker` lip-sync tie-breaker hook), faces.py,
                       vision.py (VisionJudge + prompts), hands.py (tiled MediaPipe hand crops
                       for the hand-anatomy gate), cross_shot.py (contact-sheet scale continuity),
                       remote.py (RemoteLocalQCExecutor), mouth_composite.py (opt-in feathered
@@ -249,12 +257,13 @@ src/mvdirector/
   llm/                base.py (LLMClient protocol, ChatBackend loop, circuit breaker), http.py
                       (shared HTTP/retry/SSE), anthropic_backend.py, gemini_backend.py,
                       openai_backend.py, ollama_backend.py, factory.py (build_llm), check.py
-  mcp/                zero-dependency MCP server (stdio + Streamable HTTP), jobs.py (async jobs),
-                      tools.py, SKILL.md (`mvdirector://skill`), BOOTSTRAP.md (`mvdirector://bootstrap`)
+  mcp/                server.py (zero-dependency MCP server: stdio + Streamable HTTP), jobs.py
+                      (async jobs), tools.py, SKILL.md (`mvdirector://skill`), BOOTSTRAP.md
+                      (`mvdirector://bootstrap`)
   review/             policy.py (light/strict queue and decisions), app.py (Streamlit UI)
   bench/              config.py, dataset.py, planning.py, vision_qc.py, lipsync.py, blind_viewer.py,
                       canary_corpus.py, prompt_lint.py, prompt_snapshots.py, telemetry.py,
-                      baselines/ (v1 prompt baseline & v2.0 per-genre noise bands)
+                      baselines/ (v1 prompt baseline, v2.0 per-genre noise bands, v2.3 compiler baseline)
   templates/          starter project.yaml, inputs/, and workflows/*.bindings.json copied by `mvd init`
 ```
 

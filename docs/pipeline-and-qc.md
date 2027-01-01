@@ -14,6 +14,8 @@ my-song/
     plates/             set plate candidates and locked <set>.png
     props/              hero prop candidates and locked <prop>.png
     previz/             3D camera-blocking plans (*.plan.json) and rendered MP4s
+    sketches/           attached rough framing sketches (<shot_id>.png)
+    draft_grids/        section storyboard contact sheets from `mvd draft-grid`
     segments/           cached per-chapter rendered MP4s and JSON stamps (when `mode: mix`)
     audio_slices/       per-shot vocal slices (and black-screen audio_video MP4s)
     stills/             s001_a01.png ... (shot id, attempt number)
@@ -21,7 +23,7 @@ my-song/
   output/               final and draft videos
 ```
 
-Every attempt is kept on disk and recorded in the manifest with its seed, prompt, parameters and QC report, so any result can be reproduced or audited. All paths resolved through `Project` and workflow bindings enforce strict containment inside the project root, and shot, wardrobe, and reference identifiers are validated against `SAFE_ID`. JSON Schemas for both state files are in `schemas/`, with filled-in examples in `examples/`.
+Every attempt is kept on disk and recorded in the manifest with its seed, prompt, parameters and QC report, so any result can be reproduced or audited. All paths resolved through `Project` and workflow bindings enforce strict containment inside the project root, and shot, wardrobe, and reference identifiers are validated against `SAFE_ID`. JSON Schemas for `analysis.json`, `manifest.json`, and `timeline.json` are in `schemas/`, with filled-in state examples in `examples/`.
 
 ---
 
