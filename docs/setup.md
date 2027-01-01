@@ -102,7 +102,7 @@ docker compose run --rm mvd validate -p /workspace/projects/my-song
 
 ## Choosing the Language Model
 
-By default, one top-level `llm:` model handles every LLM task: writing a Suno brief (`mvd brief`), planning the visual bible and shots (`mvd plan`), planning 3D blocking previz (`mvd previz generate`), judging stills and clips (`VisionJudge`), and rewriting failed prompts. You can also **split LLMs by role** using optional `qc.llm` (for Vision QC) and `planning.audio_llm` (for native MP3 audio listening).
+By default, one top-level `llm:` model handles every LLM task: writing a Suno brief (`mvd brief`), planning the visual bible and shots (`mvd plan`), planning 3D blocking previz (`mvd previz generate`), judging stills and clips (`VisionJudge`), and rewriting failed prompts. You can also **split LLMs by role** using optional `qc.llm` (for Vision QC), `planning.audio_llm` (for native MP3 audio listening), `planning.shots_llm` (for batched shot direction), and `retry.llm` (for retry prompt rewrites).
 
 ```yaml
 llm:
@@ -117,11 +117,12 @@ llm:
   json_mode: auto            # auto | off | object | schema
   context_tokens: null       # ollama: context window to request (default 16384)
   stream: false              # openai / openai_compatible: stream the reply over SSE
+  max_retries: null          # optional cap on transient HTTP retries (default: 3 total attempts)
 ```
 
-### Split-LLM Routing (Planner vs. Vision QC vs. Audio Listen)
+### Split-LLM Routing (Planner vs. Shots vs. Vision QC vs. Audio Listen vs. Retries)
 
-In cloud or hybrid setups, it is often faster and cheaper to pair a flagship reasoning model for creative direction with a fast multimodal model for Vision QC and audio listening:
+In cloud or hybrid setups, it is often faster and cheaper to pair a flagship reasoning model for creative direction with a fast multimodal model for Vision QC and audio listening (and optionally route batched shot direction or prompt rewrites to lighter models):
 
 ```yaml
 llm:
@@ -133,11 +134,19 @@ planning:
   # audio_llm:                   # optional; defaults to qc.llm when qc.llm is audio-capable (e.g. gemini)
   #   provider: gemini
   #   model: gemini-2.5-flash
+  # shots_llm:                   # optional separate model for batched shot direction; defaults to top-level llm
+  #   provider: anthropic
+  #   model: claude-haiku-4-5
 
 qc:
   llm:                           # optional separate model for Vision QC; defaults to top-level llm
     provider: gemini
     model: gemini-2.5-flash
+
+# retry:
+#   llm:                         # optional lighter model for retry prompt rewrites; defaults to top-level llm
+#     provider: gemini
+#     model: gemini-2.5-flash
 ```
 
 - When `qc.llm` is omitted, `VisionJudge` uses the top-level `llm`.
@@ -193,10 +202,10 @@ llm: {provider: openai_compatible, base_url: "http://localhost:1234/v1", model: 
 - A reply cut off at `max_tokens`: an error that tells you to raise `llm.max_tokens` or lower `llm.shots_per_request`. It is not retried, since another try would be cut off the same way.
 - A shot batch the model cannot direct: those shots get rule-based direction and a warning, and planning continues. A failed visual bible stops planning, because everything depends on it.
 - **API keys & project-local `.env`:** Never put API keys in `project.yaml`. You can either export them in your shell (`export OPENAI_API_KEY=...`) or let interactive `mvd setup` save them into `<project>/.env` (created atomically with `0600` owner-only permissions and added to `<project>/.gitignore`). Project `.env` files are loaded per-project (without mutating `os.environ`), accept only standard LLM key names, `COMFY_*`, and safe `MVD_*` variables, and shell exports always take precedence over `.env`.
-- **Quota & billing limits vs. transient rate limits:** Temporary per-minute rate limits (`429`) are retried three times with `Retry-After` backoff. Hard account quota or billing exhaustion (such as `insufficient_quota`, `credit balance is too low`, `exceeded your current quota`, or HTTP `402`) fails immediately without wasted retries (`LLMQuotaError`) and counts toward the unavailable circuit breaker so long runs do not hammer an exhausted account.
-- **Rate limits and server errors** (other than hard quota exhaustion or image-unsupported errors) are retried three times. A missing key stops the command at the start and names the variable to set.
+- **Quota & billing limits vs. transient rate limits:** Temporary per-minute rate limits (`429`) and transient 5xx/connection errors make up to three attempts by default (two retries with `Retry-After` backoff; configurable via `llm.max_retries`). Hard account quota or billing exhaustion (such as `insufficient_quota`, `credit balance is too low`, `exceeded your current quota`, or HTTP `402`) fails immediately without wasted retries (`LLMQuotaError`) and counts toward the unavailable circuit breaker so long runs do not hammer an exhausted account.
+- **Missing credentials:** A missing API key stops the command at the start and names the environment variable to set.
 - **Before a generation run** the app sends the model one tiny request. If the server is unreachable, the key is rejected or the model does not exist, `mvd stills` and `mvd run` stop before any GPU time is spent, and say how to fix it or to set `llm.enabled: false`.
-- **During a run**, short provider spikes (`429` rate limits, `502`/`503`/`504` gateway or overload errors, timeouts) are retried twice more inside each vision check with jittered backoff and never count toward turning vision checks off. If the model is unavailable three times in a row for a lasting reason (unreachable, connection refused, key rejected, model not found, or quota/billing exhausted), the vision checks turn off for the rest of the run with one warning. An invalid reply from a working model never counts toward that: the next request may be fine.
+- **During a run**, short provider spikes (`429` rate limits, `502`/`503`/`504` gateway or overload errors, timeouts) are retried up to `qc.vision_transient_retries` times (default `2`) inside each vision check with jittered backoff and never count toward turning vision checks off. If the model is unavailable three times in a row for a lasting reason (unreachable, connection refused, key rejected, model not found, or quota/billing exhausted), the vision checks turn off for the rest of the run with one warning. An invalid reply from a working model never counts toward that: the next request may be fine.
 - **Unverified shots never pass silently.** Whenever the vision model could not check an asset, `vision_spec` is recorded as a hard failure with detail `vision unverified: <reason>` (and `metrics.vision_unverified: 1.0`), not as skipped. These failures never trigger in-place still repairs, prompt rewrites, profile escalations or model-limit stops. Once vision checks are off for the run, an asset whose only hard failure is `vision unverified` goes straight to review (`exhausted_reason: vision_unverified`) instead of spending more generations it could never pass. Generate those shots again once the model is fixed. Only `qc.vision_enabled: false` and a model that does not accept images record the vision checks as skipped.
 - A server that rejects `response_format` is asked again without it, once, and the app remembers.
 

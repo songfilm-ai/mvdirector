@@ -2,9 +2,9 @@
 
 How the lip-synced music video pipeline works, how its code is organized, and how to change it.
 
-Version 2.0.0 (Stable Release, Manifest Schema v2). Updated December 2026\.
+Version 2.18.0 (Stable Release, Manifest Schema v2). Updated January 2027\.
 
-> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, and [Architecture, System Internals & Development](docs/architecture.md) for the up-to-date `v2.0.0` layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
+> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, [Pipeline, Assets, Quality Checks & Review](docs/pipeline-and-qc.md) for full v2.18.0 feature coverage, and [Architecture, System Internals & Development](docs/architecture.md) for the layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
 
 # **Summary**
 
@@ -22,13 +22,13 @@ Four design decisions shape the rest of the system:
 
 ## **Verification status**
 
-`mvdirector` `v1.0.0` is the **first stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
+`mvdirector` `v2.18.0` is a **stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
 
 In addition, the repository includes an extensive automated test suite (`pytest`, `ruff`, `mypy`, JSON Schema checks, and security/QA regressions) covering full-pipeline execution against a fake ComfyUI server with real `ffmpeg`, socket-level tests against a fake multi-protocol LLM server (OpenAI, Ollama, Gemini), MCP server transport and security boundaries, and ComfyUI version-agnostic HTTP/workflow parsing. Default QC thresholds remain starting points that should be calibrated on your own labeled clips (`mvd calibrate`), and singing lip-sync quality depends on the ComfyUI video/lip-sync model you choose (for tight singing mouth sync, pair your workflow with a dedicated lip-sync model such as InfiniteTalk, LatentSync, or Seedance).
 
 ## **Where to start reading**
 
-Read `models.py` for the persisted data, `cli.py` for the commands, `generation/runner.py` for the generate, check and retry loop, `planning/prompts.py` for the production rules and prompt assembly, and `qc/` for the quality gates. Each source module opens with a docstring that states its job.
+Read `models.py` for the persisted data, `api.py` and `cli.py` for the public entry points, `generation/runner.py` for the generate, check and retry loop, `planning/{prompts,resolver,renderer,compiled}.py` for the v2.0 prompt compiler and production rules, and `qc/` for the quality gates. Each source module opens with a docstring that states its job.
 
 # **Terminology**
 
@@ -124,17 +124,19 @@ flowchart LR
 
 | Stage | Command | Reads | Writes | Notes |
 | :---- | :---- | :---- | :---- | :---- |
-| Set up | `mvd init <dir>` | Package templates | Project folder skeleton | Copies `project.yaml`, example bindings and starter inputs. |
-| Check | `mvd validate`, `mvd llm-check` | `project.yaml`, workflows | Nothing | Checks `ffmpeg`, workflow bindings, ComfyUI ping, and LLM JSON + vision support. |
-| Analyze | `mvd analyze` | Mix, vocal stem, drums, lyrics | `analysis.json` | No network access. |
-| Plan | `mvd plan` | `analysis.json`, lyrics, style brief | `manifest.json` | Calls the LLM under `.run.lock`. Refuses to overwrite an existing manifest without `--overwrite`. |
-| Reference | `mvd reference generate`, `mvd reference lock <image>` | `manifest.json` | `assets/reference/*`, `manifest.json` | Base sheet comes from `t2i`; later wardrobe state sheets are edits of the base sheet via `still`. Cuts 4 panels and updates the manifest under `edit_manifest()`. |
-| Plates | `mvd plates generate`, `mvd plates lock <image> --set <name>`, `mvd plates edit --set <name> --instruction <text>` | `manifest.json` | `assets/plates/*`, `manifest.json` | Candidate empty-set images come from `t2i`. Locking records `plate` on the set under `edit_manifest()`. `plates edit` changes a locked plate or turnaround panel in place through `still`. |
-| Preflight | `mvd assets` | `manifest.json` | Nothing | Reports which wardrobe reference sheets and set plates are locked or missing. |
-| Generate | `mvd run`, `mvd stills`, `mvd videos` | `manifest.json`, workflows | `assets/*`, `manifest.json` | Checks preflight assets, pings LLM/ComfyUI, holds `.run.lock`. `--shot` limits shots. |
-| Review | `mvd review`, `mvd status`, `mvd approve`, `mvd reject` | `manifest.json` | `manifest.json` | Decisions use `project.edit_manifest()`. The UI is read-only while a run holds `.run.lock`. |
-| Assemble | `mvd assemble` | `manifest.json`, mix, assets | `output/<title>.mp4` | Reads `manifest.json` without modifying it. `--force` builds a draft from whatever exists. |
-| Utility | `mvd schema` | Models | `schemas/*.json` | Exports JSON Schema for both state files. |
+| Set up | `mvd setup <dir>`, `mvd init <dir>` | Package templates | Project folder skeleton & `.env` | `init` copies `project.yaml`, example bindings and starter inputs (`--mode mix`, `--qc-profile`); `setup` also probes tools, Ollama, and ComfyUI. |
+| Prepare / Brief | `mvd prepare <audio>`, `mvd brief` | Single audio or concept | `inputs/*` | Optional: separates Demucs stems & transcribes lyrics (`prepare`), or drafts lyrics/style (`brief`). |
+| Check | `mvd validate`, `mvd llm-check`, `mvd profiles` | `project.yaml`, workflows | Nothing | Checks `ffmpeg`, workflow bindings, ComfyUI `/object_info`, LLM JSON + vision support, and profile policy status. |
+| Analyze & Tune | `mvd analyze`, `mvd tune`, `mvd audio-qc` | Mix, vocal stem, drums, lyrics | `analysis.json`, `blind_gut_profile.json` | No network access (optional Whisper alignment). `--tune` / `tune --apply` persists track-specific defaults. |
+| Plan | `mvd plan` | `analysis.json`, lyrics, style brief | `manifest.json` | Calls the LLM under `.run.lock`, runs prompt lint/repair. Refuses to overwrite without `--overwrite`. |
+| Reference | `mvd reference generate`, `lock`, `seed`, `video`, `lock-video` | `manifest.json` | `assets/reference/*`, `manifest.json` | Base sheet from `t2i` or real angle photos (`seed`); later costume states edit the base sheet via `still`. Optional silent turnaround videos. |
+| Plates & Props | `mvd plates ...`, `mvd props ...` | `manifest.json` | `assets/plates/*`, `assets/props/*`, `manifest.json` | Generates/locks empty set plates (`--dual`, `--from-set`, `--style-ref`, `--embed-set`), 2x2 turnarounds, in-place edits (`plates edit`), and recurring hero props. |
+| Previz & Sketch | `mvd previz ...`, `mvd sketch ...`, `mvd draft-grid` | `manifest.json` | `assets/previz/*`, `assets/sketches/*`, `assets/draft_grids/*` | Optional 3D camera blocking, rough framing sketches, and per-section storyboard contact sheets. |
+| Preflight | `mvd assets [--lint]` | `manifest.json` | Nothing | Reports locked/missing sheets, plates, and props; `--lint` runs zero-LLM structured reference coverage lint. |
+| Generate | `mvd run`, `mvd stills`, `mvd videos`, `mvd repair-still`, `mvd regenerate-still` | `manifest.json`, workflows | `assets/*`, `manifest.json` | Checks preflight assets, pings LLM/ComfyUI, holds `.run.lock`. Supports `--shot`, `--chapter`, `--draft`, `--canary`, `-j N`. |
+| Review & Upscale | `mvd review`, `mvd status`, `mvd approve`, `mvd reject`, `mvd upscale`, `mvd qc-report`, `mvd calibrate`, `mvd clean` | `manifest.json` | `manifest.json`, upscaled clips | Decisions use `project.edit_manifest()`. `upscale` promotes draft/selected clips; `clean --yes` prunes superseded takes. |
+| Assemble & Post | `mvd assemble`, `mvd captions`, `mvd timeline`, `mvd post` | `manifest.json`, mix, assets | `output/<title>.mp4`, `.srt`/`.vtt`, `.chapters.txt`, `timeline.json` | Frame-exact conform/intercut/grade/mux (and Mix Mode chapter caching), caption/chapter sidecars, declarative timeline, and `mvdirector.post_assemble` hooks. |
+| Utility & Agents | `mvd schema`, `mvd mcp`, `mvd bench ...` | Models / projects | `schemas/*.json`, bench reports | Exports JSON Schemas (`analysis`, `manifest`, `timeline`), serves MCP over stdio/HTTP, and runs LLM/QC/prompt benchmarks. |
 
 Every command accepts `--project <folder>` (default: the current folder). `mvd -v <command>` turns on debug logging.
 
@@ -157,7 +159,7 @@ my-song/
   output/          final and draft videos
 ```
 
-Paths stored in the manifest are relative to the project root, so a project folder can move between machines. The application never deletes an asset. Every attempt stays on disk.
+Paths stored in the manifest are relative to the project root, so a project folder can move between machines. Generation and review never delete attempts automatically; every attempt stays on disk until you explicitly prune superseded or orphaned files with `mvd clean --yes` (optionally `--retention-days N`).
 
 # **Data model**
 
@@ -308,9 +310,9 @@ classDiagram
 
 * **Path containment and safe identifiers.** `Project.path()` and `Project.rel()` reject absolute paths and any `..` traversal that resolves outside `project.root` with `ConfigError`. Workflow graph paths inside `*.bindings.json` are similarly checked against `project.root`. Identifiers (`Shot.id`, `Shot.wardrobe`, `WardrobeState.id`, `Character.references` keys, and LLM reply IDs) are validated against `SAFE_ID` (`^[A-Za-z0-9][A-Za-z0-9_-]*$`) at the model and generation boundaries so neither LLM outputs nor a hand-edited manifest can read or write files outside the project folder.
 
-* **Schema versions.** `analysis.json` is version 1 and `manifest.json` is version 1. Field validators reject any other version (`!= MANIFEST_SCHEMA_VERSION`) with `ConfigError`. Multi-character projects store casts in `characters` (aliased onto `Manifest.character` in memory). When a later release changes the manifest format, bump `MANIFEST_SCHEMA_VERSION` and add an in-memory `mode="before"` migration so existing projects keep loading.
+* **Schema versions.** `analysis.json` is version 1 (`ANALYSIS_SCHEMA_VERSION = 1`) and `manifest.json` is written at version 2 (`MANIFEST_SCHEMA_VERSION = 2`, with `SUPPORTED_MANIFEST_SCHEMA_VERSIONS = (1, 2)` keeping v1 manifests readable via in-memory migration/fallback). Unsupported schema versions raise `ConfigError`. Multi-character projects store casts in `characters` (aliased onto `Manifest.character` in memory). When a later release makes a breaking manifest format change, bump `MANIFEST_SCHEMA_VERSION` and add an in-memory `mode="before"` migration so existing projects keep loading.
 
-* **Schemas and examples.** `schemas/*.json` are exported with `mvd schema schemas`, and `examples/*.json` are filled-in samples. Automated tests fail if either drifts from the models.
+* **Schemas and examples.** `schemas/{manifest,analysis,timeline}.schema.json` are exported with `mvd schema schemas`, and `examples/*.json` are filled-in samples. Automated tests (`tests/test_schemas.py`) fail if any drifts from the models.
 
 # **Audio analysis**
 
@@ -318,11 +320,11 @@ classDiagram
 
 1. Load the mix and the vocal stem as mono at 22,050 Hz with `librosa`.
 
-2. Track beats with `librosa.beat.beat_track`, on the drum stem if one is configured and on the mix otherwise. Bars are every `beats_per_bar` beats (default 4), assuming the first beat is a downbeat. `librosa` has no downbeat detector, so the bar phase can be off by a beat or two. Because `beat_track`'s scalar tempo is quantized to hop-frame lag bins, the reported tempo is refined from the beat grid: the mean of inlier inter-beat intervals (within ±15% of the median), used only when it agrees with the raw tempo within ±15%.
+2. Track beats with `librosa.beat.beat_track` (on the drum stem if configured, else the mix), refine tempo from the inlier inter-beat grid, and run Viterbi Beat 1 downbeat tracking (`audio/downbeats.py`, auto-detecting 3/4 vs. 4/4 meter and falling back to the first detected beat when `downbeat_confidence < 0.05`).
 
-3. Compute an RMS envelope per 512-sample hop. Bar intensity is the mean mix RMS per bar, scaled so the loudest bar is 1.0.
+3. Compute an RMS envelope per 512-sample hop, bar intensity scaled to `1.0`, structural energy landmarks (`audio/cues.py`), key/Camelot & acoustic `musical_features` (`audio/harmony.py`), cut salience features (`audio/cut_features.py`), ITU-R BS.1770-4 loudness/True Peak diagnostics (`audio/broadcast_qa.py`), Blind Gut Pass (`audio/blind_gut.py` -> `blind_gut_profile.json`), and bleed-suppressed Isolated Stem Autopsy (`audio/stem_autopsy.py`).
 
-4. Find vocal windows: spans where the vocal-stem RMS is above \-30 dB relative to its peak. Gaps shorter than 0.6 s (breaths) are bridged and spans shorter than 0.3 s (stem bleed) are dropped.
+4. Find vocal windows from vocal-stem RMS (refined with Whisper speech clusters to drop instrumental bleed), held vocal sustains (`vocal_sustains`), multi-singer diarization turns (`vocal_turns`: `voice_1`, `voice_2`, `both`), overlapping-voice `polyphonic_windows`, and `TrackProfile` (`tuning.py`, including audio-measured `harsh_vocals` / `whispered_vocals` when a vocal stem is present).
 
 5. Parse the lyrics. A line in `[square brackets]` is a section label. Every other non-blank line, including `(parenthesized adlibs)`, is a lyric line.
 
@@ -355,7 +357,7 @@ flowchart LR
 
 *Figure 7\. How a 24-second example song becomes shots, with video.max\_clip\_seconds set to 4\.*
 
-1. Compute allowed bar steps: the subset of `(8, 4, 2, 1)` bars whose duration (`median_bar_length * n`) fits within `[video.min_clip_seconds, video.max_clip_seconds]` (defaults 1.5 s and 8.0 s).
+1. Compute allowed cut boundaries according to `video.cut_mode` (`bars` default, `phrases` for mid-bar vocal-phrase cutting, or `scored` for genre-profiled beat/chord/phrase DP optimization in `planning/scored_cutter.py`). In `bars` mode, allowed bar steps are the subset of `(8, 4, 2, 1)` bars whose duration (`median_bar_length * n`) fits within `[video.min_clip_seconds, video.max_clip_seconds]` (defaults `2.5 s` and `8.0 s`).
 
 2. Step through the bars:
    * **Fixed pacing (`video.dynamic_pacing: false`, default):** Cuts land at every `max_bars`-th bar on single-character songs; multi-character songs (`len(manifest.characters) > 1`) still snap early to lyric section boundaries (`snap_sections=True`) so adjacent singers never merge into one shot.
@@ -363,11 +365,11 @@ flowchart LR
 
 3. Drop cut points that would leave a sliver shorter than `video.min_clip_seconds`, and split any span longer than `video.max_clip_seconds` into equal parts. With no beat grid, the whole song is split into equal parts.
 
-4. Classify each shot. It is `lipsync` when at least `video.lipsync_min_vocal_fraction` (default 0.25) of it overlaps a vocal window, otherwise `performance`.
+4. Classify each shot. It starts as `lipsync` when at least `video.lipsync_min_vocal_fraction` (default `0.25`) overlaps a vocal window (otherwise `performance`), before polyphonic solo routing (`planning.suppress_polyphonic_lipsync`), sustained-note cutaway splitting (`planning.cap_sustained_lipsync`), and `planning.max_lipsync_share` (default `0.35`) thin excess sung shots into cutaways (protecting choruses, hooks, and the final sung shot).
 
-5. Attach lyrics (a line belongs to the shot that contains its midpoint), the mean bar intensity, and the song section in progress at the shot's midpoint.
+5. Attach lyrics (a line belongs to the shot that contains its midpoint), the mean bar intensity, `Shot.vocal_dynamics`, and the song section in progress at the shot's midpoint.
 
-6. Compute the audio slice, which is the shot plus `video.handle_seconds` on each side, and the frame count: the smallest `multiple * n + offset` (defaults `8n + 1`, the frame rule LTX expects) that covers the slice at the project frame rate.
+6. Compute the audio slice, which is the shot plus `video.handle_seconds` on each side (plus any `AudioSlice.mute_spans`), and the frame count: the smallest `multiple * n + offset` (defaults `8n + 1`, or the routed workflow profile's `temporal.quantizer`) that covers the slice at the project frame rate.
 
 ## **Calls to the language model**
 
@@ -375,18 +377,18 @@ The application makes four kinds of model call. All go through `LLMClient.comple
 
 | Call | When | Input | Output | Prompt lives in |
 | :---- | :---- | :---- | :---- | :---- |
-| Visual bible | `mvd plan`, once | Style brief, section list, lyrics. | `concept`, `appearance`, `wardrobe[]`, `style`, `palette`, `lighting`, `negative_prompt`, `settings[]`, `rules[]`. | `planning/prompts.py` (`BIBLE_SYSTEM`) |
-| Shot direction | `mvd plan`, once per `shots_per_request` (20) | Concept, rules, bible, wardrobe states, sets, the last four directed shots, and per shot: section, time, percent through the song, type, duration, intensity, lyrics. | Per shot: `type`, `framing`, `setting`, `wardrobe`, `still_prompt`, `motion_prompt`. | `planning/prompts.py` (`SHOTS_SYSTEM`) |
-| Vision check | After each still or video attempt | Reference sheet, the image or five sampled frames, the shot specification (with framing-aware detail rules), appearance, wardrobe state and rules. | `spec_match`, `artifact_free`, `character_match`, `issues`, `fix`. | `qc/vision.py` |
-| Prompt rewrite | Retry strategy `rewrite_prompt`, or a reviewer note | Current prompt, QC issues, fix hints and the reviewer note. | A new prompt. | `planning/prompts.py` (`REWRITE_SYSTEM`) |
+| Visual bible | `mvd plan`, once | Style brief, section list, lyrics, acoustic `musical_features` (plus optional MP3 listen). | `interpretation` (`SongInterpretation` + `section_beats`), `concept`, `characters`, `settings[]`, `props[]`, `style`, `is_realistic_style`, `palette`, `lighting`, `lighting_polarity`, `negative_prompt`, `rules[]`, `section_rules`. | `planning/prompts.py` (`BIBLE_SYSTEM`) |
+| Shot direction | `mvd plan`, once per `shots_per_request` (20) | Concept, rules, bible, wardrobe states, sets, the last four directed shots, and per shot: section, `SectionBeat`, time, percent through the song, type, duration, intensity, stem presence, lyrics. | Per shot: hybrid typed `ShotSpec` (framing, angle, camera move, face visibility, mouth state, `motion_facts`, `focal_objects`, semantic flags, bounded scene/motion prose) plus `type`, `setting`, `wardrobe`, `composited_surface`, `still_prompt`, `motion_prompt`. | `planning/prompts.py` (`SHOTS_SYSTEM`) |
+| Vision check | After each still or video attempt | Reference sheet (and locked set plate / prop sheets), the image or sampled frames, compiled shot specification (with framing-aware detail rules), appearance, wardrobe state, rules, exclusions. | `observed_summary`, `spec_match`, `artifact_free`, `character_match`, `defect_tags`, `repair_scope`, `frame1_defect`, `direction_beats`, `grade_only_mismatch`, `trademark_bleed`, `mirror_defects`, `prop_drift`, `issues`, `fix`. | `qc/vision.py` |
+| Prompt rewrite | Retry strategy `rewrite_prompt`, or a reviewer note | Current `ShotSpec`/prompt, typed QC issues, fix hints and reviewer note. | Structured `RetryAction` (typed conditioning levers + bounded prose) re-compiled through `resolver.py` -> `renderer.py`. | `planning/prompts.py` (`REWRITE_SYSTEM`) |
 
 ## **Rules enforced in code**
 
 The model's reply is advice that code constrains, so a poor reply cannot break the pipeline.
 
-* A `lipsync` shot stays `lipsync`. Only shots with no sung vocal can become `broll`.
+* Lip-sync budgeting and routing are deterministic: `planning.max_lipsync_share` (default `0.35`), `planning.cap_sustained_lipsync`, and `planning.suppress_polyphonic_lipsync` convert excess, held-tail, or polyphonic solo sung shots to cutaways or mouth-locked `performance` shots while protecting choruses, hooks, `user_locked_type` shots, and the final sung shot.
 
-* A lip-sync shot is never framed wide. A wide framing is changed to `medium`.
+* A lip-sync shot is never framed wider than `planning.lipsync_widest_framing` (default `medium_close`).
 
 * Small spelling variations in model replies (such as `"Close-up"` or `"B-roll"`) are normalized; meaningless values are rejected.
 
@@ -398,17 +400,15 @@ The model's reply is advice that code constrains, so a poor reply cannot break t
 
 * Shots the model leaves out (or a batch that fails direction) get rule-based direction, so the manifest is always complete.
 
-## **How generation prompts are built**
+## **How generation prompts are built (Prompt Pipeline v2.0)**
 
-* **Reference sheet prompts (`sheet_prompt`, `state_sheet_prompt`):** Request a four-panel studio sheet (`FRONT / SIDE / 3-QUARTER / FACE DETAIL`, with Panel 4 as a macro close-up) on a white seamless background with unretouched pore-level skin texture and no airbrushing or glass-skin idealization. Later wardrobe sheets are edits of the base sheet and deliberately omit facial descriptions so the edit model does not blend text with the reference face.
+* **Reference sheet prompts (`sheet_prompt`, `state_sheet_prompt`):** Request a studio turnaround sheet (`row`, `grid`, `columns`, or `headless_3panel`, on `white` or `grey` seamless background) with age-appropriate skin-realism cues and viewer-side asymmetric trait mapping. Derived wardrobe sheets edit the base sheet and omit facial descriptions so the edit model does not blend text with the reference face.
 
-* **Set plate prompts (`plate_prompt`):** Combine the set description with `PLATE_CAMERA_LIMITATIONS` (enforcing a single tack-sharp focal plane at mid-depth, optical falloff, slight corner degradation, natural highlight bloom, and restrained off-focus texture) and the shared film grade.
+* **Set plate prompts (`plate_prompt`):** Combine the set description (and `set_dressing`) with `PLATE_CAMERA_LIMITATIONS` (single tack-sharp focal plane at mid-depth, optical falloff, natural highlight bloom) and the shared film grade, isolating exterior sets from indoor-only fixtures.
 
-* **Still prompt (`compose_still_prompt`):** The shot's `still_prompt` (or retry override), then `PLATE_NOTE` if a locked set plate is attached (or `Setting:` and the set's text description if not), then a face-visible note for lip-sync shots, then `CAMERA_PLACEMENT_NOTE` (camera in open floor space at human eye height, clear of solid furniture) and `The singer:` with the appearance and wardrobe state description (singer shots only), followed by the style, palette and lighting line.
+* **Typed `Decide -> Resolve -> Render` compilation (`planning/compiled.py`, `resolver.py`, `renderer.py`):** Every generation attempt runs the acyclic `resolve_shot_staging -> resolve_shot_intent -> render_compiled_attempt` pipeline once to produce a `CompiledAttempt` (shared by generation, local QC, and `VisionJudge`, with `resolved_intent_digest` stored on the `Attempt`). `resolver.py` merges preferences via a Tier 1 soft priority ladder (`User -> QC/Review -> ShotSpec -> Section Arc -> Set -> Project Rule -> Genre Default -> Global Default`, plus optional `PromptOverlayHook` overlays and `RawPromptOverride` precedence) and enforces non-overridable Tier 0 hard constraints (safety, workflow capability clamps, lip-sync framing/mouth floors) with `ClampRecord` traces. `renderer.py` compiles word-budgeted, contradiction-free still, motion, end-frame, and negative prompts formatted for the workflow's declarative `PromptDialectSpec` (including `PLATE_NOTE` / `@imageN` slot labels when plates or props are bound). All shot spec mutations go one-way through `models.update_shot_spec()`.
 
-* **Motion prompt (`compose_motion_prompt`):** The shot's `motion_prompt` (or override, describing physical handheld operator movement), a sentence about natural mouth movement in time with the vocal for lip-sync shots, and the style.
-
-* **Negative prompt:** The bible's `negative_prompt` (augmented with `SHEET_NEGATIVE` or `PLATE_NEGATIVE` on preflight assets), sent to every workflow that binds it.
+* **Negative prompt:** Built from `visual_bible.negative_prompt`, `visual_bible.exclusions`, absent wardrobe accessory transition negatives, and uninhabited-broll / style guards (augmented with `SHEET_NEGATIVE` or `PLATE_NEGATIVE` on preflight assets), formatted according to `PromptDialectSpec.negative_style`.
 
 # **Preflight assets, generation and automatic regeneration**
 
@@ -584,23 +584,28 @@ flowchart LR
 | :---- | :---- | :---- | :---- |
 | `dimensions` | Yes | Aspect ratio within 3 percent of the target and height at least half the target. | Never. |
 | `sharpness` | No | Variance of the Laplacian of a 512 px grayscale copy. 40 scores 0 and 150 scores 1\. | Never. |
-| `face_present` | Yes | At least one face is found (singer shots). | No face analyzer. |
-| `face_framing` | Lip-sync shots | Face height as a share of frame height meets the minimum for the framing: close-up 30%, medium close 18%, medium 9%, wide 3%. | No face analyzer. |
-| `identity` | Yes | Cosine similarity of the face embedding to the shot's reference sheet (averaged across `face`, `front`, and `three_quarter` panels). Hard below 0.30, full score at 0.55. | No analyzer or no reference. |
-| `vision_spec` | No | Vision LLM: the frame matches the framing, set, action and rules. Counts as failed below 0.30. | Vision off or API error. |
-| `vision_artifacts` | Yes | Vision LLM: hands, limbs, faces, text and watermarks. Hard below 0.30. | Vision off or API error. |
-| `vision_character` | Yes | Vision LLM, shown the full reference sheet: same person, correct costume for the shot's wardrobe state, marks on the correct side (framing-aware detail level). Hard below 0.40. | Vision off, API error, or b-roll. |
+| `face_present` | Yes | At least one face is found (singer shots). | No face analyzer, silhouette/overhead/hands-only insert, stylized non-human ref, or distant/obscured performance shot. |
+| `face_framing` | Lip-sync or oversized: Yes | Face height within `[min_face_fraction, max_face_fraction]` for the framing (min: close-up 30%, medium close 18%, medium 9%, wide 3%; max: 90%, 45%, 25%, 10%). | No face analyzer (or skipped with `face_present`). |
+| `no_people` | Yes | Rejects unexpected faces (`>= broll_max_face_fraction`, default 4%) in uninhabited `broll` cutaways. | Non-broll shot or no face analyzer. |
+| `identity` | Yes | Face-embedding cosine similarity to the reference sheet (`qc.face_backend: insightface`: hard `< 0.30`, full at `0.55`) or Vision LLM face-crop matching under default `mediapipe` when `qc.vision_identity: true` (hard `< 0.50`, full at `0.80`). | `mediapipe` with `vision_identity: false` or vision off, no reference/face, or b-roll. |
+| `lipsync_still_readiness` | Opt-in (`lipsync_still_readiness_hard`) | Deterministic mouth-openness (`<= 0.05`) and yaw (`<= 28 deg`) check before pre-onset silence (`>= 0.15 s`) on `lipsync` stills. | Non-lipsync shot, short pre-onset silence, or no landmarker. |
+| `hand_anatomy_crop` | Opt-in (`hand_crop_check` + `hand_crop_hard`) | Batched native-resolution hand-crop VLM anatomy trace on MediaPipe-detected hands (weight 0). | Disabled or no hand detected. |
+| `vision_spec` | Yes | Vision LLM (`vision_spec_hard_min`: `0.70`): framing, set, action, `direction_beats`, rules, and exclusions. API errors record hard `vision unverified` instead of `skipped`. | `qc.vision_enabled: false` or text-only model. |
+| `vision_artifacts` | Yes | Vision LLM (`vision_hard_min`: `0.50` stills): hands, limbs, faces, proportions, prop fusion, text/watermarks. | Same as `vision_spec`. |
+| `vision_character` | Yes | Vision LLM (`vision_character_hard_min`: `0.40` stills), shown the reference sheet: same person, correct wardrobe/accessories, asymmetric marks. | Same as `vision_spec`, or b-roll. |
+| `vision_trademark` | Opt-in (`trademark_bleed_hard`) | Advisory (weight 0) unrequested brand/network logos or watermarks from the same Vision LLM call. | Same as `vision_spec`. |
 
 ## **Video checks**
 
 | Check | Hard | What it measures | Skipped when |
 | :---- | :---- | :---- | :---- |
 | `dimensions`, `duration` | Yes | Same size rule as stills. The clip must be at least head handle plus shot duration, minus 0.3 s. | Never. |
-| `temporal` | Static or cut: yes | Median frame difference below 0.0008 is static. A peak above 0.25 is a cut. Otherwise a flicker score from the 95th percentile (0.03 good, 0.12 bad). | Single-frame clip. |
+| `temporal` | Static, cut, or jitter: Yes | Median frame difference below `0.0008` is static; peak above `0.25` is a cut (relaxed on `allow_cuts`); flicker from 95th percentile (`0.03` good, `0.12` bad); motion-jitter reversal/jerk checks. | Single-frame clip. |
+| `color_exposure_drift` / `mouth_leak` | Yes (when enabled) | Exposure/chroma collapse or pop across the clip (waived by typed `lighting_change`), and unexpected mouth motion on non-singing shots. | Disabled, waived, or no tracked face (`mouth_leak`). |
 | `face_presence` | Yes | A face is tracked in at least 90 percent of frames. | Non-lip-sync shot, wide framing, no mouth tracker, or silent slice. |
-| `lipsync` | Yes | Correlation between mouth opening and vocal loudness. Hard below 0.40, scored from 0.25 to 0.65. | Same as `face_presence`. |
-| `identity` | Yes | Median similarity to the reference sheet over frames sampled every 0.5 s. Hard below 0.25, full score at 0.50. | No analyzer or reference, or b-roll. |
-| `vision_*` | As for stills | Vision LLM on five frames sampled evenly across the clip, including morphing between frames. | As for stills. |
+| `lipsync` | Advisory (`lipsync_blocking: false`) | MediaPipe mouth-vs-loudness correlation or `stable_syncnet` cosine similarity (scored `0.25` to `0.65`, advisory threshold `0.40`; `stable_syncnet` hard-fails below `lipsync_severe_hard_min: 0.35`). | Same as `face_presence`, mouth-hidden routing, or low active vocal ratio (`< 0.25`). |
+| `identity` | Yes | Median embedding similarity over frames sampled every 0.5 s (`insightface`: hard `< 0.25`, full at `0.50`), or Vision LLM face-crop matching over sampled frames under default `mediapipe` when `qc.vision_identity: true` (hard `< 0.50`, full at `0.80`). | `mediapipe` with `vision_identity: false` or vision off, no reference/face, or b-roll. |
+| `vision_*` | Yes (advisory for `vision_trademark`, `vision_mirror`, `vision_prop_drift`) | Vision LLM on 5 frames sampled after any leading `preroll_seconds` (`vision_spec_hard_min: 0.70`, `vision_hard_min: 0.70`, `vision_character_hard_min: 0.65`; `salvage_by_grade` rescues grade-only mismatches; `skip_vision_on_hard_fail: true` short-circuits after deterministic hard failures). | `qc.vision_enabled: false`, text-only model, or fast-failed deterministic hard check. |
 
 If a technical check (`dimensions` or `duration`) fails, only the technical results are returned, since every later measurement would be meaningless.
 
@@ -610,30 +615,30 @@ If a technical check (`dimensions` or `duration`) fails, only the technical resu
 
 * `score = sum(score * weight) / sum(weight)` over the scored checks, using the weights in `qc.weights`.
 
-* `passed = no hard failure and score >= qc.pass_score` (default 0.70).
+* `passed = no hard failure and score >= qc.pass_score` (default `0.70`, plus `qc.opening_threshold_margin` inside `planning.opening_seconds`).
 
 * Raw values map to 0 to 1 with `linear_score(value, bad, good)`, which also handles lower-is-better metrics.
 
 | Check | Default weight |
 | :---- | :---- |
-| `lipsync` | 3.0 |
-| `identity`, `vision_artifacts`, `vision_character` | 2.0 |
-| `vision_spec`, `temporal`, `face_framing` | 1.0 |
-| `sharpness` | 0.5 |
+| `lipsync` | `3.0` |
+| `identity`, `vision_artifacts`, `vision_spec`, `vision_character` | `2.0` |
+| `temporal`, `face_framing` | `1.0` |
+| `sharpness` | `0.5` |
 
 ## **Lip-sync measurement**
 
-1. Track mouth opening per frame with MediaPipe Face Landmarker (Tasks API): the inner-lip gap divided by face height.
+1. Track mouth opening per frame with MediaPipe Face Landmarker (Tasks API, default `qc.lipsync_backend: mediapipe`): the inner-lip gap divided by face height (or score via optional `qc.lipsync_backend: stable_syncnet`).
 
 2. Compute the vocal RMS over each video frame's time window from the audio slice.
 
 3. Interpolate frames where no face was found, and smooth both series with a three-frame moving average.
 
-4. Compute the Pearson correlation for lags within plus or minus `qc.video.lipsync_max_lag_seconds` (0.125 s). Keep the best value (never below zero) and its lag.
+4. Compute the Pearson correlation for lags within plus or minus `qc.video.lipsync_max_lag_seconds` (default `0.25 s`, ±6 frames at 24 fps). Keep the best value (never below zero) and its lag; optional decoy shifts (`qc.video.lipsync_decoy_shifts`) compare the real vocal against circularly shifted copies.
 
-5. Report face presence as the share of frames with a tracked face.
+5. Report face presence as the share of frames with a tracked face, plus target-face attribution and closed-mouth anomaly metrics.
 
-The measure assumes the mouth opens when the voice is loud. It works well on close and medium shots of clearly sung lines and is weaker on mumbled, heavily processed or very fast vocals. Treat it as a filter for obvious failures, backed by the vision check and human spot checks.
+The measure assumes the mouth opens when the voice is loud. It works well on close and medium shots of clearly sung lines and is weaker on mumbled, heavily processed or very fast vocals, so `lipsync` is **advisory by default** (`qc.video.lipsync_blocking: false`) — weak scores queue the clip for review (`lipsync` reason) instead of blindly burning retries. Treat it as a filter backed by the vision check and human spot checks (or benchmark with `mvd bench lipsync`).
 
 ## **Calibration**
 
@@ -681,6 +686,9 @@ Set the mode with `review.mode` or override it for one command with `--review-mo
 | Reason | Applies when |
 | :---- | :---- |
 | `exhausted` | The still or the video used all its attempts. Both modes. |
+| `lipsync` | Advisory lip-sync check scored below threshold (Light mode), or an exhausted lip-sync take was kept with lip-sync as its only failure (Both modes, alongside `exhausted`). |
+| `fallback` | A lip-sync shot fell back to performance/b-roll after exhausting attempts. Light mode. |
+| `opening` | Shot starts within `planning.opening_seconds` (default `8.0 s`). Light mode. |
 | `retried` | The still or the video needed more than one attempt. Light mode, `review.include_retried`. |
 | `near_threshold` | The selected video's score is below `qc.pass_score` plus `review.near_threshold_margin` (0.05). Light mode. |
 | `escalated` | A reviewer has rejected a shot of the same type. Light mode. |
@@ -715,21 +723,21 @@ flowchart LR
 
 1. Refresh the review queue, then check readiness. Every shot must be ready, or `--force` must be set.
 
-2. Compute frame counts. Each shot gets `round(end * fps) - round(start * fps)` frames, so rounding never accumulates and the total equals `round(duration * fps)`.
+2. Compute frame counts on integer `video.fps` or exact rational `video.fps_rational` (`timebase.py`). Each shot gets `round(end * fps) - round(start * fps)` frames (or exact rational equivalents), so rounding never accumulates and the total equals the song duration.
 
-3. Conform each clip with `ffmpeg`: skip `head_handle` seconds, resample to the project frame rate, repeat the last frame if the clip is slightly short, scale and pad to the target size, cut to the exact frame count and encode H.264 (CRF 16) without audio. In draft mode a shot without a video holds its still, or black if it has none.
+3. Conform each clip with `ffmpeg`: prefer `upscaled_path` (accounting for `UpscaleWindow` handle/segment trims), skip `head_handle` and any leading `Attempt.preroll_seconds`, resample to the project frame rate, repeat the last frame if slightly short, apply optional `assembly_intercut` / `multi_take_coverage` beat-locked re-cutting, scale/pad (preserving native draft resolution with `--draft`), cut to the exact frame count, write limited-range SDR BT.709 color tags, and encode H.264 (CRF 16 Final / CRF 21 Draft). In draft/forced mode a shot without a video holds its still (with supersampled Ken Burns push), or black if it has none.
 
-4. Concatenate the clips with stream copy (using relative filenames in `clips.txt` without `-safe 0`), then mux the original mix as AAC at 320 kbps with `-shortest` and `+faststart`. Audio generated by LTX is never used, and `mvd assemble` never modifies `manifest.json`.
+4. Concatenate the clips (stream copy when post-concat passes are off; single re-encode when global `color_grade`, `halation_strength`, `film_grain`, `paper_grain_strength`, `same_set_color_match`, or `color_drift_correction` is enabled; using relative filenames in `clips.txt` without `-safe 0`), run the advisory duplicate-clip guard (`qc/dedup.py`), then mux the original mix as AAC at 320 kbps with `-shortest`, `+faststart`, optional `sfx_path` ducking, and `audio_true_peak_guard` (-1.0 dBTP). Generated video audio is never used, and `mvd assemble` never modifies `manifest.json`. Optional flags emit `timeline.json` (`video.emit_timeline`, consumed by `mvd post`) and `.srt`/`.vtt`/`.chapters.txt` sidecars (`video.emit_captions`, `video.emit_chapters`). In `mode: mix`, `mix_assemble.py` builds circular loop segments per chapter cached under `assets/segments/`.
 
 The default output is `output/<title>.mp4`. A forced build adds a `_draft` suffix.
 
 # **Configuration reference**
 
-Configuration lives in `project.yaml` and is validated by pydantic models in `config.py`. Unknown keys are errors. Only `comfy.base_url`, `comfy.headers`, `llm.base_url` and workflow `defaults` may reference environment variables as `${NAME}` or `${NAME:-default}`, and only `MVD_*`, `COMFY_*`, or names listed in `MVD_ALLOWED_ENV_VARS` are expanded; `llm.api_key_env` accepts the standard provider key names, `MVD_*`, or `MVD_ALLOWED_ENV_VARS` entries. Unrelated system and cloud credentials such as `AWS_*`, `GITHUB_*` and `SSH_*` are always rejected.
+Configuration lives in `project.yaml` and is validated by pydantic models in `config.py`. Unknown keys are errors. Only `comfy.base_url`, `comfy.headers`, `comfy.api_key_comfy_org`, `comfy.output_dir`, `llm.base_url`, `qc.syncnet_model_path` and workflow `defaults` may reference environment variables as `${NAME}` or `${NAME:-default}`, and only `MVD_*`, `COMFY_*`, or names listed in `MVD_ALLOWED_ENV_VARS` are expanded; `llm.api_key_env` accepts the standard provider key names, `MVD_*`, or `MVD_ALLOWED_ENV_VARS` entries. Unrelated system and cloud credentials such as `AWS_*`, `GITHUB_*` and `SSH_*` are always rejected.
 
 | Key | Default | Meaning |
 | :---- | :---- | :---- |
-| `title`, `seed` | `Untitled`, `1234` | Project name. Base for deterministic seeds and review sampling. |
+| `title`, `mode`, `seed`, `auto_tune` | `Untitled`, `standard`, `1234`, `true` | Project name, `standard`/`mix` mode, deterministic seed base, and per-track auto-tuning. |
 | `inputs.*` | `inputs/mix.wav`, `vocals.wav`, `lyrics.txt`, `style.md` | Input files. `drums` and `word_timestamps` default to `null`. |
 | `video.width`, `height`, `fps` | `1280`, `720`, `24` | Output size and frame rate. |
 | `video.max_clip_seconds`, `min_clip_seconds` | `8.0`, `2.5` | Longest and shortest shot. |
@@ -737,22 +745,22 @@ Configuration lives in `project.yaml` and is validated by pydantic models in `co
 | `video.frame_multiple`, `frame_offset` | `8`, `1` | Frame count rule: `multiple * n + offset` (LTX `8, 1`; Wan/Hunyuan `4, 1`; MiniMax/exact `1, 0`). |
 | `video.beats_per_bar` | `4` | Bar length in beats. |
 | `music.section_markers` | `[]` | Up to 64 `{label, start, end}` section time ranges (seconds, `end > start`, ≤ 24 h) that override automatic lyric timing for the matching `[Section]` header during `mvd analyze`. Labels are stripped of control and bidi characters. |
-| `video.cut_mode` | `bars` | `bars` cuts on musical bar lines; `phrases` cuts on vocal windows and lyric sections (e.g. for 5–15s MiniMax H3 clips). |
+| `video.cut_mode` | `bars` | `bars` (musical grid), `phrases` (vocal/section phrases), or `scored` (genre-profiled beat/chord/phrase DP optimization). |
 | `video.dynamic_pacing` | `false` | When `true`, cut faster on high-intensity bars and snap cuts to lyric section transitions. |
 | `video.lipsync_min_vocal_fraction` | `0.25` | Share of a shot that must be sung to make it lip-sync. |
 | `video.audio_true_peak_guard` | `true` | After AAC encoding, measure true peak and re-encode from PCM with a gain trim so assembled audio stays at or below -1.0 dBTP. |
 | `video.lipsync_audio_source` | `vocals` | Audio sent to the lip-sync workflow: `vocals` or `mix`. |
 | `comfy.base_url` | `${COMFY_URL:-http://127.0.0.1:8188}` | ComfyUI address (local or remote HTTPS URL). |
 | `comfy.headers` | `{}` | Extra HTTP headers, such as an authorization token. |
-| `comfy.request_timeout`, `job_timeout`, `poll_interval` | `60`, `1800`, `3` (seconds) | HTTP timeout, maximum job time, history polling interval. |
-| `comfy.workflows_dir`, `workflows` | `workflows`, `t2i` / `still` / `lipsync` / `i2v` | Workflows directory and logical workflow name to bindings file. |
+| `comfy.request_timeout`, `job_timeout`, `poll_interval`, `max_concurrency` | `60`, `1800`, `3` (seconds), `2` | HTTP timeout, maximum job time, history polling interval, and parallel GPU/QC worker concurrency. |
+| `comfy.workflows_dir`, `workflows` | `workflows`, `t2i` / `still` / `lipsync` / `i2v` (+ optional slots) | Workflows directory and logical workflow map (plus declarative `profiles`, `routing`, and `policy` sections). |
 | `llm.enabled` | `true` | Turn off for rule-based planning, no vision checks and no prompt rewrites. |
-| `llm.provider`, `model` | `ollama`, `gemma3:12b` | Provider (`ollama`, `anthropic`, `openai`, `gemini`, `openai_compatible`) and model name. Optional `qc.llm` and `planning.audio_llm` override the model for Vision QC and native MP3 listening. |
+| `llm.provider`, `model` | `ollama`, `gemma3:12b` | Provider (`ollama`, `anthropic`, `openai`, `gemini`, `openai_compatible`) and model name. Optional `qc.llm`, `planning.audio_llm`, `planning.shots_llm`, and `retry.llm` split LLMs by role. |
 | `llm.base_url`, `api_key_env` | `null`, `null` | Server URL (required for `openai_compatible`) and optional key env var override. |
-| `llm.max_tokens`, `shots_per_request`, `timeout_seconds` | `8000`, `20`, `600` | Response limit, shots per direction call, and HTTP request timeout. |
-| `llm.json_mode`, `context_tokens` | `auto`, `null` | JSON request format (`auto`, `off`, `object`, `schema`) and Ollama context window (default 16384). |
-| `planning.wardrobe_monotonic` | `true` | Costume changes are one-way. |
-| `reference.layout`, `width`, `height` | `row`, `null`, `null` | Four-panel sheet layout (`row` 2048x896 or `grid` 1536x1536). |
+| `llm.max_tokens`, `shots_per_request`, `timeout_seconds` | `null` (auto), `20`, `600` | Response token limit (auto-detected per provider/model when omitted), shots per direction call, and HTTP request timeout. |
+| `llm.json_mode`, `context_tokens`, `stream`, `max_retries` | `auto`, `null`, `false`, `null` | JSON request format, Ollama context window (default 16384), SSE streaming, and transient HTTP retry cap. |
+| `planning.wardrobe_monotonic`, `max_lipsync_share`, `lipsync_widest_framing` | `true`, `0.35`, `medium_close` | One-way costume progression, hybrid on-camera singing cap, and widest framing for lip-sync shots. |
+| `reference.layout`, `background`, `width`, `height` | `row`, `white`, `null`, `null` | Sheet layout (`row` 2048x896, `grid` 1536x1536, `columns` 1536x1024, `headless_3panel` 1536x1024) and seamless backdrop (`white` or `grey`). |
 | `reference.candidates`, `panel_inset` | `4`, `0.012` | Candidate sheets per run and edge trim fraction when cutting panels. |
 | `plates.candidates` | `3` | Candidate set plate images per set. |
 | `qc.pass_score` | `0.70` | Minimum weighted score to pass. |
@@ -795,19 +803,22 @@ Configuration lives in `project.yaml` and is validated by pydantic models in `co
 
 # **Errors, logging and concurrency**
 
-Every error the code raises on purpose derives from `MVDError` (`errors.py`). The CLI prints these without a traceback and exits with code 1\. Anything else is a bug and shows a traceback.
+Every expected operational error derives from `MVDError` (`errors.py`); lookup misses raise `UnknownIdError` (a `KeyError` subclass rather than `MVDError` so `except KeyError` callers keep working). The CLI prints `MVDError` subclasses without a traceback and exits with code 1\. Anything else is a bug and shows a traceback.
 
 | Exception | Raised when | Handling |
 | :---- | :---- | :---- |
 | `ConfigError` | The config or schema version is invalid, an input file is missing, or a path escapes the project root. | CLI error. |
 | `MediaToolError` | `ffmpeg` or `ffprobe` is missing or fails. | During generation it counts as a failed attempt. Elsewhere it is a CLI error. |
 | `ComfyConnectionError` | ComfyUI is unreachable after retries. | Stops the run without using an attempt. |
-| `ComfyJobError` | A job is rejected, fails, times out or yields no output. | Counts as a failed attempt. |
+| `ComfyJobError` / `ComfyTimeoutError` | A job is rejected, fails, times out (`ComfyTimeoutError`) or yields no output. | Counts as a failed attempt (transient timeouts do not trip deterministic-failure streaks). |
+| `ComfyCancelledError` | Cooperative cancellation (`cancel_event`) interrupted an active ComfyUI prompt. | Stops cleanly without burning an attempt budget. |
+| `ComfyResourceError` | Free GPU VRAM is below `comfy.min_free_vram_gb`. | Stops before queueing GPU work. |
 | `WorkflowBindingError` | A bindings file and its workflow disagree. | CLI error, shown by `mvd validate`. |
-| `LLMError` / `LLMUnavailableError` | The API call fails or the reply is invalid twice. | Planning fails. Vision checks fail as `vision unverified` after transient retries (and disable after 3 consecutive non-transient unavailable errors). A prompt rewrite falls back to the fix hints. |
+| `LLMError` / `LLMUnavailableError` / `LLMQuotaError` / `ImagesNotSupportedError` | The API call fails, quota/billing is exhausted (`LLMQuotaError`, fast-fail), or the model rejects images (`ImagesNotSupportedError`). | Planning fails. Text-only models disable vision checks with a warning. Vision checks fail as `vision unverified` after transient retries (and disable after 3 consecutive non-transient unavailable errors). A prompt rewrite falls back deterministically. |
 | `DependencyMissing` | An optional library is not installed. | The check is skipped, or the run stops if `qc.on_missing_dependency` is `fail`. |
-| `BudgetExceeded` | The run reached `retry.max_generations_per_run`. | Clean stop with a message. |
+| `BudgetExceeded` | The run reached `retry.max_generations_per_run`, `max_gpu_seconds_per_run`, or `max_wall_seconds_per_run`. | Clean stop (letting already-budgeted in-flight renders finish and save). |
 | `ProjectLocked` | `.run.lock` is held by an active process (or another host). | CLI error. Stale locks from dead local PIDs are removed automatically. |
+| `UnknownIdError` | A lookup referenced a missing shot, character, set, or prop id (`KeyError` subclass; does not derive from `MVDError`). | Raised at API/model lookup boundaries. |
 
 Logging uses the standard `logging` module under the `mvdirector` logger at `INFO`, with `DEBUG` available through `-v`. `httpx` logging is held at `WARNING`. Concurrency is a single-writer model: one generation run, or one decision command, writes the manifest at a time, and every write is atomic.
 
@@ -818,14 +829,10 @@ Logging uses the standard `logging` module under the `mvdirector` logger at `INF
 The package requires Python 3.11 or later. On a Mac with Homebrew, use a virtual environment and pin the interpreter with `pyenv`. Do not install packages into Homebrew's Python with `--break-system-packages`.
 
 ```bash
-brew install ffmpeg  
-brew link ffmpeg             # only if brew reports it is not linked  
-pyenv local 3.12.8  
-python -m venv .venv && source .venv/bin/activate  
-pip install -e ".[dev,ui,align]"  
-pip install -e ".[qc]"       # may need: xcode-select --install  
-export ANTHROPIC_API_KEY=...  
-export COMFY_URL=http://127.0.0.1:8188  # or your remote ComfyUI HTTPS URL
+brew install ffmpeg
+python3 -m venv .venv && source .venv/bin/activate
+pip install -c constraints.txt -e ".[dev,qc,align,ui,anthropic]"
+export COMFY_URL=http://127.0.0.1:8188  # local, LAN, or remote ComfyUI HTTPS URL
 ```
 
 Python 3.12 is a safer choice than the newest release, because MediaPipe and InsightFace often lack builds for it.
@@ -833,13 +840,19 @@ Python 3.12 is a safer choice than the newest release, because MediaPipe and Ins
 ## **Checks**
 
 ```bash
-pytest                        # about 40 seconds; needs ffmpeg  
-ruff check . && ruff format --check .  
-mypy  
-mvd schema schemas            # after any change to models.py
+pytest -n 4 --dist worksteal                       # full test suite (needs ffmpeg; zero GPU/keys)
+ruff check . && ruff format --check .
+mypy
+python scripts/check_oss_model_agnostic.py
+python scripts/check_prompt_writers.py
+python scripts/verify_prompt_candidate.py
+python scripts/count_prompt_regexes.py --max-total 327
+mvd schema schemas                                 # after any change to models.py or timeline.py
 ```
 
 ## **Test suite**
+
+The repository contains 200+ test modules under `tests/` covering every subsystem and regression suite. Key starting-point modules:
 
 | File | Covers |
 | :---- | :---- |
@@ -874,7 +887,7 @@ mvd schema schemas            # after any change to models.py
 
 * **Calibrate QC thresholds per model.** While the full pipeline has been tested end-to-end both locally and with remote ComfyUI, default QC thresholds are starting values and vary across image/video models and vision LLMs. Calibrate on 20–30 labeled clips with `mvd calibrate`, and note that the default advisory MediaPipe lip-sync measure is a filter for obvious failures and is weaker on fast, mumbled, or heavily processed vocals.
 
-* **Bar phase and shot length.** Bars assume the first beat is a downbeat. With `video.dynamic_pacing: false`, shots are a fixed number of bars; with `video.dynamic_pacing: true`, shot length scales with bar intensity and snaps to section labels, but cuts still land on bar lines rather than mid-bar lyric phrases. If cuts feel a beat off, edit `bars` in `analysis.json` and run `mvd plan --overwrite`.
+* **Bar phase and shot length.** `mvd analyze` runs Viterbi Beat 1 tracking (`audio/downbeats.py`, auto-detecting 3/4 vs. 4/4 meter and falling back to the first detected beat when `downbeat_confidence < 0.05`), and `video.cut_mode: scored` switches automatically to off-grid phrase-following on rubato/beatless passages (`beat_pulse == 0.0`). Under the default `video.cut_mode: bars` with `video.dynamic_pacing: false`, single-character songs use fixed bar lengths; enable `video.cut_mode: scored`, `video.cut_mode: phrases`, or `video.dynamic_pacing: true` for phrase/intensity-aware cuts. On sparse or heavily syncopated tracks where bar lines still feel shifted, edit `bars` in `analysis.json` (or set `music.bpm` / `video.beats_per_bar`) and re-run `mvd plan --overwrite`.
 
 * **Sheet panels are cut by position.** The image model is asked for four equal panels and `split_sheet` cuts the image into equal parts. Inspect `assets/reference/<state>/` after locking.
 

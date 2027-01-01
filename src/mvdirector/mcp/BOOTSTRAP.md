@@ -83,12 +83,17 @@ Every workflow in `project.yaml` under `comfy.workflows` points to a `.bindings.
      - `context_video` (trailing context clip for `CONTINUE` chains)
      - `grade_ref_image` (color grade anchor image)
      - `set_image`, `set_spot_image` (wide room plate + close-up spot plate)
-     - `mask_image` (binary white-on-black mask for `mvd repair-still --mask`)
+     - `lighting_anchor_image` (same-section lighting/environment anchor when `planning.section_continuity_lock: true`)
+     - `mask_image`, `markup_image` (binary mask / annotated reference for `mvd repair-still` and `mvd plates edit`)
      - `motion_speed` (normalized motion pacing scalar)
    - **Shot-class workflow routing in `project.yaml` under `comfy.workflows`:**
+     - `lipsync_duet` / `lipsync_rescue` — dedicated two-speaker duet and severe lip-sync retry fallback workflows (fall back to `lipsync`)
      - `hero_video` — high-quality model for hero/opening/close-up shots (falls back to `lipsync` / `i2v`)
      - `broll_video` — fast or specialized model for non-singer B-roll shots (falls back to `i2v`)
      - `draft_video` — fast distilled model used when `--draft` is active
+     - `motion_transfer` / `flf2v` / `dance` — optional driving-video, first/last-frame, and choreography video workflows (fall back to `i2v`)
+     - `r2v` — multi-reference section storyboard montage workflow (`mvd draft-grid --mode r2v`)
+     - `upscale` — optional post-review video super-resolution workflow (`mvd upscale`)
      - `plates_image` — dedicated architecture/environment model for `mvd plates` (falls back to `t2i`)
      - `skin_fix` — optional post-still skin-texture restoration pass (when `skin_fix.enabled: true`)
    - **Never put raw secrets in `.api.json` or `.bindings.json`:** use `${COMFY_*}` or `${MVD_*}` env placeholders in `defaults` or `project.yaml`.

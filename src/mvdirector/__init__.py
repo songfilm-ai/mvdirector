@@ -4,7 +4,7 @@
 
 """mvdirector: plan, generate, quality-check and assemble lip-synced music videos.
 
-Public API (semver applies; while the version is 0.x, minor releases may change it):
+Public API (semver applies; breaking changes require a major release):
 
 - `mvdirector.api`: one function per pipeline stage.
 - `Project`, `StateStore`, `AssetStorage`, `ComfyEndpointProvider`: the extension points.

@@ -37,7 +37,7 @@ flowchart TB
         Comfy["ComfyEndpointProvider -> ComfyClient + WorkflowTemplate + ComfyRenderCache"]
         LLM["LLMClient (Ollama / Anthropic / Gemini / OpenAI / OpenAI-Compatible)"]
         Media["media.py (ffmpeg / ffprobe wrappers)"]
-        Plugins["plugins.py (qc_checks, audio_conditioners, pacing, clip_selectors)"]
+        Plugins["plugins.py (qc_checks, qc_tiebreakers, audio_conditioners, pacing, clip_selectors, post_assemble)"]
     end
 
     subgraph Foundation["Foundation Layer"]
@@ -153,7 +153,7 @@ flowchart TD
 - **Pipelined GPU/QC, cooperative cancel & dynamic DAG parallelism:** When `comfy.max_concurrency > 1` (default `2`, `-j N`), `ShotRunner` separates GPU dispatch (`mvd-gpu` pool up to `max_concurrency`) from quality checking (`mvd-qc` pool) so GPU workers release client leases immediately after download and start the next ready shot while SyncNet, MediaPipe, and Vision QC run concurrently (with fine-grained native locks). `CONTINUE` chains unlock dynamically via a DAG ready-queue as soon as their immediate predecessor completes (only `REFRAME` chains split waves in multi-kind runs), while retries, `skin_fix`, and cutaway rescues re-queue at high priority. `RunBudget` enforces generation count, optional GPU seconds (`max_gpu_seconds_per_run`), and optional wall-clock limits (`max_wall_seconds_per_run`); `ShotRunner` separates `_abort_event` (stop new dispatches) from `_inflight_cancel_event` (interrupt active `ComfyClient.run()` jobs) so `BudgetExceeded` lets already-budgeted in-flight renders finish and persist cleanly while caller cancellation interrupts immediately.
 - **Quality gates (`qc/`):**
   - `ImageQC` checks dimensions, sharpness, MediaPipe/InsightFace face presence & framing (using `effective_shot_framing`; bypassing frontal face checks on silhouettes, hands-only inserts, overhead wide shots, stylized/non-human faces verified via a cached locked-reference probe, and 0-face distant/obscured `PERFORMANCE` shots; softening borderline `10.5%–14%` `WIDE` framing when Vision QC confirms), `no_people` on b-roll, identity, and observe-first `VisionJudge` (`observed_summary`, `defect_scope` localized vs. structural, batched face identity checks, `judge_reference_sheet` cross-panel sheet audits, `vision_spec`, `vision_artifacts`, `vision_character`, optional two-pass `vision_blind_observer`, with static `PROJECT BIBLE & RULES` hoisted first for cross-shot prompt caching).
-  - `VideoQC` checks dimensions, duration, temporal stability (static/jump-cut/flicker, relaxed for `allow_cuts`), face presence, advisory lip-sync (`MediaPipeMouthTracker` or `StableSyncNetScorer`, with target-face attribution metrics and a closed-mouth score cap for the scored face, skipped when the router renders a shot without vocal conditioning due to `MOUTH_HIDDEN_VIDEO_ROLES` or rear-view/silhouette prompts), identity, `join_continuity`, `beat_motion`, `color_drift`, `color_exposure_drift` (crush-to-black including low-key collapse, blowout, and color-cast pops, waived per direction by lighting-change phrasing or both directions for moving light fixtures in the motion prompt), plugin checks, and sampled-frame `VisionJudge` (skipping leading `Attempt.preroll_seconds`, emitting `frame1_defect`, exempting Frame-1 inherited static traits (including an approved still's starting mouth posture on non-singing clips), choreography, and intentional strobe lighting while flagging mid-clip zoom drift and spontaneous surface glow; with `qc.skip_vision_on_hard_fail: true` by default, fast deterministic checks run first and short-circuit `VisionJudge` on hard failures).
+  - `VideoQC` checks dimensions, duration, temporal stability (static/jump-cut/flicker, relaxed for `allow_cuts`), face presence, advisory lip-sync (`MediaPipeMouthTracker` or `StableSyncNetScorer`, with target-face attribution metrics and a closed-mouth score cap for the scored face, skipped when the router renders a shot without vocal conditioning due to `MOUTH_HIDDEN_VIDEO_ROLES` or rear-view/silhouette prompts), identity, `join_continuity`, `beat_motion`, `color_exposure_drift` (crush-to-black including low-key collapse, blowout, and color-cast pops, waived per direction by lighting-change phrasing or both directions for moving light fixtures in the motion prompt), plugin checks, and sampled-frame `VisionJudge` (skipping leading `Attempt.preroll_seconds`, emitting `frame1_defect`, exempting Frame-1 inherited static traits (including an approved still's starting mouth posture on non-singing clips), choreography, and intentional strobe lighting while flagging mid-clip zoom drift and spontaneous surface glow; with `qc.skip_vision_on_hard_fail: true` by default, fast deterministic checks run first and short-circuit `VisionJudge` on hard failures).
   - Vision QC failure handling (`qc/common.py`): `VisionJudge` grades against the active still/motion prompt overrides plus the shot's `camera_angle` and `look_direction`. Transient `429`/`502`/`503`/`504`/timeout errors are retried with jittered backoff and never trip the judge's unavailability breaker. When the judge still cannot verify an asset, `vision_spec` hard-fails as `vision unverified: ...` (`metrics.vision_unverified`) instead of being skipped, and the retry policy never repairs, rewrites or escalates on it. Once the judge is off for the run, `ShotRunner` sends such assets to review with `exhausted_reason: vision_unverified` instead of regenerating them.
   - Direction adherence (`qc/vision.py`): the judge also returns up to four `direction_beats` (`camera_move` on video only, `primary_action`, `gaze_or_pose`, `mouth_state`, `prop_or_framing`), each `matched` / `partial` / `missed` / `reversed`. `evaluate_direction_beats` caps `vision_spec` below its hard minimum on any `missed` or `reversed` beat and adds `beats_checked` / `beats_missed` / `beats_reversed` metrics.
   - Remote local QC (`qc/remote.py`): a host can bind a `RemoteLocalQCExecutor` with `use_remote_local_qc()` before `build_quality_gates`, which then skips loading face and lip-sync models in-process. `ImageQC`/`VideoQC` send each asset's deterministic checks, plus the live `qc_config`/`video_config`, to the executor, and still run Vision QC and retries locally. An executor that returns `None` triggers a one-time lazy load of the local backends, so the asset is graded in-process with the same checks.
@@ -181,7 +181,7 @@ flowchart TD
   - `mvd bench lint-prompts` — run the zero-GPU static prompt linter on a project manifest or across the 15-song canary corpus (`bench/canary_corpus.py`)
   - `mvd bench snapshot-prompts` — capture deterministic compiled prompt snapshots across the canary corpus (`bench/prompt_snapshots.py`)
   - `mvd bench eval-gate` & `scripts/verify_prompt_candidate.py` — multi-seed canary ship gate comparing candidate prompt changes against per-genre baseline noise bands (`bench/baselines/v2_0_noise_bands.json`) before merge
-- **Entry-Point Plugins (`plugins.py`):** Four allowlisted Python entry-point groups (`mvdirector.qc_checks`, `mvdirector.audio_conditioners`, `mvdirector.pacing`, `mvdirector.clip_selectors`) let external packages extend QC, vocal conditioning, cut pacing, and clip in-point selection without modifying core code.
+- **Entry-Point Plugins (`plugins.py`):** Six allowlisted Python entry-point groups (`mvdirector.qc_checks`, `mvdirector.qc_tiebreakers`, `mvdirector.audio_conditioners`, `mvdirector.pacing`, `mvdirector.clip_selectors`, `mvdirector.post_assemble`) let external packages extend QC, pre-escalation lip-sync tie-breaking, vocal conditioning, cut pacing, clip in-point selection, and post-assembly finishing without modifying core code.
 
 ---
 
@@ -206,6 +206,8 @@ src/mvdirector/
   report.py           per-check tallies and rejection-aware attempt statistics (`mvd qc-report`)
   cleanup.py          superseded and orphaned asset cleanup with --retention-days (`mvd clean`)
   calibrate.py        QC threshold suggestions from review labels (`mvd calibrate`)
+  captions.py         non-burned `.srt`/`.vtt` lyric captions and single-song YouTube `.chapters.txt`
+  shot_edit.py        model-agnostic `merge_or_delete_shot` timeline primitive
   assemble.py         standard-mode FFmpeg frame-exact conform, intercut, grade, and mux
   mix_assemble.py     long-form mix circular loop synthesis, HUD cards, and chapter segment cache
   timeline.py         declarative timeline.json built from the resolved edit plan (source_video
@@ -213,22 +215,26 @@ src/mvdirector/
   post.py             post-assembly hook runner (`mvd post`, `mvdirector.post_assemble` entry points)
   framing_post.py     built-in framing-device hooks: clock/countdown/counter badges and device
                       transitions (`framing_overlays`, `device_transitions`)
-  audio/              analysis.py (beats, vocals, diarization, key/Camelot), genre.py (song genre
-                      resolution), cut_features.py, blind_gut.py, stem_autopsy.py, cues.py,
-                      lyrics.py, alignment_qa.py, broadcast_qa.py, foley.py, stems.py (Demucs),
-                      stem_pack.py, prepare.py (`mvd prepare`), tracklist.py, mix_analysis.py
+  compat/             legacy.py (backward-compatibility shims for deprecated pre-2.0 keys/presets)
+  audio/              analysis.py (beats, vocals, diarization, key/Camelot), downbeats.py (Viterbi
+                      Beat 1 / meter tracking), harmony.py (key & harmonic-change analysis),
+                      genre.py (song genre resolution), cut_features.py, blind_gut.py,
+                      stem_autopsy.py, cues.py, lyrics.py, alignment_qa.py, broadcast_qa.py,
+                      foley.py, stems.py (Demucs), stem_pack.py, prepare.py (`mvd prepare`),
+                      tracklist.py, mix_analysis.py
   planning/           segmenter.py (timing, dynamic pacing, sections), scored_cutter.py (scored
                       DP cutting, genre profiles, L/J cuts), planner.py (Visual Bible & shot
                       direction), mix_planner.py, prompts.py (v2.0 prompt facade & de-biased system
                       prompts), resolver.py (Stage 2 Tier 0/1 intent resolver & RuleProposal gate),
-                      renderer.py (Stage 3 deterministic dialect-driven renderer), prompt_lint.py
-                      (zero-GPU static linter), prompt_repair.py (Pass A/B self-healing loop),
-                      prompt_audit.py (LLM-as-parser contradiction backstop), glitch_guard.py,
-                      prompt_intent.py, telemetry.py (privacy-safe PromptQualityEvent sink),
-                      coverage.py (multi-take coverage), wardrobe.py (regex-free state-bound
-                      accessories & transition negatives), section_lock.py (section set/lighting/
-                      screen-side/weather continuity lock), prop_continuity.py (hero-prop state
-                      progression), age.py, brief.py, previz.py (3D camera)
+                      renderer.py (Stage 3 deterministic dialect-driven renderer), compiled.py
+                      (`CompiledAttempt` single source of truth & prompt_outcomes.jsonl log),
+                      prompt_lint.py (zero-GPU static linter), prompt_repair.py (Pass A/B
+                      self-healing loop), prompt_audit.py (LLM-as-parser contradiction backstop),
+                      glitch_guard.py, prompt_intent.py, telemetry.py (privacy-safe
+                      PromptQualityEvent sink), coverage.py (multi-take coverage), wardrobe.py
+                      (regex-free state-bound accessories & transition negatives), section_lock.py
+                      (section set/lighting/screen-side/weather continuity lock), prop_continuity.py
+                      (hero-prop state progression), age.py, brief.py, previz.py (3D camera)
   comfy/              workflow.py (templates, bindings, UI-to-API converter, optional-node & switch
                       pruning), profiles.py (declarative workflow profile & PromptDialectSpec),
                       router.py (capability-based ProfileRouter & ProfileFilterHook), client.py
@@ -241,7 +247,9 @@ src/mvdirector/
                       preflight.py (asset checks + structured lint_reference_coverage),
                       cutout.py (BackgroundRemovalHook, neutral-grey cutouts bound to source digest)
   qc/                 scoring.py, common.py, image.py, video.py, continuity.py, color_drift.py,
-                      lipsync.py, syncnet.py (LatentSync StableSyncNet + MediaPipe), faces.py,
+                      dedup.py (128-bit dHash advisory duplicate-clip guard), lipsync.py,
+                      syncnet.py (LatentSync StableSyncNet + MediaPipe), tiebreaker.py
+                      (`PreEscalationTieBreaker` lip-sync tie-breaker hook), faces.py,
                       vision.py (VisionJudge + prompts), hands.py (tiled MediaPipe hand crops
                       for the hand-anatomy gate), cross_shot.py (contact-sheet scale continuity),
                       remote.py (RemoteLocalQCExecutor), mouth_composite.py (opt-in feathered
@@ -249,12 +257,13 @@ src/mvdirector/
   llm/                base.py (LLMClient protocol, ChatBackend loop, circuit breaker), http.py
                       (shared HTTP/retry/SSE), anthropic_backend.py, gemini_backend.py,
                       openai_backend.py, ollama_backend.py, factory.py (build_llm), check.py
-  mcp/                zero-dependency MCP server (stdio + Streamable HTTP), jobs.py (async jobs),
-                      tools.py, SKILL.md (`mvdirector://skill`), BOOTSTRAP.md (`mvdirector://bootstrap`)
+  mcp/                server.py (zero-dependency MCP server: stdio + Streamable HTTP), jobs.py
+                      (async jobs), tools.py, SKILL.md (`mvdirector://skill`), BOOTSTRAP.md
+                      (`mvdirector://bootstrap`)
   review/             policy.py (light/strict queue and decisions), app.py (Streamlit UI)
   bench/              config.py, dataset.py, planning.py, vision_qc.py, lipsync.py, blind_viewer.py,
                       canary_corpus.py, prompt_lint.py, prompt_snapshots.py, telemetry.py,
-                      baselines/ (v1 prompt baseline & v2.0 per-genre noise bands)
+                      baselines/ (v1 prompt baseline, v2.0 per-genre noise bands, v2.3 compiler baseline)
   templates/          starter project.yaml, inputs/, and workflows/*.bindings.json copied by `mvd init`
 ```
 

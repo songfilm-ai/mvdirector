@@ -34,25 +34,30 @@ Each workflow needs two files:
 
 | Name | Used for | Parameters the pipeline sends |
 |---|---|---|
-| `t2i` | Base reference sheet, set plate candidates, b-roll stills | `positive_prompt`, `negative_prompt`, `seed`, `width`, `height` |
-| `still` | Singer stills, and reference sheets for later costumes | the above plus `reference_image` (omit `reference_image` for text-to-image-only workflows) |
-| `lipsync` | Lip-sync clips | `positive_prompt`, `negative_prompt`, `lyrics`, `seed`, `image`, `audio`, `audio_video`, `reference_video`, `previz_video`, optional R2V refs (`reference_image`, `reference_face`, `reference_profile`, `reference_three_quarter`, `reference_image_2`, …, `set_image`, `prop_image`), optional `draft_grid_image`, `width`, `height`, `num_frames`, `duration`, `fps` |
+| `t2i` | Base reference sheet, set plate candidates, hero prop candidates, b-roll stills | `positive_prompt`, `negative_prompt`, `seed`, `width`, `height` |
+| `still` | Singer stills, derived costume/character sheets, derived/embedded/edited set plates, in-place still repairs | the above plus `reference_image` (omit `reference_image` for text-to-image-only workflows; optional refs in table below) |
+| `plates_image` (optional) | Dedicated architecture/environment model for `mvd plates generate`; falls back to `t2i` | as `t2i` |
+| `skin_fix` (optional) | Post-still skin-texture restoration pass (`skin_fix.enabled: true`) | `image`, `positive_prompt`, `negative_prompt`, `seed`, `width`, `height`, optional `lora_strength` (framing-scaled strength) |
+| `lipsync` | Lip-sync clips | `positive_prompt`, `negative_prompt`, `lyrics`, `seed`, `image`, `audio`, `audio_video`, `reference_video`, `previz_video`, optional R2V refs (`reference_image`, `reference_face`, `reference_profile`, `reference_three_quarter`, `reference_image_2`, …, `set_image`, `set_spot_image`, `grade_ref_image`, `prop_image`), optional `draft_grid_image`, `width`, `height`, `num_frames`, `duration`, `fps` |
 | `lipsync_duet` (optional) | Simultaneous two-singer lip-sync clips; falls back to `lipsync` | as `lipsync`, plus `audio_2`, face-guided `mask_1`/`mask_2`, `speaker_mode`, and mod-16 `latent_width`/`latent_height` |
 | `lipsync_rescue` (optional) | Retry fallback after a severe lip-sync failure; falls back to `lipsync` | as `lipsync` |
 | `i2v` | All other clips | as `lipsync`, without `audio` / `audio_video` (unless listed in `required`) |
+| `hero_video` (optional) | Higher-quality video workflow for hero/opening/close-up shots; falls back to `lipsync` / `i2v` | as `lipsync` / `i2v` |
+| `broll_video` (optional) | Fast or specialized workflow for non-singer B-roll shots; falls back to `i2v` | as `i2v` |
+| `draft_video` (optional) | Fast distilled video workflow used with `--draft`; falls back to `lipsync` / `i2v` | as `lipsync` / `i2v` |
 | `motion_transfer` (optional) | Shots with `driving_video` motion transfer; falls back to `i2v` | as `i2v`, plus `driving_video` (automatically tempo-retimed/beat-aligned), `lock_mouth`, `detect_face` |
 | `flf2v` (optional) | Non-lipsync first/last-frame shots (`end_frame_path`, opt-in `video.auto_generate_end_frames`, or non-singer `camera_path_zoom`); falls back to `i2v` | as `i2v`, plus `end_image` |
 | `dance` (optional) | Non-lipsync `VideoRole.DANCE_SEQUENCE` choreography shots; falls back to `i2v` | as `i2v` (guarded so prompt-only shots never route to workflows requiring `driving_video` or `end_image`) |
 | `r2v` (optional) | One montage clip per section storyboard (`mvd draft-grid --mode r2v`); falls back to `lipsync`, then `i2v` | as `lipsync`, plus `draft_grid_image` (the section's contact sheet) |
 | `upscale` (optional) | Selective post-review clip upscaling (`mvd upscale`) | `video`, `width`, `height`, `scale_multiplier`, `fps`, `seed`, `positive_prompt`, `negative_prompt`, optional `audio`, optional `image` |
 
-## Neutral starters and deprecated examples
+## Neutral starters and legacy examples
 
 `t2i.bindings.json`, `still.bindings.json`, `lipsync.bindings.json` and `i2v.bindings.json` are
 model-neutral starters: copy one, export your own graph under the matching `.api.json` name, and
 describe the workflow's limits in its `profile` block. The other `*.bindings.json` files in this
-folder are model-specific examples kept only for compatibility with projects created by
-mvdirector 1.2 and earlier; they are deprecated and will no longer be scaffolded in 2.0.
+folder are legacy model-specific examples kept for backward compatibility with existing projects;
+new projects should prefer the model-neutral starters and declarative `profile` metadata.
 
 ## Describing a workflow's limits (`profile`)
 
@@ -99,6 +104,9 @@ Rules:
   bound to it is removed. Connect each one to an optional input of the model node.
 - Extra parameters from `retry.adjust_params` in `project.yaml` (such as `steps`) are sent
   on later attempts and need a binding to have any effect.
+- Optional top-level binding metadata includes `job_timeout` (per-workflow poll timeout in seconds
+  overriding `comfy.job_timeout`), `slot_priority` (`"lead_first"` default or `"set_first"` for
+  canvas-first editors placing `set_image` in slot 1), `min_chain_steps`, and `single_pass_chain`.
 - `image`, `reference_image` and `audio` receive the name of a file the pipeline has
   uploaded to ComfyUI's input folder, in the form `LoadImage` / `LoadAudio` nodes expect.
 
@@ -119,9 +127,10 @@ nodes:
 ## Reference sheets and set plates
 
 Reference sheets are wide images (2048x896 for `row`, 1536x1536 for `grid`, or 1536x1024 for
-`columns`, configured under `reference:` in `project.yaml`), so `t2i` and `still` must bind
-`width` and `height` or the sheets come out at the wrong size. Use `reference.background: grey`
-for flat neutral-gray lighting when bright/neon costumes clip on pure white.
+`columns` and `headless_3panel`, configured under `reference:` in `project.yaml`), so `t2i` and
+`still` must bind `width` and `height` or the sheets come out at the wrong size. Use
+`reference.background: grey` for flat neutral-gray lighting when bright/neon costumes clip on pure
+white.
 
 You can also render and lock a silent 4-panel turnaround reference video per wardrobe state
 (`mvd reference video`, `mvd reference lock-video <mp4>`). When `lipsync` or `i2v` binds
@@ -136,10 +145,15 @@ does not receive it:
 | `reference_profile` | Profile panel of the shot's sheet | Your edit model takes several input images |
 | `reference_three_quarter` | Three-quarter panel | Same |
 | `reference_face` | Face detail panel | Same |
-| `reference_image_2` | Second character's front panel on two-shots | Your edit model supports two subject images |
-| `set_image` | The set's locked plate | You want the still placed in an approved location |
+| `reference_image_2`..`reference_image_7` | Additional visible characters' front panels on multi-character/band shots (and solo `face` panel in `reference_image_2` when `reference_face` is unbound) | Your edit model supports multiple subject images |
+| `set_image` | The set's locked wide plate (or matched turnaround angle panel) | You want the still placed in an approved location |
+| `set_spot_image` | Close-up spot plate from `mvd plates generate --dual` | Your workflow accepts a close-up spot plate alongside `set_image` |
+| `lighting_anchor_image` | Nearest earlier passed/approved still from the same contiguous section & setting (`planning.section_continuity_lock: true`) | Your workflow accepts an environment/lighting reference |
+| `grade_ref_image` | Color-grade reference anchor | Your workflow supports a separate look/grade image |
 | `prop_image` | Primary hero prop sheet for the shot (`prop_image_2` for a second) | Shots feature recurring hero props (`mvd props`) |
 | `sketch_image` | The shot's rough framing sketch (`mvd sketch attach`) | Your model takes a layout/control image; otherwise the sketch uses a free `reference_image_N` slot |
+| `mask_image` | Binary white-on-black mask (`mvd repair-still --mask`, `mvd plates edit --mask`) | Your edit workflow supports masked region editing |
+| `markup_image` | Annotated reference image (`mvd repair-still --markup`, `mvd plates edit --markup`) | Your edit workflow accepts a separate markup guide |
 
 A reference image a shot does not have (for example `prop_image` on a shot without props,
 `reference_image_2` on a solo shot, or `set_image` when running with `--skip-preflight`) is not
@@ -158,8 +172,8 @@ describing sets in text only. Binding `prop_image` similarly requires locked pro
 
 When a plate is supplied, the still prompt says "the first reference image shows the singer, the
 second shows the location" (or `@image1` / `@image2` when `comfy.reference_notation: tags` is set
-in `project.yaml` for workflows that address inputs by tag). If your edit model refers to input
-images differently, change `PLATE_NOTE` in `planning/prompts.py`.
+in `project.yaml` for workflows that address inputs by tag). Prompt composition is handled by
+`planning/renderer.py` (with `PLATE_NOTE` defined in `planning/prompts.py`).
 
 `mvd plates edit` (in-place plate edits) also runs through `still`: the locked plate or turnaround
 panel goes to `reference_image` (or `set_image`). Bind `mask_image` to restrict the edit to a
