@@ -170,7 +170,7 @@ derive a variant plate by editing an existing locked plate. Leave `set_image` un
 describing sets in text only. Binding `prop_image` similarly requires locked prop sheets
 (`mvd props generate`, `mvd props lock`) for shots that list props.
 
-When a plate is supplied, `planning/renderer.py` writes an index-synchronized reference legend matched to the workflow's `profile.prompt_dialect.reference_notation` (or `comfy.reference_notation` in `project.yaml`): `"Picture 1 defines ...; Picture 2 defines ..."` (default `prose`), `"The first attached reference image shows ..."` (`ordinal`), or `"@image1 shows ...; @image2 shows ..."` (`tags`).
+When a plate is supplied, `planning/renderer.py` writes an index-synchronized reference legend matched to the workflow's `profile.prompt_dialect.reference_notation` (or `comfy.reference_notation` in `project.yaml`): `"Picture 1 defines ...; Picture 2 defines ..."` on stills (`"The first attached reference image shows ..."` on motion prompts) under default `prose`, or `"@image1 shows ...; @image2 shows ..."` under `tags`.
 
 `mvd plates edit` (in-place plate edits) also runs through `still`: the locked plate or turnaround
 panel goes to `reference_image` (or `set_image`). Bind `mask_image` to restrict the edit to a

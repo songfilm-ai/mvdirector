@@ -283,3 +283,17 @@ def test_local_quickstart_cloud_setup_examples_pass_llm_provider() -> None:
     )
     assert cloud_non_interactive is not None, "Expected Cloud Mode --non-interactive example"
     assert "--llm-provider" in cloud_non_interactive.group(1)
+
+
+def test_qc_and_workflow_docs_avoid_nonexistent_config_keys() -> None:
+    cfg = ProjectConfig()
+    assert hasattr(cfg.qc.video, "motion_jitter_enabled")
+    assert not hasattr(cfg.qc.video, "motion_jitter_hard")
+    pipeline_doc = (ROOT / "docs/pipeline-and-qc.md").read_text(encoding="utf-8")
+    assert "motion_jitter_hard" not in pipeline_doc
+    assert "qc.video.motion_jitter_enabled" in pipeline_doc
+
+    template_readme = (ROOT / "src/mvdirector/templates/workflows/README.md").read_text(
+        encoding="utf-8"
+    )
+    assert "(`ordinal`)" not in template_readme

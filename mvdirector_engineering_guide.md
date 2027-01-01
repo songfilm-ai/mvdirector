@@ -702,7 +702,7 @@ Sampling is a hash and not a random draw, so the queue is stable between runs. `
 | :---- | :---- | :---- | :---- |
 | Approve | `mvd approve s004` | Approve | Records `approved`. The shot is ready for assembly. |
 | Accept a still that failed QC | `mvd approve s004 --still` | Use this still | An exhausted still becomes `passed` with `accepted_by_reviewer`, so its video can be generated. |
-| Redo the video | `mvd reject s004 -n "note"` | Redo video | The video returns to `pending` with `attempts_allowed` raised by `attempts` (default `retry.interactive_redo_attempts`, plus opening bonus when applicable), and the note becomes the direction for the next attempt (`--remember` also saves it to `manifest.visual_bible.learned_rules`). |
+| Redo the video | `mvd reject s004 -n "note"` | Redo video | The video returns to `pending` with `attempts_allowed` raised by the video budget (`retry.max_video_attempts` plus opening bonus when applicable, or an explicit library `attempts=` cap such as `retry.interactive_redo_attempts`), and the note becomes the direction for the next attempt (`--remember` also saves it to `manifest.visual_bible.learned_rules`). |
 | Redo the still and video | `mvd reject s004 -n "note" --target still` | Redo still \+ video | Both assets return to `pending`. The note goes on the still. |
 
 Rejecting a shot also adds its shot type to `escalated_types`, so every other shot of that type is queued from then on. Attempt history is kept, so the audit trail survives a rejection. A shot is ready for assembly when it has a selected video and either needs no review or has been approved. Decisions use `project.edit_manifest()` (acquiring `.run.lock`), and the UI is read-only while a run is writing.
@@ -729,7 +729,7 @@ flowchart LR
 
 4. Concatenate the clips (`-an`, stream copy when post-concat passes are off; single re-encode when global `color_grade`, `halation_strength`, `film_grain`, `paper_grain_strength`, `same_set_color_match`, or `color_drift_correction` is enabled; using relative filenames in `clips.txt` without `-safe 0`), run the advisory duplicate-clip guard (`qc/dedup.py`), then mux the original mix as AAC at 320 kbps with `-shortest -t <video_duration>`, `+faststart`, optional `sfx_path` ducking, and `audio_true_peak_guard` (-1.0 dBTP). Generated video audio is never used, and `mvd assemble` never modifies `manifest.json`. Optional flags emit `timeline.json` (`video.emit_timeline`, consumed by `mvd post`) and `.srt`/`.vtt`/`.chapters.txt` sidecars (`video.emit_captions`, `video.emit_chapters`). In `mode: mix`, `mix_assemble.py` builds circular loop segments per chapter cached under `assets/segments/`.
 
-The default output is `output/<title>.mp4`. A forced build adds a `_draft` suffix.
+The default output is `output/<title>.mp4`. A forced or `--draft` build adds a `_draft` suffix.
 
 # **Configuration reference**
 

@@ -262,7 +262,7 @@ A failed **hard** check rejects the attempt outright. Otherwise the attempt pass
 |---|---|---|
 | `dimensions`, `duration` | yes | Usable file, long enough for the shot plus its handle |
 | `temporal` | static or cut: yes | Frozen clips, abrupt scene changes (relaxed for `allow_cuts` montage shots), flicker (evaluated after skipping any leading `Attempt.preroll_seconds`) |
-| `motion_smoothness` | opt-in (`qc.video.motion_jitter_hard`) | Detects rhythmic micro-oscillation / motion jitter across sampled frames |
+| `motion_smoothness` | yes (when `qc.video.motion_jitter_enabled: true`, default) | Detects rhythmic micro-oscillation / motion jitter across sampled frames (waived via typed `ShotSpec.expected_oscillation` when `motion_matches_spec` and `still_matches_spec` are true; skipped on `DANCE_SEQUENCE` and `allow_cuts`) |
 | `color_exposure_drift` | yes (when enabled) | Flags mid-clip exposure collapse (crush-to-black), blowout, and color-cast pops; waived via typed `ShotSpec.lighting_change` when `motion_matches_spec` is true |
 | `mouth_leak` | yes (when enabled) | Flags unexpected rhythmic mouth articulation on non-singing shots (waived by typed `expected_open_mouth` when `motion_matches_spec` is true) |
 | `face_presence` | yes | Face tracked through the clip (lip-sync shots) |
