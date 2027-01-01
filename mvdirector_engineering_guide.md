@@ -587,7 +587,7 @@ flowchart LR
 | `face_present` | Yes | At least one face is found (singer shots). | No face analyzer, silhouette/overhead/hands-only insert, stylized non-human ref, or distant/obscured performance shot. |
 | `face_framing` | Lip-sync or oversized: Yes | Face height within `[min_face_fraction, max_face_fraction]` for the framing (min: close-up 30%, medium close 18%, medium 9%, wide 3%; max: 90%, 45%, 25%, 10%). | No face analyzer (or skipped with `face_present`). |
 | `no_people` | Yes | Rejects unexpected faces (`>= broll_max_face_fraction`, default 4%) in uninhabited `broll` cutaways. | Non-broll shot or no face analyzer. |
-| `identity` | Yes | Cosine similarity of the face embedding to the shot's reference sheet (`qc.face_backend: insightface` only). Hard below 0.30, full score at 0.55. | Default `mediapipe` backend, no reference, or b-roll. |
+| `identity` | Yes | Face-embedding cosine similarity to the reference sheet (`qc.face_backend: insightface`: hard `< 0.30`, full at `0.55`) or Vision LLM face-crop matching under default `mediapipe` when `qc.vision_identity: true` (hard `< 0.50`, full at `0.80`). | `mediapipe` with `vision_identity: false` or vision off, no reference/face, or b-roll. |
 | `lipsync_still_readiness` | Opt-in (`lipsync_still_readiness_hard`) | Deterministic mouth-openness (`<= 0.05`) and yaw (`<= 28 deg`) check before pre-onset silence (`>= 0.15 s`) on `lipsync` stills. | Non-lipsync shot, short pre-onset silence, or no landmarker. |
 | `hand_anatomy_crop` | Opt-in (`hand_crop_check` + `hand_crop_hard`) | Batched native-resolution hand-crop VLM anatomy trace on MediaPipe-detected hands (weight 0). | Disabled or no hand detected. |
 | `vision_spec` | Yes | Vision LLM (`vision_spec_hard_min`: `0.70`): framing, set, action, `direction_beats`, rules, and exclusions. API errors record hard `vision unverified` instead of `skipped`. | `qc.vision_enabled: false` or text-only model. |
@@ -601,10 +601,10 @@ flowchart LR
 | :---- | :---- | :---- | :---- |
 | `dimensions`, `duration` | Yes | Same size rule as stills. The clip must be at least head handle plus shot duration, minus 0.3 s. | Never. |
 | `temporal` | Static, cut, or jitter: Yes | Median frame difference below `0.0008` is static; peak above `0.25` is a cut (relaxed on `allow_cuts`); flicker from 95th percentile (`0.03` good, `0.12` bad); motion-jitter reversal/jerk checks. | Single-frame clip. |
-| `color_drift` / `mouth_leak` | Yes (when enabled) | Exposure/chroma collapse or pop across the clip (waived by typed `lighting_change`), and unexpected mouth motion on non-singing shots. | Disabled, waived, or no tracked face (`mouth_leak`). |
+| `color_exposure_drift` / `mouth_leak` | Yes (when enabled) | Exposure/chroma collapse or pop across the clip (waived by typed `lighting_change`), and unexpected mouth motion on non-singing shots. | Disabled, waived, or no tracked face (`mouth_leak`). |
 | `face_presence` | Yes | A face is tracked in at least 90 percent of frames. | Non-lip-sync shot, wide framing, no mouth tracker, or silent slice. |
 | `lipsync` | Advisory (`lipsync_blocking: false`) | MediaPipe mouth-vs-loudness correlation or `stable_syncnet` cosine similarity (scored `0.25` to `0.65`, advisory threshold `0.40`; `stable_syncnet` hard-fails below `lipsync_severe_hard_min: 0.35`). | Same as `face_presence`, mouth-hidden routing, or low active vocal ratio (`< 0.25`). |
-| `identity` | Yes | Median similarity to the reference sheet over frames sampled every 0.5 s (`insightface` only). Hard below `0.25`, full score at `0.50`. | Default `mediapipe` backend, no reference, or b-roll. |
+| `identity` | Yes | Median embedding similarity over frames sampled every 0.5 s (`insightface`: hard `< 0.25`, full at `0.50`), or Vision LLM face-crop matching over sampled frames under default `mediapipe` when `qc.vision_identity: true` (hard `< 0.50`, full at `0.80`). | `mediapipe` with `vision_identity: false` or vision off, no reference/face, or b-roll. |
 | `vision_*` | Yes (advisory for `vision_trademark`, `vision_mirror`, `vision_prop_drift`) | Vision LLM on 5 frames sampled after any leading `preroll_seconds` (`vision_spec_hard_min: 0.70`, `vision_hard_min: 0.70`, `vision_character_hard_min: 0.65`; `salvage_by_grade` rescues grade-only mismatches; `skip_vision_on_hard_fail: true` short-circuits after deterministic hard failures). | `qc.vision_enabled: false`, text-only model, or fast-failed deterministic hard check. |
 
 If a technical check (`dimensions` or `duration`) fails, only the technical results are returned, since every later measurement would be meaningless.
@@ -686,8 +686,8 @@ Set the mode with `review.mode` or override it for one command with `--review-mo
 | Reason | Applies when |
 | :---- | :---- |
 | `exhausted` | The still or the video used all its attempts. Both modes. |
-| `lipsync` | Advisory lip-sync check scored below threshold. Both modes. |
-| `fallback` | A lip-sync shot fell back to performance/b-roll after exhausting attempts. Both modes. |
+| `lipsync` | Advisory lip-sync check scored below threshold (Light mode), or an exhausted lip-sync take was kept with lip-sync as its only failure (Both modes, alongside `exhausted`). |
+| `fallback` | A lip-sync shot fell back to performance/b-roll after exhausting attempts. Light mode. |
 | `opening` | Shot starts within `planning.opening_seconds` (default `8.0 s`). Light mode. |
 | `retried` | The still or the video needed more than one attempt. Light mode, `review.include_retried`. |
 | `near_threshold` | The selected video's score is below `qc.pass_score` plus `review.near_threshold_margin` (0.05). Light mode. |
@@ -803,7 +803,7 @@ Configuration lives in `project.yaml` and is validated by pydantic models in `co
 
 # **Errors, logging and concurrency**
 
-Every error the code raises on purpose derives from `MVDError` (`errors.py`). The CLI prints these without a traceback and exits with code 1\. Anything else is a bug and shows a traceback.
+Every expected operational error derives from `MVDError` (`errors.py`); lookup misses raise `UnknownIdError` (a `KeyError` subclass rather than `MVDError` so `except KeyError` callers keep working). The CLI prints `MVDError` subclasses without a traceback and exits with code 1\. Anything else is a bug and shows a traceback.
 
 | Exception | Raised when | Handling |
 | :---- | :---- | :---- |
@@ -818,7 +818,7 @@ Every error the code raises on purpose derives from `MVDError` (`errors.py`). Th
 | `DependencyMissing` | An optional library is not installed. | The check is skipped, or the run stops if `qc.on_missing_dependency` is `fail`. |
 | `BudgetExceeded` | The run reached `retry.max_generations_per_run`, `max_gpu_seconds_per_run`, or `max_wall_seconds_per_run`. | Clean stop (letting already-budgeted in-flight renders finish and save). |
 | `ProjectLocked` | `.run.lock` is held by an active process (or another host). | CLI error. Stale locks from dead local PIDs are removed automatically. |
-| `UnknownIdError` | A lookup referenced a missing shot, character, set, or prop id (`KeyError` subclass). | Raised at API/model lookup boundaries. |
+| `UnknownIdError` | A lookup referenced a missing shot, character, set, or prop id (`KeyError` subclass; does not derive from `MVDError`). | Raised at API/model lookup boundaries. |
 
 Logging uses the standard `logging` module under the `mvdirector` logger at `INFO`, with `DEBUG` available through `-v`. `httpx` logging is held at `WARNING`. Concurrency is a single-writer model: one generation run, or one decision command, writes the manifest at a time, and every write is atomic.
 

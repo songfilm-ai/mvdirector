@@ -37,7 +37,7 @@ Each workflow needs two files:
 | `t2i` | Base reference sheet, set plate candidates, hero prop candidates, b-roll stills | `positive_prompt`, `negative_prompt`, `seed`, `width`, `height` |
 | `still` | Singer stills, derived costume/character sheets, derived/embedded/edited set plates, in-place still repairs | the above plus `reference_image` (omit `reference_image` for text-to-image-only workflows; optional refs in table below) |
 | `plates_image` (optional) | Dedicated architecture/environment model for `mvd plates generate`; falls back to `t2i` | as `t2i` |
-| `skin_fix` (optional) | Post-still skin-texture restoration pass (`skin_fix.enabled: true`) | `image`, `positive_prompt`, `negative_prompt`, `seed`, `skin_fix` (framing-scaled strength) |
+| `skin_fix` (optional) | Post-still skin-texture restoration pass (`skin_fix.enabled: true`) | `image`, `positive_prompt`, `negative_prompt`, `seed`, `width`, `height`, optional `lora_strength` (framing-scaled strength) |
 | `lipsync` | Lip-sync clips | `positive_prompt`, `negative_prompt`, `lyrics`, `seed`, `image`, `audio`, `audio_video`, `reference_video`, `previz_video`, optional R2V refs (`reference_image`, `reference_face`, `reference_profile`, `reference_three_quarter`, `reference_image_2`, …, `set_image`, `set_spot_image`, `grade_ref_image`, `prop_image`), optional `draft_grid_image`, `width`, `height`, `num_frames`, `duration`, `fps` |
 | `lipsync_duet` (optional) | Simultaneous two-singer lip-sync clips; falls back to `lipsync` | as `lipsync`, plus `audio_2`, face-guided `mask_1`/`mask_2`, `speaker_mode`, and mod-16 `latent_width`/`latent_height` |
 | `lipsync_rescue` (optional) | Retry fallback after a severe lip-sync failure; falls back to `lipsync` | as `lipsync` |

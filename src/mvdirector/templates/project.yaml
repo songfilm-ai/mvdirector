@@ -1,8 +1,9 @@
 # mvdirector project configuration.
 # Every value below is the default; delete what you do not need to change.
-# Connection strings (comfy.base_url, comfy.headers, llm.base_url) may reference
-# allowed environment variables (MVD_*, COMFY_*, or names listed in
-# MVD_ALLOWED_ENV_VARS) via ${NAME} or ${NAME:-fallback}.
+# Connection and path fields (comfy.base_url, comfy.headers, comfy.api_key_comfy_org,
+# comfy.output_dir, llm.base_url, qc.syncnet_model_path) may reference allowed
+# environment variables (MVD_*, COMFY_*, or names listed in MVD_ALLOWED_ENV_VARS)
+# via ${NAME} or ${NAME:-fallback}.
 
 title: My Song
 mode: standard        # standard (single-track music video) | mix (30-90+ min continuous mix)

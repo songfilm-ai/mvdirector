@@ -45,6 +45,7 @@ _FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
 _MCP_TOOL_RE = re.compile(r"`(mvd_[a-z][a-z0-9_]*)`")
+_SKILL_MCP_TOOL_RE = re.compile(r"`(mvd_[a-z][a-z0-9_]*)(?:`|\()")
 
 
 def _github_anchor_slug(heading: str) -> str:
@@ -114,13 +115,16 @@ def test_all_mcp_tools_are_documented() -> None:
     skill_doc = (ROOT / "src/mvdirector/mcp/SKILL.md").read_text(encoding="utf-8")
 
     documented_in_mcp = set(_MCP_TOOL_RE.findall(mcp_doc))
+    documented_in_skill = set(_SKILL_MCP_TOOL_RE.findall(skill_doc))
     missing_mcp = sorted(registered - documented_in_mcp)
     extra_mcp = sorted(documented_in_mcp - registered)
-    missing_skill = sorted(name for name in registered if name not in skill_doc)
+    missing_skill = sorted(registered - documented_in_skill)
+    extra_skill = sorted(documented_in_skill - registered)
 
     assert not missing_mcp, f"MCP tools missing from docs/mcp.md: {missing_mcp}"
     assert not extra_mcp, f"Unknown MCP tools listed in docs/mcp.md: {extra_mcp}"
     assert not missing_skill, f"MCP tools missing from src/mvdirector/mcp/SKILL.md: {missing_skill}"
+    assert not extra_skill, f"Unknown MCP tools in src/mvdirector/mcp/SKILL.md: {extra_skill}"
 
     async_section = mcp_doc.split("## Async Background Jobs", 1)[1].split("## Tool Reference", 1)[0]
     default_async = sorted(
@@ -162,18 +166,43 @@ def test_workflows_docs_match_slot_priority_schema() -> None:
         assert f'"{literal_val}"' in workflows_doc
         assert f'"{literal_val}"' in template_readme
     assert "ordered list of reference parameter names" not in workflows_doc
+    assert "`lora_strength`" in workflows_doc
+    assert "`lora_strength`" in template_readme
 
 
 def test_architecture_source_map_lists_all_package_modules() -> None:
     arch_doc = (ROOT / "docs/architecture.md").read_text(encoding="utf-8")
     source_map = arch_doc.split("## 4. Source Code Map", 1)[1].split("## 5.", 1)[0]
+    block_match = re.search(r"```text\n(.*?)```", source_map, re.DOTALL)
+    assert block_match is not None, "Section 4 source map code block missing"
+
+    sections: dict[str, list[str]] = {"": []}
+    current_dir = ""
+    for line in block_match.group(1).splitlines():
+        if line.startswith("src/mvdirector/"):
+            continue
+        dir_match = re.match(r"^  ([a-z0-9_]+)/\s+(.*)$", line)
+        if dir_match:
+            current_dir = dir_match.group(1)
+            sections.setdefault(current_dir, []).append(dir_match.group(2))
+        elif line.startswith("  ") and not line.startswith("   "):
+            current_dir = ""
+            sections[""].append(line.strip())
+        else:
+            sections.setdefault(current_dir, []).append(line.strip())
+
+    section_text = {key: " ".join(lines) for key, lines in sections.items()}
     src_root = ROOT / "src" / "mvdirector"
     missing: list[str] = []
     for py_file in sorted(src_root.rglob("*.py")):
         if py_file.name in ("__init__.py", "__main__.py"):
             continue
-        if py_file.name not in source_map:
-            missing.append(str(py_file.relative_to(src_root)))
+        rel = py_file.relative_to(src_root)
+        parent = "" if len(rel.parts) == 1 else rel.parts[0]
+        haystack = section_text.get(parent, "")
+        token_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(py_file.name)}(?![A-Za-z0-9_])")
+        if not token_re.search(haystack):
+            missing.append(str(rel))
     assert not missing, f"Source modules missing from docs/architecture.md Section 4: {missing}"
 
 
@@ -184,6 +213,24 @@ def test_engineering_guide_key_defaults_match_code() -> None:
     assert f"`{cfg.video.min_clip_seconds} s`" in guide_text
     assert f"`{cfg.planning.lipsync_widest_framing.value}`" in guide_text
     assert f"`{cfg.qc.video.lipsync_max_lag_seconds} s`" in guide_text
-    assert f"`{cfg.qc.weights['vision_spec']}`" in guide_text
+    assert re.search(
+        rf"`vision_spec`[^\n]*\|\s*`{re.escape(str(cfg.qc.weights['vision_spec']))}`\s*\|",
+        guide_text,
+    ), "vision_spec default weight row in mvdirector_engineering_guide.md drifted from config"
+    assert "`color_exposure_drift`" in guide_text
+    assert "`color_drift`" not in guide_text
     assert "`manifest.json` is version 1" not in guide_text
     assert "CAMERA_PLACEMENT_NOTE" not in guide_text
+
+    security_text = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    template_yaml = (ROOT / "src/mvdirector/templates/project.yaml").read_text(encoding="utf-8")
+    for field in (
+        "comfy.base_url",
+        "comfy.headers",
+        "comfy.api_key_comfy_org",
+        "comfy.output_dir",
+        "llm.base_url",
+        "qc.syncnet_model_path",
+    ):
+        assert field in security_text, f"{field} missing from SECURITY.md"
+        assert field in template_yaml, f"{field} missing from templates/project.yaml"
