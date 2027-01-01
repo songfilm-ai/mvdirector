@@ -374,3 +374,23 @@ def test_turnaround_sheet_and_video_qc_prompts_are_style_aware(tmp_path: Path) -
     )
     assert "Look:" not in ws_vid_spec
     assert "Style mode: stylized" in ws_vid_spec
+
+
+@pytest.mark.parametrize(
+    ("style", "expected"),
+    [
+        ("35mm live action, no anime or cartoon elements", True),
+        ("Gritty realism, non-anime, avoid cartoon looks", True),
+        ("Live action without claymation or puppet inserts", True),
+        ("Anime feature, no live action", False),
+        ("Photoreal, no anime. Cartoon title cards", False),
+        ("Stop-motion claymation", False),
+    ],
+)
+def test_legacy_realism_fallback_ignores_negated_style_markers(style: str, expected: bool) -> None:
+    """Negated markers ("no anime", "non-anime", "avoid cartoon") must not flip a live-action
+    style to stylized when the typed ``is_realistic_style`` flag is unset."""
+    from mvdirector.planning.resolver import is_realistic_visual_style
+
+    assert is_realistic_visual_style(style) is expected
+    assert is_realistic_visual_style(style, is_realistic_style=not expected) is (not expected)

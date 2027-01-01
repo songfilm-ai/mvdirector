@@ -1370,7 +1370,27 @@ def is_realistic_visual_style(
     ).lower()
     if not combined:
         return True
-    return not any(marker in combined for marker in _LEGACY_STYLIZED_MARKERS)
+    return not any(_has_unnegated_marker(combined, marker) for marker in _LEGACY_STYLIZED_MARKERS)
+
+
+# Closed-class negation words: "no anime", "avoid cartoon", "without claymation", "non-anime".
+_STYLE_NEGATION_WORDS = frozenset({"no", "not", "non", "never", "without", "avoid", "avoiding"})
+_STYLE_NEGATION_WINDOW = 4
+
+
+def _has_unnegated_marker(text: str, marker: str) -> bool:
+    """True when ``marker`` occurs in ``text`` at least once without a preceding negation."""
+    start = text.find(marker)
+    while start != -1:
+        head = text[:start]
+        clause = head
+        for boundary in ",;.!?":
+            clause = clause.rsplit(boundary, 1)[-1]
+        words = clause.replace("-", " ").split()[-_STYLE_NEGATION_WINDOW:]
+        if not any(w in _STYLE_NEGATION_WORDS for w in words):
+            return True
+        start = text.find(marker, start + len(marker))
+    return False
 
 
 def is_manifest_realistic_style(manifest: Manifest) -> bool:
