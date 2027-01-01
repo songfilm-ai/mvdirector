@@ -3873,6 +3873,18 @@
           "title": "Description",
           "type": "string"
         },
+        "upper_body": {
+          "default": "",
+          "description": "Complete chest-up look for tight framings (collar/neckline, shoulders, sleeves, and any chest-up/headwear/ear/neck accessories for this state; omit lower-body garments, footwear, waistbands, and full-length hems).",
+          "title": "Upper Body",
+          "type": "string"
+        },
+        "upper_body_source_hash": {
+          "default": "",
+          "description": "Optional wardrobe_source_fingerprint() stamped when upper_body is planner-generated; if set and no longer matching description/accessories, callers fall back cleanly.",
+          "title": "Upper Body Source Hash",
+          "type": "string"
+        },
         "accessories": {
           "description": "State-bound removable accessories, hair ornaments, headwear, eyewear, or outerwear worn ONLY in states that declare them (never permanent physical traits).",
           "items": {

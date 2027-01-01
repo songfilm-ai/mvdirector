@@ -39,6 +39,7 @@ from mvdirector.models import (
     MouthStateMode,
     Shot,
     ShotType,
+    WardrobeState,
     reflected_view,
 )
 from mvdirector.planning.compiled import (
@@ -71,6 +72,7 @@ from mvdirector.planning.wardrobe import (
     compute_per_character_absent_accessories,
     merge_active_accessories_into_description,
     resolve_character_state,
+    wardrobe_text_for_framing,
 )
 
 log = logging.getLogger(__name__)
@@ -1615,6 +1617,24 @@ def _qc_character_text(
     return cleaned.strip()
 
 
+def _qc_wardrobe_text(
+    state: WardrobeState | None,
+    *,
+    effective_framing: Framing,
+    hide_frontal_facial: bool,
+) -> str:
+    """Resolve framing-scoped wardrobe prose for Vision QC via ``wardrobe_text_for_framing``."""
+    resolved_text = wardrobe_text_for_framing(state, framing=effective_framing)
+    if not resolved_text:
+        return ""
+    return _qc_character_text(
+        resolved_text,
+        effective_framing=effective_framing,
+        hide_frontal_facial=hide_frontal_facial,
+        scrub_lower_body=False,
+    )
+
+
 _MAX_REQUESTED_MARKS = 10
 
 
@@ -1979,22 +1999,19 @@ def _build_shot_dynamic_spec(
             )
         state = resolve_character_state(character, shot.wardrobe)
         if state is not None:
-            raw_wardrobe = merge_active_accessories_into_description(
-                state.description, state.accessories
-            )
-            wardrobe_desc = _qc_character_text(
-                raw_wardrobe,
+            wardrobe_desc = _qc_wardrobe_text(
+                state,
                 effective_framing=effective_framing,
                 hide_frontal_facial=hide_frontal_facial,
-                scrub_lower_body=True,
             )
-            lines.append(f"Wardrobe state '{state.id}' for this shot: {wardrobe_desc}")
-            if uses_fallback_wardrobe_sheet(character, shot.wardrobe):
-                lines.append(
-                    "Reference wardrobe note: the attached reference sheet shows an earlier "
-                    "wardrobe state — use it for facial identity and hair ONLY, and judge "
-                    "clothing strictly against the Wardrobe state description for this shot."
-                )
+            if wardrobe_desc:
+                lines.append(f"Wardrobe state '{state.id}' for this shot: {wardrobe_desc}")
+                if uses_fallback_wardrobe_sheet(character, shot.wardrobe):
+                    lines.append(
+                        "Reference wardrobe note: the attached reference sheet shows an earlier "
+                        "wardrobe state — use it for facial identity and hair ONLY, and judge "
+                        "clothing strictly against the Wardrobe state description for this shot."
+                    )
         visible = manifest.visible_characters(shot)
         if len(visible) >= 2 and not hands_detail:
             from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
@@ -2036,17 +2053,10 @@ def _build_shot_dynamic_spec(
                     hide_frontal_facial=hide_frontal_facial,
                 )
                 sec_w = resolve_character_state(sec_char, sec_state)
-                sec_w_desc = (
-                    _qc_character_text(
-                        merge_active_accessories_into_description(
-                            sec_w.description, sec_w.accessories
-                        ),
-                        effective_framing=effective_framing,
-                        hide_frontal_facial=hide_frontal_facial,
-                        scrub_lower_body=True,
-                    )
-                    if sec_w is not None
-                    else ""
+                sec_w_desc = _qc_wardrobe_text(
+                    sec_w,
+                    effective_framing=effective_framing,
+                    hide_frontal_facial=hide_frontal_facial,
                 )
                 w_text = f" Wardrobe: {sec_w_desc}" if sec_w_desc else ""
                 lines.append(f"Additional character in shot ({label}): {sec_appearance}{w_text}")
@@ -2063,17 +2073,10 @@ def _build_shot_dynamic_spec(
             for vis_id, vis_char, vis_state in visible:
                 vis_label = vis_char.name or vis_id or "performer"
                 vis_w = resolve_character_state(vis_char, vis_state)
-                vis_w_desc = (
-                    _qc_character_text(
-                        merge_active_accessories_into_description(
-                            vis_w.description, vis_w.accessories
-                        ),
-                        effective_framing=effective_framing,
-                        hide_frontal_facial=hide_frontal_facial,
-                        scrub_lower_body=True,
-                    )
-                    if vis_w is not None
-                    else ""
+                vis_w_desc = _qc_wardrobe_text(
+                    vis_w,
+                    effective_framing=effective_framing,
+                    hide_frontal_facial=hide_frontal_facial,
                 )
                 vis_invariants = _qc_character_text(
                     vis_char.pinned(),

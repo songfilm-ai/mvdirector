@@ -30,7 +30,12 @@ from mvdirector.models import (
     current_motion_facts,
 )
 from mvdirector.planning.age import AgeBand, age_band_from_text
-from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE, _FRAMING_PHRASES
+from mvdirector.planning.renderer import (
+    _CLOSEUP_LOWER_BODY_STAGING_RE,
+    _FRAMING_PHRASES,
+    _PERIOD_COMMA_JOIN_RE,
+    is_safe_period_comma_abbrev,
+)
 from mvdirector.planning.section_lock import SetRelockRecord, find_section_continuity_breaks
 from mvdirector.planning.telemetry import compute_vocal_coverage
 
@@ -244,6 +249,8 @@ _BROKEN_GRAMMAR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("period_lowercase_join", re.compile(r"(?<![A-Za-z]\.)\.\s+[a-z]{2,}\b")),
     ("orphan_punctuation", re.compile(r"(?:^|\s)[,;:]\s|\s+[,;.]")),
+    ("wearing_accessories_label", re.compile(r"\bwearing\s+accessories\s*:", re.I)),
+    ("camera_on_center_side", re.compile(r"\bcamera\s+on\s+center\s+side\b", re.I)),
 )
 
 _ORPHAN_PREP_FRAGMENT_RE = re.compile(
@@ -488,6 +495,19 @@ def _check_common_hygiene(
                     snippet=_excerpt(text, m),
                 )
             )
+    for m in _PERIOD_COMMA_JOIN_RE.finditer(text):
+        if not is_safe_period_comma_abbrev(text, m.start()):
+            issues.append(
+                LintIssue(
+                    rule="broken_scrubber_grammar",
+                    severity="error",
+                    shot_id=shot_id,
+                    modality=modality,
+                    message=f"Broken prompt grammar (period_comma_join): {m.group(0)!r}",
+                    snippet=_excerpt(text, m),
+                )
+            )
+            break
     if m := _ORPHAN_PREP_FRAGMENT_RE.search(text):
         issues.append(
             LintIssue(

@@ -132,18 +132,16 @@ Structured fields you MUST populate accurately:
 - rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
   policy-trigger phrasing).
-- characters: create original fictional personas with consistent appearance, comparative
-  scale_anchor (stature vs. doorway/co-stars), ONE locked apparent age
-  (never depict or label a character as a real living or historical person, and never span decades
-  on one sheet), invariants (ONLY permanent physical traits retained across ALL wardrobe states —
-  scars, freckles, eye color, tattoos, base hair/build; never habitual gestures; put rings, hand
-  tattoos and nail art in hand_invariants instead), and distinct wearable wardrobe states (describe
-  ONLY wearable clothing/accessories — never furniture, beds, or scene staging; list removable items
-  (headwear, hair ornaments, eyewear, jewelry, outerwear) worn in only some states in
-  wardrobe[].accessories, never in invariants), role_aliases (1-2 unique role nouns), and
-  is_nonhuman_or_stylized=true when non-human/masked/stylized. List the primary lead vocalist FIRST
-  and match cast count to the song's vocalists (use anonymous crowds rather than extra named
-  characters unless co-vocalists/co-stars are needed).
+- characters: original fictional personas with consistent appearance, comparative
+  scale_anchor (stature vs. doorway/co-stars), ONE locked apparent age (never a real living or
+  historical person; never span decades on one sheet), invariants (ONLY permanent physical traits
+  across ALL wardrobe states — scars, freckles, eye color, tattoos, base hair/build; never habitual
+  gestures; put rings, hand tattoos and nail art in hand_invariants), wearable wardrobe states
+  (wearable clothing/accessories only — never furniture, beds, or staging; removable items worn in
+  only some states in wardrobe[].accessories, never in invariants; chest-up look + chest-up
+  accessories in wardrobe[].upper_body), role_aliases (1-2 unique role nouns), and
+  is_nonhuman_or_stylized=true when non-human/masked/stylized. List lead vocalist FIRST and match
+  cast count to vocalists (use anonymous crowds rather than extra named characters unless needed).
 - section_beats: mark flashback or memory beats with is_flashback=true where appropriate.
 - Keep descriptions tight (1-2 sentences/field, 1-2 wardrobe states/character) in English.
 - Never stage instruments or musicians absent from track-wide stem constraints.

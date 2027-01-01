@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from pydantic import Field
 
 from mvdirector.models import (
+    ActionZone,
     Analysis,
     AssetKind,
     CameraAnglePreset,
@@ -1374,24 +1375,17 @@ def _merge_prose(base: str, append: str | None, max_chars: int = STILL_SCENE_MAX
     return f"{clean_base}{sep}{clean_add}"
 
 
-_LOWER_BODY_INVARIANT_RE = re.compile(
-    r"\b(?:shoes?|boots?|sneakers?|heels?|sandals?|socks?|ankles?|feet|foot|"
-    r"trousers?|pants?|jeans?|shorts?|skirt|leggings?|knees?|thighs?|calves?|belts?)\b",
-    re.IGNORECASE,
-)
-
-
 def _filter_invariants_for_framing(invariants: str, framing: Framing) -> str:
     clean = invariants.strip()
     if not clean:
         return ""
     if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
         return clean
-    if not _LOWER_BODY_INVARIANT_RE.search(clean):
-        return clean
-    parts = [p.strip() for p in re.split(r"[,;.]+", clean) if p.strip()]
-    kept = [p for p in parts if not _LOWER_BODY_INVARIANT_RE.search(p)]
-    return ", ".join(kept)
+    from mvdirector.planning.prompts import scrub_lower_body_wardrobe
+
+    return scrub_lower_body_wardrobe(
+        clean, include_waist=(framing is Framing.CLOSE_UP), allow_empty=True
+    )
 
 
 _CHAR_PAREN_GLOSS_RE = re.compile(r"\s*\([^)]*\)")
@@ -1418,24 +1412,14 @@ def _resolve_characters(
     visible = manifest.visible_characters(shot)
     out: list[CharacterRenderInfo] = []
     from mvdirector.planning.wardrobe import (
-        merge_active_accessories_into_description,
         resolve_character_state,
+        wardrobe_text_for_framing,
     )
 
     for cid, char, wid in visible:
         wardrobe_obj = resolve_character_state(char, wid)
-        wardrobe_desc = wardrobe_obj.description.strip() if wardrobe_obj else ""
+        wardrobe_desc = wardrobe_text_for_framing(wardrobe_obj, framing=framing)
         active_accessories = list(wardrobe_obj.accessories) if wardrobe_obj else []
-        if active_accessories:
-            wardrobe_desc = merge_active_accessories_into_description(
-                wardrobe_desc, active_accessories
-            )
-        if wardrobe_desc and framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
-            from mvdirector.planning.prompts import scrub_lower_body_wardrobe
-
-            wardrobe_desc = scrub_lower_body_wardrobe(
-                wardrobe_desc, include_waist=(framing is Framing.CLOSE_UP)
-            )
         cid_str = cid or "lead"
         appearance = char.appearance.strip()
         invariants = (
@@ -2124,13 +2108,25 @@ def resolve_shot_intent(
         if chapter and chapter.palette.strip()
         else (manifest.visual_bible.palette or "").strip()
     )
+    explicit_hands = motion_facts.hands_in_frame if motion_facts is not None else None
+    hands_in_frame = explicit_hands is not False
+    if (
+        hands_in_frame
+        and kind is AssetKind.STILL
+        and framing is Framing.CLOSE_UP
+        and face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+        and explicit_hands is None
+        and motion_facts is not None
+        and motion_facts.action_zone is ActionZone.FACE
+    ):
+        hands_in_frame = False
     characters = _resolve_characters(
         manifest,
         shot,
         demeanor,
         framing=framing,
         pin_character_details=ctx.pin_character_details,
-        hands_in_frame=not (motion_facts is not None and motion_facts.hands_in_frame is False),
+        hands_in_frame=hands_in_frame,
     )
     drop_plate = bool(eff_override.drop_plate) if eff_override is not None else False
     plate_angle = (

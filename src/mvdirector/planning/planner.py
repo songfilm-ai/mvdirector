@@ -103,6 +103,7 @@ from mvdirector.models import (
     shot_prose_fingerprint,
     update_shot_spec,
     validate_safe_id,
+    wardrobe_source_fingerprint,
 )
 from mvdirector.planning import coverage as coverage_mod
 from mvdirector.planning import prompts
@@ -255,6 +256,14 @@ def _unique_id(base: str, used: set[str]) -> str:
 class WardrobeReply(_Reply):
     id: str
     description: str
+    upper_body: str = Field(
+        default="",
+        description=(
+            "Complete chest-up look for tight framings (collar/neckline, shoulders, sleeves, "
+            "and chest-up/headwear/ear/neck accessories; omit lower-body garments, footwear, "
+            "waistbands, and full-length hems)."
+        ),
+    )
     accessories: list[str] = Field(
         default_factory=list,
         description="Removable state-bound accessories worn ONLY in this state (empty if none).",
@@ -264,6 +273,11 @@ class WardrobeReply(_Reply):
     @classmethod
     def _check_id(cls, value: object) -> str:
         return _slug_id(value, "wardrobe state id", "state")
+
+    @field_validator("upper_body", mode="before")
+    @classmethod
+    def _coerce_upper_body(cls, value: object) -> object:
+        return _coerce_text(value)
 
     @field_validator("accessories", mode="before")
     @classmethod
@@ -2304,14 +2318,20 @@ def _write_bible(
 
         def _dedup_wardrobe(items: list[WardrobeReply]) -> list[WardrobeState]:
             seen_w: set[str] = set()
-            return [
-                WardrobeState(
+            out: list[WardrobeState] = []
+            for w in items:
+                ws = WardrobeState(
                     id=_unique_id(w.id, seen_w),
                     description=prompts.sanitize_wardrobe_description(w.description),
+                    upper_body=prompts.sanitize_wardrobe_description(w.upper_body),
                     accessories=w.accessories,
                 )
-                for w in items
-            ]
+                if ws.upper_body:
+                    ws.upper_body_source_hash = wardrobe_source_fingerprint(
+                        ws.description, ws.accessories
+                    )
+                out.append(ws)
+            return out
 
         characters: dict[str, Character] = {}
         seen_char_ids: set[str] = set()
