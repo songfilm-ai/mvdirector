@@ -958,3 +958,36 @@ def test_mix_assemble_living_scene_secondary_isolation_empty_shots_and_mid_pool_
     fresh_expected = {s.id for s in m_mid.shots} - ch1_ids
     assert len(fresh_expected) == 3
     assert fresh_expected.issubset(set(ch2_list))
+
+
+def test_legacy_project_yaml_without_visual_pacing_preserves_per_track_assembly(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """A pre-SF-178 project.yaml omitting visual_pacing re-opens and assembles as per_track."""
+    project = _setup_multi_chapter_mix(
+        tmp_path,
+        num_chapters=6,
+        clips_per_segment=2,
+        chapter_seconds=2.0,
+        visual_pacing="per_track",
+    )
+    api.analyze(project)
+    _, manifest = api.plan(project)
+    for shot in manifest.shots:
+        _mark_passed(project, shot, AssetKind.STILL, sample_png)
+        _mark_passed(project, shot, AssetKind.VIDEO, sample_mp4)
+    project.save_manifest(manifest)
+
+    # Strip visual_pacing from project.yaml to simulate a pre-SF-178 project on disk.
+    raw_cfg = yaml.safe_load(project.path("project.yaml").read_text(encoding="utf-8"))
+    raw_cfg["mix"].pop("visual_pacing", None)
+    project.path("project.yaml").write_text(yaml.safe_dump(raw_cfg), encoding="utf-8")
+
+    reopened = Project.open(project.root)
+    assert reopened.config.mix.visual_pacing == "per_track"
+    plans = mix_assemble.plan_mix_chapters(reopened, reopened.load_manifest(), draft=True)
+    for idx, plan in enumerate(plans):
+        assert [s.shot_id for s in plan.sources] == [
+            f"ch{idx + 1:02d}_c01",
+            f"ch{idx + 1:02d}_c02",
+        ]

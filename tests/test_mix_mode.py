@@ -410,15 +410,23 @@ def test_mix_fallback_themes_follow_text_free_theme_rules() -> None:
         assert [word for word in banned if word in text] == [], archetype
 
 
-def test_mix_config_visual_pacing_defaults_and_validation() -> None:
+def test_mix_config_visual_pacing_defaults_and_validation(tmp_path: Path) -> None:
     from pydantic import ValidationError
 
     from mvdirector.config import MixConfig
 
+    # Schema field default is 'per_track' so pre-existing project.yaml files stay backward
+    # compatible, while new projects initialized from templates/project.yaml default to
+    # 'visual_acts'.
     cfg = MixConfig()
-    assert cfg.visual_pacing == "visual_acts"
+    assert cfg.visual_pacing == "per_track"
     assert cfg.clip_seconds == 8.0
     assert cfg.clips_per_segment == 3
+
+    init_dir = api.init_project(tmp_path / "new_mix_proj", mode=ProjectMode.MIX)
+    template_cfg = load_config(init_dir / "project.yaml")
+    assert template_cfg.mix.visual_pacing == "visual_acts"
+    assert template_cfg.mix.clip_seconds == 8.0
 
     for mode in ("visual_acts", "living_scene", "unified_pool", "per_track"):
         assert MixConfig(visual_pacing=mode).visual_pacing == mode  # type: ignore[arg-type]

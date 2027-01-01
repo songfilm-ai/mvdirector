@@ -2852,14 +2852,15 @@ class MixConfig(_Section):
         ),
     )
     visual_pacing: MixVisualPacing = Field(
-        default="visual_acts",
+        default="per_track",
         description=(
-            "How loop clips are planned and cycled across chapters: 'visual_acts' groups "
-            "long mixes into 3-4 cohesive multi-track visual acts (~12-15 clips/act) to avoid "
-            "short per-track repetition while preserving hour-long progression; 'living_scene' "
-            "generates 1 seamless locked-camera ambient loop per track (0 mid-song cuts); "
-            "'unified_pool' shuffles clips across the entire mix with adjacent-chapter cooldown; "
-            "'per_track' isolates each track to its own clip cycle."
+            "How loop clips are planned and cycled across chapters: 'visual_acts' (default in "
+            "starter templates/project.yaml for new projects) groups long mixes into 3-4 cohesive "
+            "multi-track visual acts (~12-15 clips/act) to avoid short per-track repetition while "
+            "preserving hour-long progression; 'living_scene' generates 1 seamless locked-camera "
+            "ambient loop per track (0 mid-song cuts); 'unified_pool' shuffles clips across the "
+            "entire mix with adjacent-chapter cooldown; 'per_track' (schema fallback for legacy "
+            "project.yaml files omitting this key) isolates each track to its own clip cycle."
         ),
     )
     clips_per_segment: int = Field(
