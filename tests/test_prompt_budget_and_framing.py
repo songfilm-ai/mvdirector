@@ -145,7 +145,10 @@ def test_compose_still_prompt_collapses_duplicate_ref_blocks_and_fits_budget() -
     manifest = _make_manifest(
         shot,
         appearance=multi_para_bio,
-        wardrobe_desc=multi_para_bio,
+        wardrobe_desc=(
+            "matte charcoal wool trench coat over a pleated ivory collar shirt, "
+            "tailored slate trousers, and polished leather derby shoes with brass eyelets"
+        ),
         set_desc=multi_para_set,
         props=[prop],
         learned_rules=["Maintain crisp 35mm optical grain"],

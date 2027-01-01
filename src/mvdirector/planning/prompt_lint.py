@@ -2218,7 +2218,7 @@ def check_shot_invariants(
                     )
                 )
 
-    # 7. Zero governed budget drops.
+    # 7. Zero governed budget drops & effective word budget parity (when recorded).
     for code in compiled.budget_drops:
         if "governed" in code:
             issues.append(
@@ -2229,6 +2229,26 @@ def check_shot_invariants(
                     modality=modality,
                     message=f"Priority budget dropped a governed clause: {code}",
                     snippet=code,
+                )
+            )
+    if compiled.effective_word_budget is not None and gen_prompt and not compiled.user_owned:
+        wc = _word_count(gen_prompt)
+        if wc > compiled.effective_word_budget:
+            rule_name = (
+                "still_word_budget_overrun"
+                if compiled.kind is AssetKind.STILL
+                else "motion_word_budget_overrun"
+            )
+            issues.append(
+                LintIssue(
+                    rule=rule_name,
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=(
+                        f"Compiled {compiled.kind.value} prompt has {wc} words "
+                        f"(effective budget <= {compiled.effective_word_budget})"
+                    ),
                 )
             )
 

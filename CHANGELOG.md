@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Default identity anchor mode with character references (SF-131):** `resolve_shot_intent` now defaults to `IdentityAnchorMode.MINIMAL` whenever a character reference sheet is attached (`reference_attached=True`), regardless of `pin_character_details` (which continues controlling `Always:` invariant pinning). Still/motion prompt helpers now set `reference_attached` strictly from character-reference roles (`reference_image*`, `reference_face*`, `reference_profile*`, `reference_three_quarter*`, `reference_video*`), so shots bound only to set plates or prop images keep `IdentityAnchorMode.FULL`. Explicit `ShotSpec.identity_anchor_mode` or `PromptDialectSpec.identity_anchor_mode` overrides continue to take precedence.
+
 ## [2.18.0] - 2026-12-31
 
 Minor release: multi-take coverage takes get model-aware length caps and stay on one visual setup per group, and coverage takes are always sliced to their used frames before video super-resolution (SF-110).
