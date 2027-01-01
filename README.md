@@ -1,6 +1,6 @@
 # mvdirector
 
-Plan, generate, quality-check and assemble a lip-synced (or narrative / visual) music video from any song — a single audio track, DAW stems, or a Suno export.
+Plan, generate, quality-check and assemble a lip-synced (or narrative / visual) music video from any song — a single audio track, DAW stems, or exported stems from any audio generator.
 
 You supply the audio, lyrics and a style brief (or generate stems/lyrics from a single track with `mvd prepare`, or draft lyrics and a brief with `mvd brief`). The pipeline analyzes the audio, uses any configured LLM (local or remote Ollama by default with no API key required; Claude, OpenAI, Gemini, or any OpenAI-compatible server work too) to direct a shot list, locks character sheets, turnaround videos, set plates, hero props and optional 3D camera-blocking previz, renders stills and video clips **through ComfyUI** using **whatever image, video, and lip-sync models you prefer** (any open-weight model your ComfyUI server runs, or paid cloud Partner/API nodes; the pipeline is model-agnostic and learns each workflow's limits from its bindings file), rejects and regenerates anything that fails its quality checks, and cuts the result to the beat with the original mix on top.
 
@@ -39,16 +39,16 @@ Everything revolves around one file, `manifest.json`. Each stage reads it, does 
 | Brief *(optional)* | `mvd brief` | Drafts `inputs/lyrics.txt` and `inputs/style.md` from an `--idea` prompt; `--exclude` adds things that must never appear on screen. |
 | Analyze | `mvd analyze [--tune] [--mode mix]` | Tempo, beats, bars, per-bar loudness, acoustic `musical_features` (key, brightness, texture, dynamics), vocal activity, lyric timing, and `track_profile` (`analysis.json`); `--tune` persists track-specific settings to `project.yaml`. In `mix` mode, windowed per-chapter BPM, downbeat, and energy from `inputs.tracklist` or fixed intervals. |
 | Tune *(optional)* | `mvd tune [--apply]` | Inspects lyrics, style cues, and `analysis.json` to preview or write recommended transcription, pacing, and lip-sync adjustments into `project.yaml` (`auto_tune: true` applies them automatically at runtime). |
-| Plan | `mvd plan [--mode mix]` | Deterministic bar/phrase/genre-paced cuts + LLM song interpretation (with Layer 2 scene progression & blocking), visual bible, solo/duet vocal routing, and shot direction (`manifest.json`); in `mix` mode, 1 distinct environment + 2–3 loopable visual units per track chapter (optionally guided by per-chapter lyrics excerpts). Global exclusions (`--exclude`, `inputs.exclusions`, or an `Exclusions:` line in `style.md`) become bible rules, negative prompts, and vision checks. |
-| Reference | `mvd reference generate`, `lock`, `seed`, `video`, `lock-video` | Locks 4-panel character sheets (`row`/`grid`/`columns`/`headless_3panel`, `white`/`grey`) with viewer-side asymmetric trait mapping, cross-panel turnaround sheet auditing (`api.audit_reference_sheet`), derived character variants (`--from-character`), sheets seeded from 1–10 real angle photos (`seed`), and optional silent turnaround reference videos. |
+| Plan | `mvd plan [--mode mix] [--style lipsync\|narrative\|visual]` | Deterministic bar/phrase/genre-paced cuts + LLM song interpretation (with Layer 2 scene progression & blocking), visual bible, solo/duet vocal routing, and shot direction (`manifest.json`); in `mix` mode, 1 distinct environment + 2–3 loopable visual units per track chapter (optionally guided by per-chapter lyrics excerpts). Global exclusions (`--exclude`, `inputs.exclusions`, or an `Exclusions:` line in `style.md`) become bible rules, negative prompts, and vision checks. |
+| Reference | `mvd reference generate`, `lock`, `seed`, `video`, `lock-video` | Locks 4-panel character sheets (`row`/`grid`/`columns`/`headless_3panel`, `white`/`grey`), runs cross-panel turnaround sheet auditing (`api.audit_reference_sheet`), derived character variants (`--from-character`), sheets seeded from 1–10 real angle photos (`seed`), and optional silent turnaround reference videos. |
 | Plates & Props | `mvd plates ...`, `mvd props ...` | Locks empty set plates (including `--dual` wide + close-up spot pairs, `--from-set`, `--style-ref`, `--embed-set`, exterior lighting isolation), 2x2 multi-angle set turnarounds (`plates turnaround`, `lock-turnaround`), in-place plate and panel edits (`plates edit`), and recurring hero props (with automatic contradictory/duplicated prop unbinding on retry). |
 | Previz *(optional)* | `mvd previz generate`, `refine`, `lock` | Generates and refines 3D camera-blocking clips (`previz_video`) for complex camera moves. |
 | Sketch *(optional)* | `mvd sketch attach`, `clear` | Attaches a rough hand-drawn framing sketch to a shot as a lightweight alternative to previz. |
 | Draft grid *(optional)* | `mvd draft-grid` | Renders per-section 2x2/3x2 storyboard contact sheets and slices them into draft stills and/or one R2V montage clip per section. |
-| Generate | `mvd run` (or `mvd stills`, `mvd videos`) | Renders stills and clips (with optional `--draft` or `--chapter`), routes `motion_transfer` (with automatic driving-video BPM/beat retiming), `flf2v` (with opt-in `video.auto_generate_end_frames`), and `dance` slots, runs automated QC (with Stage 4 Frame-1 escalation and cooperative cancellation + GPU/wall-clock budgets), and retries failures. `mvd repair-still` edits one shot's still in place; `mvd regenerate-still --strategy recreate` renders it from scratch. |
+| Generate | `mvd run` (or `mvd stills`, `mvd videos [--canary]`) | Renders stills and clips (with optional `--draft` or `--chapter`), routes `motion_transfer` (with automatic driving-video BPM/beat retiming), `flf2v` (with opt-in `video.auto_generate_end_frames`), and `dance` slots, runs automated QC (with Stage 4 Frame-1 escalation and cooperative cancellation + GPU/wall-clock budgets), and retries failures. `mvd repair-still` edits one shot's still in place; `mvd regenerate-still --strategy recreate` renders it from scratch. |
 | Review & Upscale | `mvd review`, `mvd upscale` | Streamlit UI (or CLI `approve`/`reject`), plus optional video upscaling of draft/approved clips (supporting chunking, dynamic `scale_multiplier`, and `upscale.trim_handles`). |
 | Assemble | `mvd assemble` | Trims clips (including handles and optional I2V pre-roll) to frame-exact lengths on integer or rational (`23.976fps` / `fps_rational`) timebases, prefers upscaled clips (or preserves native draft resolution with `--draft`), applies optional live-action color matching and grading, joins them, and muxes the original mix (in `mix` mode, caches per-chapter loop segments in `assets/segments/` and writes a YouTube `.chapters.txt` sidecar). |
-| Captions, Timeline & Post *(optional)* | `mvd captions`, `mvd timeline`, `mvd post`, `mvd audio-qc` | Exports non-burned `.srt`/`.vtt` lyric captions and single-song YouTube `.chapters.txt`, writes a declarative `timeline.json`, runs registered `mvdirector.post_assemble` finishing hooks (such as built-in `framing_overlays` and `device_transitions`), and inspects broadcast loudness/True Peak (`audio-qc`). |
+| Captions, Timeline & Post *(optional)* | `mvd captions`, `mvd timeline`, `mvd post`, `mvd audio-qc` | Exports non-burned `.srt`/`.vtt` lyric captions and single-song YouTube `.chapters.txt`, writes a declarative `timeline.json`, runs registered `mvdirector.post_assemble` finishing hooks (such as built-in `framing_overlays` and `device_transitions`), and inspects broadcast loudness/True Peak (`audio-qc`). Inspect declared workflow profiles with `mvd profiles`. |
 
 ## Quick start
 
@@ -59,11 +59,11 @@ Everything revolves around one file, `manifest.json`. Each stage reads it, does 
 ```bash
 brew install ffmpeg                                         # or: sudo apt-get install ffmpeg
 python3 -m venv .venv && source .venv/bin/activate
-pip install -c constraints.txt -e ".[qc,align,ui,dev]"      # add "anthropic" to use Claude
+pip install -c constraints.txt -e ".[qc,align,ui,dev]"      # drop "dev" for user installs (add "anthropic" if using Claude without dev)
 ollama pull gemma3:12b                                      # default local LLM; or use any Ollama/cloud/OpenAI-compatible model (docs/setup.md)
 export COMFY_URL=http://127.0.0.1:8188                      # local, home LAN/Tailscale (http://192.168.x.x:8188), or remote cloud HTTPS URL
 
-mvd setup projects/my-song                   # or `mvd init projects/my-song` (add `--mode mix` for 30-90+ min mixes)
+mvd setup projects/my-song                   # or `mvd init projects/my-song` (`--mode mix`, `--qc-profile balanced|strict|lenient|stylized`)
 cd projects/my-song
 ```
 
@@ -73,15 +73,15 @@ cd projects/my-song
 winget install Python.Python.3.12 Gyan.FFmpeg               # restart terminal after installing
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1                                # if blocked, run: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
-pip install -c constraints.txt -e ".[qc,align,ui,dev]"      # add "anthropic" to use Claude
+pip install -c constraints.txt -e ".[qc,align,ui,dev]"      # drop "dev" for user installs (add "anthropic" if using Claude without dev)
 ollama pull gemma3:12b                                      # default local LLM; or use any Ollama/cloud/OpenAI-compatible model (docs/setup.md)
 $env:COMFY_URL = "http://127.0.0.1:8188"                    # local, home LAN/Tailscale (http://192.168.x.x:8188), or remote cloud HTTPS URL
 
-mvd setup projects\my-song                                  # or `mvd init projects\my-song` (add `--mode mix` for 30-90+ min mixes)
+mvd setup projects\my-song                                  # or `mvd init projects\my-song` (`--mode mix`, `--qc-profile balanced|strict|lenient|stylized`)
 cd projects\my-song
 ```
 
-1. Put your song files in `inputs/`: `mix.wav`, `vocals.wav` (optionally a drum stem or DAW/Suno stem pack in `inputs/stems/`), `inputs/lyrics.txt` (`[Section]` tags and `(adlibs)`), and `inputs/style.md` — or start from a single `.mp3`/`.wav` file with `mvd prepare /path/to/song.mp3` (requires the `stems` and `align` extras), or draft lyrics and a brief first with `mvd brief --idea "..."`. For `mode: mix`, supply `inputs/mix.wav` and an optional `inputs/tracklist.json` (`.yaml`, `.cue`, `.csv`, or `.txt`).
+1. Put your song files in `inputs/`: `mix.wav`, `vocals.wav` (optionally a drum stem or DAW/generator stem pack in `inputs/stems/`), `inputs/lyrics.txt` (`[Section]` tags and `(adlibs)`), and `inputs/style.md` — or start from a single `.mp3`/`.wav` file with `mvd prepare /path/to/song.mp3` (requires the `stems` and `align` extras), or draft lyrics and a brief first with `mvd brief --idea "..."`. For `mode: mix`, supply `inputs/mix.wav` and an optional `inputs/tracklist.json` (`.yaml`, `.cue`, `.csv`, or `.txt`).
 2. Edit `project.yaml` (title, mode, resolution, LLM provider/model, and `video:` / `mix:` settings matching your ComfyUI workflow). With `auto_tune: true` (default), `mvd prepare`, `mvd analyze`, and `mvd plan` automatically tune default transcription (`large-v3-turbo`), pacing, and lip-sync parameters for your track (`mvd tune [--apply]` previews or writes them to `project.yaml`). For non-English and non-Latin audio caveats (such as scripts not auto-detected by `auto_tune` or audio-only code-switching), see [Language Support & Known Limitations](docs/pipeline-and-qc.md#language-support--known-limitations).
 3. Export and bind your ComfyUI workflows under `workflows/` (see `workflows/README.md` and [Workflows & Model Bindings](docs/workflows.md)).
 
@@ -112,7 +112,7 @@ mvd assemble                                              # output/<title>.mp4
 ## Documentation
 
 - [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) — Step-by-step walkthrough for running on your laptop in **Cloudless Mode** (100% local Ollama + ComfyUI, rule-based no-LLM, or zero-GPU `pytest` mock harness) or **Cloud Mode** (Anthropic/Gemini/OpenAI + Split-LLM + remote cloud GPU via HTTPS/SSH tunnel or paid ComfyUI API nodes).
-- [Installation, Docker & Language Models](docs/setup.md) — Supported topologies (local, home LAN, cloud), Python extras, commercial licensing (`mediapipe` vs `insightface`), Docker Compose profiles & all-in-one GPU image, Apple Silicon setup, and configuring/splitting LLM providers (`anthropic`, `openai`, `gemini`, `ollama`, `openai_compatible`, `qc.llm`, `planning.audio_llm`).
+- [Installation, Docker & Language Models](docs/setup.md) — Supported topologies (local, home LAN, cloud), Python extras, commercial licensing (`mediapipe` vs `insightface`), Docker Compose profiles & all-in-one GPU image, Apple Silicon setup, and configuring/splitting LLM providers (`anthropic`, `openai`, `gemini`, `ollama`, `openai_compatible`, `qc.llm`, `planning.audio_llm`, `planning.shots_llm`, `retry.llm`).
 - [ComfyUI Workflows, Model Bindings & Version Compatibility](docs/workflows.md) — Mapping `.api.json` + `.bindings.json` for any open-weight or cloud API model, ComfyUI version-agnostic HTTP compatibility, `reference_notation` (`prose` vs `tags`), `audio_video` black-screen wrapper, frame/size grids, capability-based multi-model routing profiles, and `${ENV}` allowlist.
 - [Pipeline, Assets, Quality Checks & Review](docs/pipeline-and-qc.md) — Project layout, `mvd prepare`, `mvd brief`, track auto-tuning (`mvd tune`), visual bible & deterministic rules, reference sheets & turnaround videos, derived/embedded set plates & hero props, 3D blocking previz, `--draft` & `mvd upscale`, `allow_cuts` montage, QC gates, retry ladder, calibration, `light`/`strict` review, and Long-Form Mix Mode (`mode: mix`).
 - [Using mvdirector as a library](docs/library.md) — `mvdirector.api`, the public surface, and the `StateStore`, `AssetStorage` and `ComfyEndpointProvider` extension points.

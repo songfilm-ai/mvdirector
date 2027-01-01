@@ -6,7 +6,7 @@ body:
     id: version
     attributes:
       label: mvdirector version
-      description: Output of `pip show mvdirector | grep Version`, or the commit hash.
+      description: Output of `mvd --version` (or `pip show mvdirector | grep Version`), or the commit hash.
     validations:
       required: true
   - type: dropdown
@@ -24,7 +24,7 @@ body:
     id: workflows
     attributes:
       label: Image and video models in your ComfyUI workflows
-      placeholder: e.g. Qwen-Image-Edit 2.1 still, LTX-2.5 i2v, InfiniteTalk lipsync
+      placeholder: e.g. custom image-edit still, i2v, and lipsync workflows
   - type: textarea
     id: validate
     attributes:

@@ -38,17 +38,17 @@ Each workflow needs two files:
 | `still` | Singer stills, derived costume/character sheets, derived/embedded/edited set plates, in-place still repairs | the above plus `reference_image` (omit `reference_image` for text-to-image-only workflows; optional refs in table below) |
 | `plates_image` (optional) | Dedicated architecture/environment model for `mvd plates generate`; falls back to `t2i` | as `t2i` |
 | `skin_fix` (optional) | Post-still skin-texture restoration pass (`skin_fix.enabled: true`) | `image`, `positive_prompt`, `negative_prompt`, `seed`, `width`, `height`, optional `lora_strength` (framing-scaled strength) |
-| `lipsync` | Lip-sync clips | `positive_prompt`, `negative_prompt`, `lyrics`, `seed`, `image`, `audio`, `audio_video`, `reference_video`, `previz_video`, optional R2V refs (`reference_image`, `reference_face`, `reference_profile`, `reference_three_quarter`, `reference_image_2`, …, `set_image`, `set_spot_image`, `grade_ref_image`, `prop_image`), optional `draft_grid_image`, `width`, `height`, `num_frames`, `duration`, `fps` |
+| `lipsync` | Lip-sync clips | `positive_prompt`, `negative_prompt`, `lyrics`, `seed`, `image`, `audio`, `audio_video`, `reference_video`, `reference_video_1..N`, `previz_video`, `previz_depth_video`, `context_video`, optional R2V refs (`reference_image`, `reference_face`, `reference_profile`, `reference_three_quarter`, `reference_image_2`, `reference_image_2_face`, …, `set_image`, `set_spot_image`, `grade_ref_image`, `prop_image`, `prop_image_2`), optional `keyframe_image_1..10`, `draft_grid_image`, `previous_frame`, `motion_speed`, `nag_enabled`, `skip_inline_upscale`, `width`, `height`, `num_frames`, `duration`, `fps` |
 | `lipsync_duet` (optional) | Simultaneous two-singer lip-sync clips; falls back to `lipsync` | as `lipsync`, plus `audio_2`, face-guided `mask_1`/`mask_2`, `speaker_mode`, and mod-16 `latent_width`/`latent_height` |
 | `lipsync_rescue` (optional) | Retry fallback after a severe lip-sync failure; falls back to `lipsync` | as `lipsync` |
 | `i2v` | All other clips | as `lipsync`, without `audio` / `audio_video` (unless listed in `required`) |
-| `hero_video` (optional) | Higher-quality video workflow for hero/opening/close-up shots; falls back to `lipsync` / `i2v` | as `lipsync` / `i2v` |
+| `hero_video` (optional) | Higher-quality video workflow for shots with `workflow_class: hero` or inside `planning.opening_seconds`; falls back to `lipsync` / `i2v` | as `lipsync` / `i2v` |
 | `broll_video` (optional) | Fast or specialized workflow for non-singer B-roll shots; falls back to `i2v` | as `i2v` |
 | `draft_video` (optional) | Fast distilled video workflow used with `--draft`; falls back to `lipsync` / `i2v` | as `lipsync` / `i2v` |
 | `motion_transfer` (optional) | Shots with `driving_video` motion transfer; falls back to `i2v` | as `i2v`, plus `driving_video` (automatically tempo-retimed/beat-aligned), `lock_mouth`, `detect_face` |
 | `flf2v` (optional) | Non-lipsync first/last-frame shots (`end_frame_path`, opt-in `video.auto_generate_end_frames`, or non-singer `camera_path_zoom`); falls back to `i2v` | as `i2v`, plus `end_image` |
 | `dance` (optional) | Non-lipsync `VideoRole.DANCE_SEQUENCE` choreography shots; falls back to `i2v` | as `i2v` (guarded so prompt-only shots never route to workflows requiring `driving_video` or `end_image`) |
-| `r2v` (optional) | One montage clip per section storyboard (`mvd draft-grid --mode r2v`); falls back to `lipsync`, then `i2v` | as `lipsync`, plus `draft_grid_image` (the section's contact sheet) |
+| `r2v` (optional) | One montage clip per section storyboard (`mvd draft-grid --mode r2v`); falls back to `lipsync` (when the section has lip-sync shots and `lipsync` binds `draft_grid_image`/`reference_image`/`set_image`), else `i2v`, else `lipsync` | as `lipsync`, plus `draft_grid_image` (the section's contact sheet) |
 | `upscale` (optional) | Selective post-review clip upscaling (`mvd upscale`) | `video`, `width`, `height`, `scale_multiplier`, `fps`, `seed`, `positive_prompt`, `negative_prompt`, optional `audio`, optional `image` |
 
 ## Neutral starters and legacy examples
@@ -170,10 +170,7 @@ derive a variant plate by editing an existing locked plate. Leave `set_image` un
 describing sets in text only. Binding `prop_image` similarly requires locked prop sheets
 (`mvd props generate`, `mvd props lock`) for shots that list props.
 
-When a plate is supplied, the still prompt says "the first reference image shows the singer, the
-second shows the location" (or `@image1` / `@image2` when `comfy.reference_notation: tags` is set
-in `project.yaml` for workflows that address inputs by tag). Prompt composition is handled by
-`planning/renderer.py` (with `PLATE_NOTE` defined in `planning/prompts.py`).
+When a plate is supplied, `planning/renderer.py` writes an index-synchronized reference legend matched to the workflow's `profile.prompt_dialect.reference_notation` (or `comfy.reference_notation` in `project.yaml`): `"Picture 1 defines ...; Picture 2 defines ..."` on stills (`"The first attached reference image shows ..."` on motion prompts) under default `prose`, or `"@image1 shows ...; @image2 shows ..."` under `tags`.
 
 `mvd plates edit` (in-place plate edits) also runs through `still`: the locked plate or turnaround
 panel goes to `reference_image` (or `set_image`). Bind `mask_image` to restrict the edit to a

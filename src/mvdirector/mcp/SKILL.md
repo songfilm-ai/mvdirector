@@ -15,8 +15,8 @@ Use the `mvdirector` MCP tools (`mvd_*`) to drive an end-to-end music video proj
    - `mvd_check_llm(project_dir)` if LLM planning or Vision QC is enabled.
 
 2. **Audio Intake, Analysis & Planning**
-   - `mvd_brief(project_dir, idea, ...)` (optional) to draft Suno-ready `lyrics.txt` and `style.md`.
-   - `mvd_prepare(project_dir, audio=[...])` to ingest audio files or Suno/DAW stem packs (`.zip`, folders, or loose stems).
+   - `mvd_brief(project_dir, idea, ...)` (optional) to draft production-ready `lyrics.txt` and `style.md`.
+   - `mvd_prepare(project_dir, audio=[...])` to ingest audio files or DAW / audio-generator stem packs (`.zip`, folders, or loose stems).
    - `mvd_analyze(project_dir, apply_tuning=True)` to compute beats, bars, vocal windows, lyric alignment, and track profile (or mix chapters).
    - `mvd_tune(project_dir, apply=True)` to inspect or apply automatic `project.yaml` pacing/QC tuning.
    - `mvd_plan(project_dir, video_style="lipsync" | "narrative" | "visual")` to build `manifest.json`.

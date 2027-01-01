@@ -22,7 +22,7 @@ Before choosing models or generating workflow files, inspect the target ComfyUI 
    ```
    Check which loaders, samplers, and video/audio nodes are present (for example `UNETLoader`, `CLIPLoader`, `LoadAudio`, `VHS_VideoCombine`, audio-driven video nodes, or Partner API nodes) and read their exact `input.required` / `input.optional` combo options for checkpoints, VAEs, and LoRAs.
 3. **Or run `mvd setup --check-only`:**
-   `mvd setup --check-only --comfy-url <url>` reports `ffmpeg`/`ffprobe`, Python extras, Ollama models, and ComfyUI device/node counts in one command.
+   `mvd setup --check-only --comfy-url <url>` (add `--llm-provider <anthropic|openai|gemini|openai_compatible>` when not using local Ollama) reports `ffmpeg`/`ffprobe`, Python extras, LLM readiness, and ComfyUI device/node counts in one command.
 
 ## 2. Choose the Right Workflow Stack
 
@@ -74,7 +74,7 @@ Every workflow in `project.yaml` under `comfy.workflows` points to a `.bindings.
    ```
 3. **Key binding fields to wire when supported by your graph:**
    - **Per-workflow timeout:** `"job_timeout": 900` (seconds) overrides `comfy.job_timeout` for slow video/upscale graphs without stalling fast still jobs.
-   - **Slot priority:** `"slot_priority": "lead_first"` (default) or `"set_first"` (for canvas-first 3D editors like P-H3 Image that place `set_image` in slot 1) controls reference slot ordering in multi-image editors.
+   - **Slot priority:** `"slot_priority": "lead_first"` (default) or `"set_first"` (for canvas-first editors that place `set_image` in slot 1) controls reference slot ordering in multi-image editors.
    - **Optional N-slot & conditioning bindings:**
      - `reference_image`, `reference_image_2..N`, `reference_face`, `reference_profile`, `reference_three_quarter`
      - `reference_video`, `reference_video_1..N` (locked turnaround videos)
@@ -83,19 +83,20 @@ Every workflow in `project.yaml` under `comfy.workflows` points to a `.bindings.
      - `context_video` (trailing context clip for `CONTINUE` chains)
      - `grade_ref_image` (color grade anchor image)
      - `set_image`, `set_spot_image` (wide room plate + close-up spot plate)
+     - `prop_image`, `prop_image_2` (locked hero prop references)
      - `lighting_anchor_image` (same-section lighting/environment anchor when `planning.section_continuity_lock: true`)
      - `mask_image`, `markup_image` (binary mask / annotated reference for `mvd repair-still` and `mvd plates edit`)
      - `motion_speed` (normalized motion pacing scalar)
    - **Shot-class workflow routing in `project.yaml` under `comfy.workflows`:**
      - `lipsync_duet` / `lipsync_rescue` — dedicated two-speaker duet and severe lip-sync retry fallback workflows (fall back to `lipsync`)
-     - `hero_video` — high-quality model for hero/opening/close-up shots (falls back to `lipsync` / `i2v`)
+     - `hero_video` — high-quality model for shots with `workflow_class: hero` or inside `planning.opening_seconds` (falls back to `lipsync` / `i2v`)
      - `broll_video` — fast or specialized model for non-singer B-roll shots (falls back to `i2v`)
      - `draft_video` — fast distilled model used when `--draft` is active
      - `motion_transfer` / `flf2v` / `dance` — optional driving-video, first/last-frame, and choreography video workflows (fall back to `i2v`)
      - `r2v` — multi-reference section storyboard montage workflow (`mvd draft-grid --mode r2v`)
      - `upscale` — optional post-review video super-resolution workflow (`mvd upscale`)
      - `plates_image` — dedicated architecture/environment model for `mvd plates` (falls back to `t2i`)
-     - `skin_fix` — optional post-still skin-texture restoration pass (when `skin_fix.enabled: true`)
+     - `skin_fix` — optional post-still skin-texture restoration pass (when `skin_fix.enabled: true`; binds `image`, `positive_prompt`, `negative_prompt`, `seed`, `width`, `height`, and optional `lora_strength`)
    - **Never put raw secrets in `.api.json` or `.bindings.json`:** use `${COMFY_*}` or `${MVD_*}` env placeholders in `defaults` or `project.yaml`.
 
 ## 4. Validate Before Spending GPU Time

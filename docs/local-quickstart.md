@@ -90,7 +90,7 @@ Follow this track if you want everything running locally with zero cloud API cal
 ### A2. Start Local ComfyUI
 
 - **Native install (recommended for macOS Apple Silicon; works on Linux/Windows too):**
-  1. Install [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (or ComfyUI Desktop) and place checkpoints/custom nodes for your chosen open-weight models — see [Generic Workflow Techniques](workflows.md#generic-workflow-techniques) for VRAM-matched stacks:
+  1. Install [ComfyUI](https://github.com/Comfy-Org/ComfyUI) (or ComfyUI Desktop) and place checkpoints/custom nodes for your chosen open-weight models — see [Generic Workflow Techniques](workflows.md#generic-workflow-techniques) for VRAM-matched stacks:
      - **8 GB VRAM:** a distilled or quantized image model for stills & set plates.
      - **16 GB VRAM:** an audio-conditioned video model at draft resolution, then a 2× latent or tiled upscale pass (`upscale.max_chunk_seconds: 10`).
      - **24 GB+ VRAM:** full-precision image and image-edit models, dedicated lip-sync and image-to-video models, and optional `driving_video` character swap.
@@ -184,9 +184,9 @@ comfy:
   headers:
     Authorization: "Bearer ${COMFY_TOKEN}"
 ```
-Verify reachability before creating a project:
+Verify reachability before creating a project (pass `--llm-provider` so `--check-only` does not probe for local Ollama):
 ```bash
-mvd setup --check-only --comfy-url "$COMFY_URL" --comfy-token-env COMFY_TOKEN
+mvd setup --check-only --llm-provider anthropic --comfy-url "$COMFY_URL" --comfy-token-env COMFY_TOKEN
 ```
 
 #### Option 2: Remote Cloud GPU over an SSH Tunnel (Simplest for Cloud VMs)
@@ -256,14 +256,15 @@ mvd setup projects/my-song --non-interactive --title "My Song" --video-preset 8n
 mvd setup projects/my-song --non-interactive --title "My Song" \
   --comfy-url http://192.168.1.50:8188 --video-preset 4n+1
 
-# Cloud Mode (HTTPS ComfyUI + Bearer auth + exact-duration model):
+# Cloud Mode (HTTPS ComfyUI + Bearer auth + cloud LLM + exact-duration model):
 mvd setup projects/my-song --non-interactive --title "My Song" \
+  --llm-provider anthropic --llm-model claude-sonnet-4-6 \
   --comfy-url https://gpu.example.com:8188 --comfy-token-env COMFY_TOKEN --video-preset exact
 ```
 
-`mvd setup` checks:
+In interactive mode, `mvd setup` automatically checks (pass `--no-verify` to skip; under `--non-interactive`, live probes are off by default unless you pass `--verify`):
 - **LLM connectivity (JSON + Vision):** immediately flags bad API keys, billing/quota limits (`LLMQuotaError`), unknown models, or text-only models.
-- **ComfyUI connectivity & wiring:** confirms `/system_stats` and `/object_info`, and validates any `.api.json` / `.bindings.json` files already in `workflows/`. Pass `--no-verify` to skip live probes.
+- **ComfyUI connectivity & wiring:** confirms `/system_stats` and `/object_info`, and validates any `.api.json` / `.bindings.json` files already in `workflows/`.
 
 ---
 
@@ -280,7 +281,7 @@ Choose whichever starting point matches your files:
   mvd prepare /path/to/song.mp3
   ```
   Transcodes `inputs/mix.wav`, separates `inputs/vocals.wav` with Demucs, transcribes with `faster-whisper`, and drafts `inputs/lyrics.txt` + `inputs/style.md`.
-- **Existing stems / Suno export:** Place in `inputs/`:
+- **Existing stems / audio export:** Place in `inputs/`:
   - `inputs/mix.wav` — full stereo mix (also the final soundtrack)
   - `inputs/vocals.wav` — isolated vocal stem (drives lip-sync)
   - `inputs/lyrics.txt` — lyrics with `[Verse 1]` / `[Chorus]` section tags
@@ -305,7 +306,7 @@ See `projects/my-song/workflows/README.md` and [ComfyUI Workflows & Model Bindin
 
 ---
 
-## Step 6: Validate, Plan, Lock Assets, and Render a 2-Shot Draft
+## Step 6: Validate, Plan, Lock Assets, and Render a Draft Smoke Test
 
 Always run the two preflight checks before spending GPU time or cloud credits:
 
@@ -314,7 +315,7 @@ mvd validate     # checks ffmpeg, workflow bindings, API keys, and ComfyUI /obje
 mvd llm-check    # verifies LLM JSON output + image vision support
 ```
 
-Once both pass, run the pipeline on **two shots in draft mode first**:
+Once both pass, test the pipeline in **draft mode first** (either a 1-shot canary or a 2-shot slice):
 
 ```bash
 mvd analyze
@@ -327,14 +328,14 @@ mvd plates generate --dual                      # paired wide-room + close-up sp
 mvd plates lock assets/plates/<wide>.png --spot assets/plates/<spot>.png --set "<Set Name>"
 mvd assets --lint                               # confirm required assets are locked
 
-# Render a fast 1-shot canary smoke test before the full batch
+# Render a fast 1-shot canary smoke test (or run two shots with `mvd run --draft --shot s001 --shot s002`)
 mvd stills --draft --shot s001
 mvd videos --canary --draft                     # tests 1 representative hero shot end-to-end
 mvd review                                      # opens Streamlit UI (with region markup repair)
-mvd assemble --force --draft                    # preview output/<title>.mp4
+mvd assemble --force --draft                    # preview output/<title>_draft.mp4
 ```
 
-When the 2-shot draft looks good, run the full video:
+When the draft looks good, run the full video:
 ```bash
 mvd run
 mvd review
