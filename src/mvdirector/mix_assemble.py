@@ -22,6 +22,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,12 @@ _MUX_CONTAINER_OVERHEAD_RATIO = 1.02
 _FASTSTART_HEADROOM_MULTIPLIER = 2.5
 # Single-pass MP4 (trailing moov) writes the file once; 1.15x covers container/AAC variance.
 _SINGLE_PASS_HEADROOM_MULTIPLIER = 1.15
+
+# A part file owned by another process (or a legacy unowned one) is only treated as orphaned once
+# nothing has written to it for this long: PID liveness is host- and PID-namespace-local, so a
+# live mux in another container sharing the volume looks dead from here. An active mux keeps
+# bumping the mtime, including during the +faststart rewrite.
+_FOREIGN_PART_MIN_IDLE_SECONDS = 10 * 60
 
 _ACTIVE_MUX_PARTS_LOCK = threading.Lock()
 _ACTIVE_MUX_PARTS: set[Path] = set()
@@ -232,7 +239,9 @@ def _cleanup_orphan_mux_parts(output: Path) -> int:
     """Remove stale ``.mvd_<stem>...part.mp4`` files left in ``output.parent`` by crashed muxes.
 
     Protects concurrent runs on sibling stems (e.g. ``MyMix.mp4`` vs ``MyMix_draft.mp4``), active
-    in-process threads, live cross-process PIDs, directories, and symlinks.
+    in-process threads, live cross-process PIDs, directories, and symlinks. Parts owned by another
+    PID (or legacy unowned parts) are only removed after ``_FOREIGN_PART_MIN_IDLE_SECONDS`` without
+    a write, since PID liveness cannot see processes in other containers sharing the volume.
     """
     pid_prefix = f".mvd_{output.stem}..p"
     legacy_prefix = f".mvd_{output.stem}_"
@@ -245,10 +254,12 @@ def _cleanup_orphan_mux_parts(output: Path) -> int:
         return 0
     with _ACTIVE_MUX_PARTS_LOCK:
         active_snapshot = set(_ACTIVE_MUX_PARTS)
+    now = time.time()
     for entry in entries:
         name = entry.name
         if not name.endswith(suffix):
             continue
+        foreign = True
         if name.startswith(pid_prefix):
             rest = name[len(pid_prefix) : -len(suffix)]
             pid_str, sep, _rand = rest.partition("_")
@@ -257,6 +268,7 @@ def _cleanup_orphan_mux_parts(output: Path) -> int:
             owner_pid = int(pid_str)
             if owner_pid != my_pid and _is_pid_alive(owner_pid):
                 continue
+            foreign = owner_pid != my_pid
         elif name.startswith(legacy_prefix):
             rem = name[len(legacy_prefix) : -len(suffix)]
             # Legacy mkstemp tokens are 8 chars; longer tokens with "_" belong to sibling stems
@@ -269,6 +281,8 @@ def _cleanup_orphan_mux_parts(output: Path) -> int:
             continue
         try:
             if entry.resolve() in active_snapshot:
+                continue
+            if foreign and now - entry.stat().st_mtime < _FOREIGN_PART_MIN_IDLE_SECONDS:
                 continue
             if entry.is_file():
                 entry.unlink(missing_ok=True)

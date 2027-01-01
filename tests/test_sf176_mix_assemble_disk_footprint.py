@@ -9,8 +9,10 @@ from __future__ import annotations
 import errno
 import json
 import math
+import os
 import shutil
 import subprocess
+import time
 from collections import namedtuple
 from pathlib import Path
 
@@ -394,6 +396,36 @@ def test_assemble_mix_critically_low_disk_and_enospc_cleanup_and_fallback(
     assert _temp_artifacts(project, project.output_dir) == []
 
 
+def _age(path: Path, seconds: float = 2 * 3600) -> None:
+    old = time.time() - seconds
+    os.utime(path, (old, old))
+
+
+def test_orphan_cleanup_keeps_recently_written_foreign_parts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A part whose owner PID looks dead (e.g. a live mux in another container on a shared
+    volume) survives while it is still being written; once idle it is reclaimed."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    final_output = out_dir / "Longform_Mix.mp4"
+    other_container = out_dir / ".mvd_Longform_Mix..p57_abcd1234.part.mp4"
+    legacy_fresh = out_dir / ".mvd_Longform_Mix_deadbeef.part.mp4"
+    own_crashed = out_dir / f".mvd_Longform_Mix..p{os.getpid()}_zzzz9999.part.mp4"
+    for p in (other_container, legacy_fresh, own_crashed):
+        p.write_bytes(b"part")
+    monkeypatch.setattr(mix_assemble, "_is_pid_alive", lambda pid: False)
+
+    assert mix_assemble._cleanup_orphan_mux_parts(final_output) == 1
+    assert other_container.exists() and legacy_fresh.exists()
+    assert not own_crashed.exists()  # this process's own non-active part needs no idle wait
+
+    _age(other_container)
+    _age(legacy_fresh)
+    assert mix_assemble._cleanup_orphan_mux_parts(final_output) == 2
+    assert not other_container.exists() and not legacy_fresh.exists()
+
+
 @needs_ffmpeg
 def test_orphan_part_cleanup_and_prune_segments_after_mux_via_api(
     tmp_path: Path, sample_png: bytes, sample_mp4: bytes
@@ -406,6 +438,7 @@ def test_orphan_part_cleanup_and_prune_segments_after_mux_via_api(
     target_stem = "Longform_Test_Mix_draft"
     stale_part = project.output_dir / f".mvd_{target_stem}_crashed99.part.mp4"
     stale_part.write_bytes(b"stale-crashed-mux-bytes")
+    _age(stale_part)
     unrelated_file = project.output_dir / "keep_me.mp4"
     unrelated_file.write_bytes(b"unrelated-output")
     symlink_target = tmp_path / "external_secret.mp4"
@@ -446,6 +479,7 @@ def test_orphan_cleanup_protects_sibling_stems_live_pids_and_enospc_variants(
         own_legacy,
     ):
         p.write_bytes(b"part")
+        _age(p)
 
     monkeypatch.setattr(mix_assemble, "_is_pid_alive", lambda pid: pid == 424242)
     with mix_assemble._ACTIVE_MUX_PARTS_LOCK:
