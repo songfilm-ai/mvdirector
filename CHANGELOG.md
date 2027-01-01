@@ -6,9 +6,65 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.19.0] - 2027-01-01
+
+Minor release: Mix Mode `visual_pacing` modes and an 8 s default loop clip (SF-178); compact, typed character prompts for reference-conditioned shots (SF-131); style-aware turnarounds, A/B candidate variety and explicit sheet layouts (SF-134, SF-133, SF-146); new deterministic QC for full-bleed borders and mid-clip dissolves (SF-120, SF-29); and lip-sync staging, vocal-effort and Vision QC direction-beat refinements (SF-128, SF-145, SF-28, SF-127).
+
+### Added
+
+- **Mix Mode `visual_pacing`** (#338, SF-178): `mix.visual_pacing` is `visual_acts`, `living_scene`, `unified_pool` or `per_track`.
+  - `visual_acts` groups mixes of 6+ tracks into 3–4 contiguous Acts (`planning.mix_planner.compute_visual_act_groups`) that share a world and palette. Each chapter cycles a deterministically shuffled pool of its Act's clips, anchored on its own lead clip and capped at 15, with a cooldown against the previous chapter. Mixes of 5 tracks or fewer keep one chapter per Act.
+  - `living_scene` plans one locked-camera ambient loop per track (`clips_per_segment` is forced to 1, `loop_blend` to `smoothstep`, camera-travel motion is scrubbed).
+  - `unified_pool` shuffles clips across the whole mix with the same adjacent-chapter cooldown.
+  - `per_track` is the previous behaviour.
+  - Pooling runs over manifest-declared shot ids, so remote workers rendering one chapter compute the same clip order and stamp as the host. The pacing mode and effective loop blend are part of each chapter segment stamp, so switching modes re-renders chapters on CPU without regenerating clips.
+- **Full-bleed border QC (`edge_border`)** (#330, SF-120): a deterministic NumPy/PIL still check (`qc/borders.py`) for letterbox/pillarbox bars, uniform perimeter frames, rounded-corner masks, film-edge sprocket strips and chromatic edge bars. It is configured with `qc.image.edge_border_check` (default `true`) and `qc.image.edge_border_hard` (default `false`: advisory, weight 0). It is skipped when `video.letterbox_aspect` is set or the new typed `ShotSpec.framing_device` is true. Border-only hard failures route to `repair_still` with a full-bleed edge-extension instruction.
+- **Mid-clip dissolve QC (`temporal_dissolve`)** (#329, SF-29 Item 4): a deterministic multi-window detector for crossfades, dip-to-black/white soft cuts and gradual scene morphs inside single-take clips, robust to pans, zooms and lighting changes. It is a hard check on shots without `allow_cuts`, and configured with `qc.video.dissolve_detection_enabled` (default `true`) and `qc.video.dissolve_struct_sim_max` (default `0.45`).
+- **Explicit reference-sheet layouts** (#327, SF-146): `api.lock_reference(..., layout=...)`, `mvd reference lock --layout row|grid|columns|headless_3panel|auto` and the `layout` argument of the MCP tool `mvd_lock_reference`.
+  - Candidates record their layout in an `<image>.layout.json` sidecar, which `lock_reference` and `audit_reference_sheet` now honour. A 2x2 grid candidate therefore locks cleanly on a default `reference.layout: row` project.
+  - The effective layout is persisted as `ReferenceSet.layout` and forwarded to turnaround-video generation.
+  - `auto` refuses ambiguous aspect ratios, and an unannotated square portrait still raises `ConfigError` unless `--single` is used.
+- **Realism helpers** (#328, SF-134): `api.is_realistic_visual_style(*texts, is_realistic_style=None)` and `api.is_manifest_realistic_style(manifest)`. The typed `is_realistic_style` flag is authoritative. Without it, a compact negation-aware fallback reads the style text, so "no photoreal", for example, is not realistic.
+- **Solo lip-sync listener-bleed warning** (#335, SF-145): `api.check_solo_lipsync_listener_bleed_risk(manifest, shot_ids=None)` returns `ListenerBleedWarning`s for multi-person solo-singer `lipsync` shots without safe silent-listener staging. The warnings appear in `check_assets()` pre-render warnings and in `plan_lint` telemetry (`solo_lipsync_listener_bleed`).
+- **Vocal effort tiers** (#333, SF-28): `VocalDynamics.effort_tier` (`intimate` / `moderate` / `belt_peak`) and `VocalDynamics.minor_key_somber`.
+  - Tiers come from stem-autopsy regimes, or else from per-shot bar intensity relative to the song's vocal p10–p90 spread.
+  - Lip-sync stills get a hands-free, tier-matched physical effort clause. Somber minor-key peaks drop smiles unless `ShotSpec.smile_intended` is set.
+  - Flat or frozen vocal delivery in QC retries with `RetryOverride.vocal_effort_boost`.
+- **Prop condition invariants** (#333, SF-28): `PropDesign.condition_invariant` locks a recurring hero prop's physical condition across shots. B-roll stills of a prop without a locked plate fall back to an approved performance still featuring it. Still Vision QC also checks physical plausibility: malformed repeating mechanisms, impossible ignition sources and substituted materials.
+- **Typed chest-up wardrobe** (#320, SF-131): `WardrobeState.upper_body` and `WardrobeState.upper_body_source_hash`. Close-up and medium-close prompts and Vision QC use the typed chest-up look, and ignore it once the description or accessories change.
+- **Compaction telemetry** (#322, SF-131): `CompiledAttempt.budget_compactions` records clean semantic compaction separately from `budget_drops`. `CompiledAttempt.effective_word_budget` is checked by `check_shot_invariants`.
+- **Direction-beat severity** (#334, SF-127): `DirectionBeatCheck.severity` (`hard` / `soft`) and `present_in_frame1`, with the new metrics `beats_hard_failed`, `beats_soft_missed`, `beats_soft_reversed`, `beats_soft_failed`, `beats_soft_failed_<aspect>` and `beats_waived_frame1`.
+
 ### Changed
 
-- **Default identity anchor mode with character references (SF-131):** `resolve_shot_intent` now defaults to `IdentityAnchorMode.MINIMAL` whenever a character reference sheet is attached (`reference_attached=True`), regardless of `pin_character_details` (which continues controlling `Always:` invariant pinning). Still/motion prompt helpers now set `reference_attached` strictly from character-reference roles (`reference_image*`, `reference_face*`, `reference_profile*`, `reference_three_quarter*`, `reference_video*`), so shots bound only to set plates or prop images keep `IdentityAnchorMode.FULL`. Explicit `ShotSpec.identity_anchor_mode` or `PromptDialectSpec.identity_anchor_mode` overrides continue to take precedence.
+- **Mix Mode defaults** (#338, SF-178): the default `mix.clip_seconds` is now `8.0` (was `6.0`). New projects created with `mvd init` / `api.init_project` get `mix.visual_pacing: visual_acts` from the starter template. The schema default is `per_track`, so existing `project.yaml` files without the key keep per-track assembly.
+- **Default identity anchor with character references** (#321, SF-131): `resolve_shot_intent` now defaults to `IdentityAnchorMode.MINIMAL` whenever a character reference sheet is attached, regardless of `pin_character_details`, which still controls `Always:` pinning. Only character-reference roles (`reference_image*`, `reference_face*`, `reference_profile*`, `reference_three_quarter*`, `reference_video*`) count, so shots bound only to set plates or props keep `FULL`. Explicit `ShotSpec` or dialect `identity_anchor_mode` overrides still win.
+- **Prompt budget packing** (#322, #323, SF-131):
+  - Still prompts use a two-pass packer. Compact floors for every tier are admitted first, then full-text upgrades, so `Lighting:` / `Style:` can no longer evict the scene.
+  - Adds a compact Style/Palette digest that keeps `Color tone:`, net-cost deduplication of pinned invariants against appearance, and an 18–28-word reserve for `FULL` solo shots.
+  - Solo shots drop appearance clauses that `still_scene` already states word for word (multi-word, whole-phrase matches only; never on multi-cast shots).
+  - Prompts whose clauses set no `compact_text` keep the previous single-pass behaviour.
+- **Still prompt hygiene** (#320, SF-131): `hand_invariants` are gated on valid `MotionFacts` (omitted on face-only close-ups), `camera on center side` is no longer emitted, and accessories are scrubbed separately from base wardrobe, so no `Accessories:` label leaks. `prompt_lint` flags `camera_on_center_side`, `wearing_accessories_label` and `period_comma_join`.
+- **Style-aware turnarounds** (#328, SF-134): sheet, derived, state, seed and turnaround-video prompts carry `Style:`. Stylized styles drop "Natural skin texture" and preserve structural identity rather than photographic skin. Turnaround Vision QC requires a uniform rendering medium across panels and exempts a `Look:`-requested medium translation from source photos.
+- **A/B reference candidates** (#331, SF-133): candidate 2+ directives are front-loaded ahead of appearance and wardrobe, right after the layout header, instead of appended at the tail. Candidate seeds are now dispersed with `knuth_seed(base_seed, index)` instead of `base_seed + index`. Candidate 0 keeps its seed; **reruns of a multi-candidate batch will not reproduce earlier candidates 1..N**.
+- **Polyphony lip-sync guard** (#332, SF-128): high lip-sync intent (`max_lipsync_share` unset or `>= 0.90`) is no longer demoted for background polyphony; genuine overlapping speaker turns still are. Stacked-vocal verses in explicitly single-speaker sections are protected before thinning. Multi-singer section headers (`[Chorus: A, B and C]`, `[Bridge: All]`) are parsed in full, and explicit ensembles are never demoted.
+- **Solo lip-sync staging and OTS** (#335, SF-145): silent-listener steering now covers every solo-vocalist multi-person lip-sync section, not only verses. Over-the-shoulder framing is cleared on 3+ person shots (respecting `user_locked_type` and raw overrides). OTS stills get an affirmative anti-cloning clause (`ots_staging`), and Vision QC flags a foreground silhouette that clones a midground cast member (`subject_count`).
+- **Direction-beat tiering** (#334, SF-127): only hard beats (`mouth_state`, `camera_move`, `prop_or_framing`, and `primary_action` / `gaze_or_pose` when hard or unspecified) cap `vision_spec` below its hard minimum. Soft acting beats apply a ranking penalty of 0.03 per beat, capped at 0.06, and never fail a passing take. On approved-Frame-1 video, `gaze_or_pose` and `mouth_state` beats already present in Frame 1 are waived. `beats_missed` / `beats_reversed` now count hard beats only.
+- **Anthropic streaming** (#326, SF-143): the Anthropic backend uses `messages.stream()` when available, so long planning calls keep proxies alive, and falls back to `messages.create()` for clients without it. Mid-stream timeouts map to `LLMUnavailableError`; corrupt streams map to `LLMError`.
+- **Planner system prompts** (#333, #334, #335): `BIBLE_SYSTEM` and `SHOTS_SYSTEM` translate negative acting bans into positive staging, restrict OTS to two-person shots, and preserve hero-prop condition. Both stay under 600 words.
+
+### Fixed
+
+- **Accidental grid rejection** (#327, SF-146): 1536x1536 grid candidates, including `seed_from_photos(..., lock=False)`, no longer fail to lock on default row-layout projects.
+- **Negated realism cues** (#328, SF-134): phrases such as "not photoreal" no longer count as realistic in the legacy text fallback.
+- **Dangling punctuation** (#320, #331): `., ` / `.; ` joins in still prompts and `..` / `.,` in sheet clause joins are normalized, preserving abbreviations.
+
+### Compatibility
+
+- `schemas/manifest.schema.json` is regenerated for `WardrobeState.upper_body` / `upper_body_source_hash`, `ShotSpec.framing_device`, `ReferenceSet.layout`, `PropDesign.condition_invariant`, `VocalDynamics.effort_tier` / `minor_key_somber` and `RetryOverride.vocal_effort_boost`. All are optional, and existing manifests load unchanged.
+- The new `project.yaml` keys (`mix.visual_pacing`, `qc.image.edge_border_check` / `edge_border_hard`, `qc.video.dissolve_detection_enabled` / `dissolve_struct_sim_max`) are optional. `edge_border` is advisory by default. `temporal_dissolve` is hard by default; set `qc.video.dissolve_detection_enabled: false` to restore the previous video QC.
+- Multi-candidate reference, plate and prop batches draw different seeds for candidates 1..N (see SF-133 above).
+- Character-referenced shots render shorter `MINIMAL` identity anchors unless a profile or shot pins `identity_anchor_mode: full`.
 
 ## [2.18.0] - 2026-12-31
 

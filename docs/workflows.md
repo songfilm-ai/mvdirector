@@ -114,7 +114,7 @@ prompts to fit that workflow without hardcoding model quirks in core code:
 | `field_order` | `[]` | Optional still clause order (e.g. `framing`, `scene`, `character`, `setting`, `lighting`, `style`, `refs`, `cue`) |
 | `frame_suffix` | `null` | Optional framing suffix template supporting `{aspect}` |
 | `suppress_no_text_when_diegetic` | `true` | Omits `"no text overlays"` clauses when a shot specifies `diegetic_text` |
-| `identity_anchor_mode` | `null` | Default identity-anchor density when a character reference sheet is attached |
+| `identity_anchor_mode` | `null` | Default identity-anchor density when a character reference sheet is attached. When unset, character-referenced shots use `minimal` (since v2.19.0) and shots without a character reference use `full`; `ShotSpec.identity_anchor_mode` overrides both |
 | `weak_at` | `[]` | Declared capability weaknesses triggering clean render-time prompt degradation |
 | `prompt_expansion_mode` | `null` | Optional generic prompt-expansion mode forwarded by workflow adapters |
 | `drop_prompt_on_audio_lipsync` | `false` | Omit text prompt payloads on purely audio-driven lip-sync workflows |
