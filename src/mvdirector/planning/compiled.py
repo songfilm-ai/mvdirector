@@ -48,10 +48,10 @@ from mvdirector.models import (
 )
 from mvdirector.planning.renderer import (
     PRE_ONSET_SILENCE_MIN_SECONDS,
-    render_motion_prompt_with_report,
+    render_motion_prompt_detailed,
     render_negative_prompt,
     render_semantic_qc_prompt,
-    render_still_prompt_with_report,
+    render_still_prompt_detailed,
 )
 from mvdirector.planning.resolver import (
     ClampRecord,
@@ -257,6 +257,7 @@ class CompiledAttempt(StrictModel):
     still_matches_spec: bool = True
     motion_matches_spec: bool = True
     mirror_staging: bool = False
+    framing_device: bool = False
     contains_people: bool | None = None
     subject_locomotion: SubjectLocomotion | None = None
     lighting_change: LightingChange | None = None
@@ -279,6 +280,8 @@ class CompiledAttempt(StrictModel):
     qc_semantic_prompt: str = ""
     clamps: list[str] = Field(default_factory=list)
     budget_drops: list[str] = Field(default_factory=list)
+    budget_compactions: list[str] = Field(default_factory=list)
+    effective_word_budget: int | None = None
     resolved_intent_digest: str = ""
 
 
@@ -890,16 +893,21 @@ def resolve_shot_staging(
     return staging
 
 
-def _format_clamp_codes(clamps: Sequence[ClampRecord]) -> tuple[list[str], list[str]]:
+def _format_clamp_codes(
+    clamps: Sequence[ClampRecord],
+) -> tuple[list[str], list[str], list[str]]:
     clamp_codes: list[str] = []
     budget_drops: list[str] = []
+    budget_compactions: list[str] = []
     for c in clamps:
         code = f"{c.constraint}:{c.axis}->{c.clamped_to}"
         if c.constraint == "prompt_budget":
             budget_drops.append(code)
+        elif c.constraint == "prompt_compacted":
+            budget_compactions.append(code)
         else:
             clamp_codes.append(code)
-    return clamp_codes, budget_drops
+    return clamp_codes, budget_drops, budget_compactions
 
 
 def _compute_digest(payload: Mapping[str, object]) -> str:
@@ -939,7 +947,7 @@ def render_compiled_attempt(
     human_props = _humanize_bound_prop_names(manifest, bound_prop_names)
     roles_list = list(bound_ref_roles)
     if kind is AssetKind.STILL:
-        gen_prompt, budget_clamps = render_still_prompt_with_report(
+        gen_prompt, budget_clamps, eff_word_budget = render_still_prompt_detailed(
             resolved,
             dialect=dialect,
             bound_references=roles_list or None,
@@ -952,7 +960,7 @@ def render_compiled_attempt(
             pre_onset_silence_min_seconds=pre_onset_silence_min_seconds,
         )
     else:
-        gen_prompt, budget_clamps = render_motion_prompt_with_report(
+        gen_prompt, budget_clamps, eff_word_budget = render_motion_prompt_detailed(
             resolved,
             dialect=dialect,
             bound_references=roles_list or None,
@@ -986,7 +994,7 @@ def render_compiled_attempt(
     eff_unbind_props = list(dict.fromkeys([*resolved.unbind_props, *unbind_props]))
 
     all_clamps = [*resolved.clamps, *budget_clamps]
-    clamp_codes, budget_drops = _format_clamp_codes(all_clamps)
+    clamp_codes, budget_drops, budget_compactions = _format_clamp_codes(all_clamps)
     pre_onset_silence = (
         resolved.vocal_dynamics.pre_onset_silence_seconds
         if resolved.vocal_dynamics is not None
@@ -1040,6 +1048,7 @@ def render_compiled_attempt(
             and spec.mirror_staging
             and shot.composited_surface != "mirror"
         ),
+        framing_device=bool(spec is not None and spec.framing_device),
         contains_people=spec.contains_people if (spec is not None and still_ok) else None,
         subject_locomotion=spec.subject_locomotion if (spec is not None and motion_ok) else None,
         lighting_change=spec.lighting_change if (spec is not None and motion_ok) else None,
@@ -1066,6 +1075,8 @@ def render_compiled_attempt(
         qc_semantic_prompt=qc_prompt,
         clamps=clamp_codes,
         budget_drops=budget_drops,
+        budget_compactions=budget_compactions,
+        effective_word_budget=eff_word_budget,
         resolved_intent_digest=_compute_digest(digest_input),
         **flags,  # type: ignore[arg-type]
     )
