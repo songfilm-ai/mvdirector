@@ -27,6 +27,7 @@ from mvdirector.models import (
     SetWeather,
     ShotType,
     allows_receding_rear_crowd,
+    sanitize_prompt_text,
 )
 from mvdirector.planning.resolver import (
     ClampRecord,
@@ -34,6 +35,7 @@ from mvdirector.planning.resolver import (
     find_camera_move_matches,
     has_empty_of_people_phrase,
 )
+from mvdirector.planning.wardrobe import _DASH_TABLE as _WARDROBE_DASH_TABLE
 from mvdirector.planning.wardrobe import contains_whole_phrase
 
 if TYPE_CHECKING:
@@ -1532,9 +1534,86 @@ def _split_invariant_phrases(text: str) -> list[str]:
     return phrases
 
 
-def _dedup_invariants_against_text(invariants: str, emitted_text: str) -> str:
+def _strip_scene_lead(text: str, words: tuple[str, ...] = ("and", "with")) -> str:
+    parts = text.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() in words:
+        return parts[1].strip()
+    return text.strip()
+
+
+def _is_scene_dedup_eligible(phrase: str) -> bool:
+    """Require multi-word phrases (>=2 words) to avoid single-word scene homonyms."""
+    return len(phrase.split()) >= 2
+
+
+def _is_scene_word_char(ch: str) -> bool:
+    """Treat hyphens as word-internal so 'rose-gold ring' never matches 'gold ring'."""
+    return ch.isalnum() or ch in ("_", "-")
+
+
+def _contains_scene_whole_phrase(phrase: str, scene_text: str) -> bool:
+    """Case-insensitive exact whole-phrase match against ``scene_text`` without 80-char cutoff."""
+    cleaned = sanitize_prompt_text(phrase or "", max_chars=0).translate(_WARDROBE_DASH_TABLE)
+    needle = " ".join(cleaned.strip(" ,;.").split()).casefold()
+    haystack = " ".join((scene_text or "").translate(_WARDROBE_DASH_TABLE).split()).casefold()
+    if not needle or not haystack:
+        return False
+    nlen, hlen = len(needle), len(haystack)
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx < 0:
+            return False
+        left_ok = idx == 0 or not _is_scene_word_char(haystack[idx - 1])
+        right_ok = (idx + nlen) == hlen or not _is_scene_word_char(haystack[idx + nlen])
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
+def _dedup_appearance_against_scene(appearance: str, scene_text: str) -> tuple[str, str]:
+    """Drop standalone appearance clauses already stated verbatim in solo ``scene_text``.
+
+    Returns ``(kept_appearance, dropped_clauses_text)``; preserves original punctuation when no
+    clause is dropped, and hands dropped clauses back so short invariants covered by them are
+    never re-exposed in ``Always:``.
+    """
+    raw = _clean_char_piece(appearance)
+    if not raw or not scene_text:
+        return raw, ""
+    clauses = _split_appearance_clauses(raw)
+    kept: list[str] = []
+    dropped: list[str] = []
+    dropped_first = False
+    for idx, clause in enumerate(clauses):
+        probe = _strip_scene_lead(clause)
+        if (
+            probe
+            and _is_scene_dedup_eligible(probe)
+            and _contains_scene_whole_phrase(probe, scene_text)
+        ):
+            dropped.append(probe)
+            if idx == 0:
+                dropped_first = True
+            continue
+        kept.append(clause)
+    if not dropped:
+        return raw, ""
+    if kept and dropped_first:
+        kept[0] = _strip_scene_lead(kept[0])
+    elif kept and _strip_scene_lead(raw, ("and",)) == raw:
+        kept[0] = _strip_scene_lead(kept[0], ("and",))
+    return ", ".join(c for c in kept if c), ", ".join(dropped)
+
+
+def _dedup_invariants_against_text(
+    invariants: str,
+    emitted_text: str,
+    *,
+    inv_phrases: Sequence[str] | None = None,
+) -> str:
     """Drop invariant phrases already contained whole-phrase inside ``emitted_text``."""
-    phrases = _split_invariant_phrases(invariants)
+    phrases = list(inv_phrases) if inv_phrases is not None else _split_invariant_phrases(invariants)
     return ", ".join(
         p for p in phrases if not emitted_text or not contains_whole_phrase(p, emitted_text)
     )
@@ -1547,9 +1626,12 @@ def _allocate_appearance_and_invariants(
     combined_cap: int,
     clause0_cap: int,
     max_app_words: int | None = None,
+    inv_phrases: Sequence[str] | None = None,
 ) -> tuple[str, str, bool]:
     """One-pass net-cost allocation keeping pinned invariants intact and deduplicated."""
-    inv_phrases = _split_invariant_phrases(invariants)
+    parsed_inv = (
+        list(inv_phrases) if inv_phrases is not None else _split_invariant_phrases(invariants)
+    )
     app_clauses = _split_appearance_clauses(_clean_char_piece(appearance)) if appearance else []
 
     def _total_words(kept_app: Sequence[str], rem_inv: Sequence[str]) -> int:
@@ -1558,7 +1640,7 @@ def _allocate_appearance_and_invariants(
         return app_w + inv_w
 
     kept_app: list[str] = []
-    remaining_inv = list(inv_phrases)
+    remaining_inv = list(parsed_inv)
     invariants_compacted = False
 
     if app_clauses:
@@ -1707,6 +1789,23 @@ def _render_character_clause_detailed(
         clean_inv = (
             _clean_char_piece(char.invariants) if (char.invariants and not face_hidden) else ""
         )
+        inv_phrases = _split_invariant_phrases(clean_inv) if clean_inv else []
+        if solo and scene_text:
+            dropped_app = ""
+            if clean_app:
+                clean_app, dropped_app = _dedup_appearance_against_scene(clean_app, scene_text)
+            if inv_phrases:
+                inv_phrases = [
+                    p
+                    for p in inv_phrases
+                    if not (
+                        (
+                            _is_scene_dedup_eligible(p)
+                            and _contains_scene_whole_phrase(p, scene_text)
+                        )
+                        or (dropped_app and contains_whole_phrase(p, dropped_app))
+                    )
+                ]
         if compact:
             out_app, out_inv, inv_comp = _allocate_appearance_and_invariants(
                 clean_app,
@@ -1714,6 +1813,7 @@ def _render_character_clause_detailed(
                 combined_cap=combined_cap,
                 clause0_cap=clause0_cap,
                 max_app_words=compact_app_cap,
+                inv_phrases=inv_phrases,
             )
             if inv_comp:
                 any_inv_compacted = True
@@ -1738,11 +1838,19 @@ def _render_character_clause_detailed(
         elif is_full:
             out_app = clean_app
             out_wardrobe = clean_wardrobe
-            out_inv = _dedup_invariants_against_text(clean_inv, out_app) if clean_inv else ""
+            out_inv = (
+                _dedup_invariants_against_text(clean_inv, out_app, inv_phrases=inv_phrases)
+                if inv_phrases
+                else ""
+            )
         else:
             out_app = _condense_clauses(clean_app, max_words=max_app_words) if clean_app else ""
             out_wardrobe = clean_wardrobe
-            out_inv = _dedup_invariants_against_text(clean_inv, out_app) if clean_inv else ""
+            out_inv = (
+                _dedup_invariants_against_text(clean_inv, out_app, inv_phrases=inv_phrases)
+                if inv_phrases
+                else ""
+            )
 
         if is_full:
             if out_app:

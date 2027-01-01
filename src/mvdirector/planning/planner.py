@@ -19,7 +19,7 @@ import statistics
 import unicodedata
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -37,6 +37,7 @@ from mvdirector.audio.lyrics import (
     parse_lyrics,
     section_cue,
     section_singers,
+    split_singer_list_parts,
     tokenize,
 )
 from mvdirector.audio.stem_pack import active_stems_in_span
@@ -1894,7 +1895,20 @@ def direct_manifest_shots(
     )
     polyphonic_demoted = 0
     polyphonic_guard_active: bool | None = None
+    polyphonic_exempt_sections: set[str] = set()
     if video_style is VideoStyle.LIPSYNC and config.planning.suppress_polyphonic_lipsync:
+        eff_poly_spans = _effective_polyphonic_spans(
+            analysis,
+            lyrics_text=lyrics_text,
+            max_lipsync_share=config.planning.max_lipsync_share,
+        )
+        polyphonic_exempt_sections = _stacked_polyphonic_sections(
+            manifest.shots,
+            analysis,
+            eff_poly_spans,
+            manifest.characters,
+            solo_vocals=solo_vocals,
+        )
         polyphonic_demoted, polyphonic_guard_active = _demote_polyphonic_solo_lipsync(
             manifest.shots,
             analysis,
@@ -1902,6 +1916,8 @@ def direct_manifest_shots(
             voice_map,
             lyrics_text=lyrics_text,
             solo_vocals=solo_vocals,
+            max_lipsync_share=config.planning.max_lipsync_share,
+            exempt_sections=polyphonic_exempt_sections,
         )
     elif video_style is VideoStyle.LIPSYNC:
         polyphonic_guard_active = False
@@ -1975,6 +1991,7 @@ def direct_manifest_shots(
         solo_vocals=solo_vocals,
         lyrics_text=lyrics_text,
         polyphonic_guard_active=polyphonic_guard_active,
+        polyphonic_exempt_sections=polyphonic_exempt_sections,
         prompt_event_sink=prompt_event_sink,
     )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
@@ -2780,29 +2797,159 @@ def _demote_shot_for_polyphony(shot: Shot) -> None:
         update_shot_spec(shot, mouth_state=MouthStateMode.CLOSED)
 
 
+_HIGH_LIPSYNC_SHARE_BYPASS = 0.90
+
+
+def _is_high_lipsync_intent(max_lipsync_share: float | None) -> bool:
+    """True when the user selected 'Every sung line' (``None``) or >= 90% lip-sync coverage."""
+    return max_lipsync_share is None or max_lipsync_share >= _HIGH_LIPSYNC_SHARE_BYPASS - _SHARE_EPS
+
+
+def _is_explicit_ensemble_section(
+    section: str | None,
+    characters: dict[str, Character],
+    *,
+    solo_vocals: bool = False,
+) -> bool:
+    """True when ``section`` explicitly tags 2+ vocalists or an ensemble/unison chorus."""
+    if solo_vocals or not section or len(characters) < 2:
+        return False
+    if section_singers(section) is None:
+        return True
+    # Count only cast-matched singers so a capitalised performance note ("Verse: Maya, Live")
+    # is never mistaken for a second vocalist.
+    return len(_section_named_singers(section, characters)) >= 2
+
+
+def _effective_polyphonic_spans(
+    analysis: Analysis | None,
+    *,
+    lyrics_text: str = "",
+    max_lipsync_share: float | None = 0.35,
+) -> list[TimeSpan]:
+    """Return polyphonic spans enforced for ``max_lipsync_share``.
+
+    Under normal budgets (< 0.90), enforces both acoustic ``polyphonic_windows`` and multi-voice
+    diarization turn overlaps. Under 'Every sung line' (``None``) or high lip-sync share
+    (``>= 0.90``), background ``polyphonic_windows`` do not demote lyric-bearing shots; only
+    true multi-voice speaker-turn overlaps remain active so an unattributed duet clash does not
+    animate the wrong speaker on a single face.
+    """
+    if analysis is None:
+        return []
+    if not _is_high_lipsync_intent(max_lipsync_share):
+        return _polyphonic_vocal_spans(analysis, lyrics_text)
+    if _has_multi_voice_evidence(analysis, lyrics_text) and analysis.vocal_turns:
+        turn_spans = _polyphonic_spans_from_turns(
+            analysis.vocal_turns,
+            min_duration=0.50,
+            merge_gap=0.30,
+        )
+        return _merge_time_spans(turn_spans) if turn_spans else []
+    return []
+
+
+def _is_pure_choir_forced_solo(
+    analysis: Analysis | None,
+    lyrics_text: str,
+    *,
+    solo_vocals: bool,
+) -> bool:
+    """True for a 100% ``BOTH_VOICES`` multi-voice track with no solo voices forced solo."""
+    if not solo_vocals or analysis is None or not analysis.vocal_turns:
+        return False
+    solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    return not solo_voices and not has_multiple_section_singers(analysis, lyrics_text)
+
+
+def _stacked_polyphonic_sections(
+    shots: Sequence[Shot],
+    analysis: Analysis | None,
+    poly_spans: Sequence[TimeSpan],
+    characters: dict[str, Character],
+    *,
+    solo_vocals: bool = False,
+) -> set[str]:
+    """Return single-speaker-tagged sections whose >50% polyphony indicates stacked vocals.
+
+    Requires at least 2 ``LIPSYNC`` shots in the section so a single-shot colliding duet bridge
+    is not mistaken for a double-tracked solo verse.
+    """
+    if not poly_spans:
+        return set()
+    by_section: dict[str, list[Shot]] = {}
+    for shot in shots:
+        if shot.type is not ShotType.LIPSYNC or not shot.section:
+            continue
+        if not _section_is_explicit_tag(shot.section):
+            continue
+        if _is_explicit_ensemble_section(shot.section, characters, solo_vocals=solo_vocals):
+            continue
+        sec_cues = section_singers(shot.section)
+        named = _section_named_singers(shot.section, characters) if characters else []
+        if not ((sec_cues is not None and len(sec_cues) == 1) or len(named) == 1):
+            continue
+        by_section.setdefault(shot.section, []).append(shot)
+
+    exempt: set[str] = set()
+    for sec, sec_shots in by_section.items():
+        if len(sec_shots) < 2:
+            continue
+        total_dur = sum(s.duration for s in sec_shots)
+        if total_dur <= 0.0:
+            continue
+        poly_dur = sum(
+            s.duration for s in sec_shots if _shot_polyphony_metrics(s, analysis, poly_spans)[3]
+        )
+        if poly_dur > 0.50 * total_dur:
+            exempt.add(sec)
+    return exempt
+
+
 def _should_enforce_polyphonic_demotion(
     shots: Sequence[Shot],
     analysis: Analysis | None,
     poly_spans: Sequence[TimeSpan],
     *,
     lyrics_text: str = "",
+    characters: dict[str, Character] | None = None,
+    solo_vocals: bool = False,
 ) -> bool:
-    """Return False on single-singer tracks where >50% of ``LIPSYNC`` duration is polyphonic."""
+    """Return False when >50% of solo ``LIPSYNC`` duration is polyphonic (stacked vocals).
+
+    Applies to both single-singer tracks and multi-vocalist tracks (measured across non-ensemble
+    solo ``LIPSYNC`` shots, while still enforcing demotion on pure ``BOTH_VOICES`` choirs forced
+    to a single cast member).
+    """
     if not poly_spans:
         return False
-    if _has_multi_voice_evidence(analysis, lyrics_text):
+    if _is_pure_choir_forced_solo(analysis, lyrics_text, solo_vocals=solo_vocals):
         return True
-    lipsync_shots = [s for s in shots if s.type is ShotType.LIPSYNC]
-    total_dur = sum(s.duration for s in lipsync_shots)
+    chars = characters or {}
+    multi_voice = _has_multi_voice_evidence(analysis, lyrics_text)
+    solo_lipsync_shots = [
+        s
+        for s in shots
+        if s.type is ShotType.LIPSYNC
+        and not (
+            multi_voice and _is_explicit_ensemble_section(s.section, chars, solo_vocals=solo_vocals)
+        )
+    ]
+    total_dur = sum(s.duration for s in solo_lipsync_shots)
     if total_dur <= 0.0:
         return False
+    if multi_voice and len(solo_lipsync_shots) < 2:
+        return True
     poly_dur = sum(
-        s.duration for s in lipsync_shots if _shot_polyphony_metrics(s, analysis, poly_spans)[3]
+        s.duration
+        for s in solo_lipsync_shots
+        if _shot_polyphony_metrics(s, analysis, poly_spans)[3]
     )
     if poly_dur > 0.50 * total_dur:
         log.info(
-            "Skipping polyphonic lip-sync demotion on single-singer track "
-            "(polyphonic share %.0f%% > 50%% indicates stacked/double-tracked vocals)",
+            "Skipping polyphonic lip-sync demotion on %s track "
+            "(solo polyphonic share %.0f%% > 50%% indicates stacked/double-tracked vocals)",
+            "multi-singer" if multi_voice else "single-singer",
             100.0 * poly_dur / total_dur,
         )
         return False
@@ -2817,24 +2964,46 @@ def _demote_polyphonic_solo_lipsync(
     *,
     lyrics_text: str = "",
     solo_vocals: bool = False,
+    max_lipsync_share: float | None = 0.35,
+    exempt_sections: Collection[str] | None = None,
 ) -> tuple[int, bool]:
     """Demote solo ``LIPSYNC`` shots on polyphonic windows before ``_thin_lipsync``.
 
     Returns ``(demoted_count, guard_active)`` where ``guard_active`` tells ``_direct_shots``
     whether its post-direction backstop should enforce polyphony demotion (False when
-    single-singer stacked-vocal protection suppressed demotion for the track).
+    stacked-vocal protection or high lip-sync intent suppressed demotion for the track).
     """
-    poly_spans = _polyphonic_vocal_spans(analysis, lyrics_text)
+    poly_spans = _effective_polyphonic_spans(
+        analysis, lyrics_text=lyrics_text, max_lipsync_share=max_lipsync_share
+    )
     if not poly_spans:
         return 0, False
     lipsync_shots = [s for s in shots if s.type is ShotType.LIPSYNC]
     if len(lipsync_shots) <= 1:
         return 0, False
     if not _should_enforce_polyphonic_demotion(
-        shots, analysis, poly_spans, lyrics_text=lyrics_text
+        shots,
+        analysis,
+        poly_spans,
+        lyrics_text=lyrics_text,
+        characters=characters,
+        solo_vocals=solo_vocals,
     ):
         return 0, False
 
+    stacked_secs = (
+        set(exempt_sections)
+        if exempt_sections is not None
+        else _stacked_polyphonic_sections(
+            shots, analysis, poly_spans, characters, solo_vocals=solo_vocals
+        )
+    )
+    if stacked_secs:
+        log.info(
+            "Skipping polyphonic lip-sync demotion on %d stacked-vocal solo section(s): %s",
+            len(stacked_secs),
+            ", ".join(sorted(stacked_secs)),
+        )
     candidates: list[tuple[Shot, float, float]] = []
     for shot in lipsync_shots:
         poly_overlap, poly_shot_ratio, _poly_sung_ratio, is_poly = _shot_polyphony_metrics(
@@ -2848,6 +3017,10 @@ def _demote_polyphonic_solo_lipsync(
                 shot.id,
                 poly_overlap,
             )
+            continue
+        if shot.section and shot.section in stacked_secs:
+            continue
+        if _is_explicit_ensemble_section(shot.section, characters, solo_vocals=solo_vocals):
             continue
         resolved_singers = _resolve_shot_singers(
             shot,
@@ -2885,7 +3058,6 @@ def _demote_polyphonic_solo_lipsync(
     return len(candidates), True
 
 
-_HIGH_LIPSYNC_SHARE_BYPASS = 0.90
 _NON_FRONTAL_FACE_VISIBILITIES = frozenset(
     {
         FaceVisibilityMode.THREE_QUARTER,
@@ -7011,16 +7183,45 @@ def _resolve_designator_cue(
 def _section_named_singers(label: str, characters: dict[str, Character]) -> list[str]:
     """Characters named as singers by a section label, ignoring its performance notes.
 
-    A cue lists its singers before the first comma; what follows is direction, so "Bridge: the
-    Winder, turning gently to Ned" names only the Winder (as ``singers_in_cue`` reads it).
-    Falls back to the label minus those notes when the cue names nobody ("Ned's Verse: softly").
+    Consumes comma-separated multi-singer lists ("Final Chorus: Aria, Bram and Claire" or
+    "Chorus: Aria, Bram, and Claire") while stopping at trailing stage directions
+    ("Bridge: the Winder, turning gently to Ned"). Falls back to the label minus those notes
+    when the cue names nobody ("Ned's Verse: softly").
     """
     cue, _ = section_cue(label)
-    head, _, notes = cue.partition(",")
-    named = _characters_in_text(head, characters)
+    if not cue:
+        return []
+    segments = [seg.strip() for seg in cue.split(",")]
+    head_parts: list[str] = [segments[0]] if segments else []
+    for seg in segments[1:]:
+        if not seg:
+            continue
+        sub_parts = split_singer_list_parts(seg)
+        if not sub_parts:
+            break
+        seg_ok = True
+        for part in sub_parts:
+            part_chars = _characters_in_text(part, characters)
+            if not part_chars:
+                seg_ok = False
+                break
+            part_tokens = set(_alnum_tokens(part))
+            matched_tokens: set[str] = set()
+            for cid in part_chars:
+                matched_tokens.update(_alnum_tokens(characters[cid].name))
+                matched_tokens.update(_alnum_tokens(cid))
+            if not part_tokens or not (part_tokens <= matched_tokens):
+                seg_ok = False
+                break
+        if seg_ok:
+            head_parts.append(seg)
+        else:
+            break
+    head_text = ", ".join(head_parts)
+    named = _characters_in_text(head_text, characters)
     if named:
         return named
-    notes = notes.strip()
+    notes = ", ".join(segments[len(head_parts) :]).strip()
     return _characters_in_text(label.replace(notes, "") if notes else label, characters)
 
 
@@ -7279,7 +7480,12 @@ def _resolve_shot_singers(
             len(sec_singers) >= 2
             and share >= 0.85
             and seconds >= 0.25
+            and len(sec_singers) < 3
             and not _is_full_cast_ensemble_cue(shot.section)
+            and not (
+                analysis.polyphonic_windows
+                and _shot_polyphony_metrics(shot, analysis, analysis.polyphonic_windows)[3]
+            )
         ):
             return [acoustic_char]
         if len(sec_singers) == 1 and share >= 0.85:
@@ -7918,6 +8124,7 @@ def _direct_shots(
     solo_vocals: bool | None = None,
     lyrics_text: str = "",
     polyphonic_guard_active: bool | None = None,
+    polyphonic_exempt_sections: Collection[str] | None = None,
     prompt_event_sink: PromptEventSink | None = None,
 ) -> int:
     effective_solo_vocals = (
@@ -7950,7 +8157,15 @@ def _direct_shots(
     no_empty_cutaways = broll_limit_dur is not None and broll_limit_dur <= 0.0
     suppress_polyphony = bool(getattr(config.planning, "suppress_polyphonic_lipsync", True))
     is_ls_poly = config.planning.video_style is VideoStyle.LIPSYNC and suppress_polyphony
-    poly_spans = _polyphonic_vocal_spans(analysis, lyrics_text) if is_ls_poly else []
+    poly_spans = (
+        _effective_polyphonic_spans(
+            analysis,
+            lyrics_text=lyrics_text,
+            max_lipsync_share=config.planning.max_lipsync_share,
+        )
+        if is_ls_poly
+        else []
+    )
     enforce_polyphony = (
         False
         if not (is_ls_poly and poly_spans)
@@ -7958,8 +8173,28 @@ def _direct_shots(
             polyphonic_guard_active
             if polyphonic_guard_active is not None
             else _should_enforce_polyphonic_demotion(
-                manifest.shots, analysis, poly_spans, lyrics_text=lyrics_text
+                manifest.shots,
+                analysis,
+                poly_spans,
+                lyrics_text=lyrics_text,
+                characters=manifest.characters,
+                solo_vocals=effective_solo_vocals,
             )
+        )
+    )
+    exempt_poly_sections = (
+        set(polyphonic_exempt_sections)
+        if polyphonic_exempt_sections is not None
+        else (
+            _stacked_polyphonic_sections(
+                manifest.shots,
+                analysis,
+                poly_spans,
+                manifest.characters,
+                solo_vocals=effective_solo_vocals,
+            )
+            if enforce_polyphony
+            else set()
         )
     )
     polyphonic_backstop_demoted = 0
@@ -8106,6 +8341,9 @@ def _direct_shots(
                         poly_spans=poly_spans,
                         has_other_lipsync=other_lipsync,
                         lyrics_text=lyrics_text,
+                        exempt_sections=exempt_poly_sections,
+                        characters=manifest.characters,
+                        solo_vocals=effective_solo_vocals,
                     ):
                         polyphonic_backstop_demoted += 1
                 shot.wardrobe = wardrobe.assign(
@@ -8323,6 +8561,9 @@ def _direct_shots(
                             poly_spans=poly_spans,
                             has_other_lipsync=other_lipsync,
                             lyrics_text=lyrics_text,
+                            exempt_sections=exempt_poly_sections,
+                            characters=manifest.characters,
+                            solo_vocals=effective_solo_vocals,
                         ):
                             polyphonic_backstop_demoted += 1
             else:
@@ -10221,18 +10462,24 @@ def reconcile_polyphonic_solo_lipsync_shot(
     poly_spans: Sequence[TimeSpan] | None = None,
     has_other_lipsync: bool = True,
     lyrics_text: str = "",
+    exempt_sections: Collection[str] | None = None,
+    characters: dict[str, Character] | None = None,
+    solo_vocals: bool = False,
 ) -> bool:
     """Backstop: demote a solo ``LIPSYNC`` shot on a polyphonic window to ``PERFORMANCE``.
 
     Preserves ``LIPSYNC`` when ``user_locked_type`` is True, when 2+ singers are assigned
-    (duet two-shot), or when ``has_other_lipsync`` is False so a vocal track never drops to
-    zero lip-sync shots.
+    (duet/ensemble shot), when the shot belongs to an explicit ensemble or stacked-vocal
+    section, or when ``has_other_lipsync`` is False so a vocal track never drops to zero
+    lip-sync shots.
     """
     if (
         shot.type is not ShotType.LIPSYNC
         or not has_other_lipsync
         or shot.user_locked_type
         or len(shot.singers) >= 2
+        or (shot.section and exempt_sections and shot.section in exempt_sections)
+        or _is_explicit_ensemble_section(shot.section, characters or {}, solo_vocals=solo_vocals)
     ):
         return False
     spans = poly_spans if poly_spans is not None else _polyphonic_vocal_spans(analysis, lyrics_text)

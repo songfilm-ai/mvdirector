@@ -50,6 +50,7 @@ from mvdirector.models import (
     ReferenceSet,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.resolver import is_manifest_realistic_style
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.planning.wardrobe import compute_state_sheet_negative_terms
 from mvdirector.project import Project, require_safe_id
@@ -815,6 +816,7 @@ def generate_candidates(
                 preserve_identity=preserve_identity,
                 headless=config.layout == "headless_3panel",
                 has_locked_details=bool(character.pinned()),
+                is_realistic=is_manifest_realistic_style(manifest),
             )
         ]
         if count > 1
