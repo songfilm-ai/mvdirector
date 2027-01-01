@@ -322,6 +322,13 @@ def test_detects_horizontal_letterbox_bars_including_soft_seam_and_dark_subject(
     res_single = analyze_edge_borders(im_single)
     assert res_single is not None and "edge_bar" in res_single.artifact_kinds
 
+    # 16:9 widescreen baked inside a 9:16 portrait canvas (~34% top/bottom letterbox bars)
+    portrait_lb = _make_natural_scene(width=720, height=1280, seed=32)
+    portrait_lb[:436, :] = 3
+    portrait_lb[-436:, :] = 3
+    res_portrait_lb = analyze_edge_borders(portrait_lb)
+    assert res_portrait_lb is not None and "letterbox_bars" in res_portrait_lb.artifact_kinds
+
 
 def test_detects_rounded_black_corner_film_frame_masks() -> None:
     base = _make_natural_scene(seed=41)

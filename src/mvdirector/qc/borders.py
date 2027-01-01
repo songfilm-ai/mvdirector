@@ -226,9 +226,14 @@ def _detect_uniform_bars(
     rgb: np.ndarray, *, chromatic_sides: frozenset[str] = frozenset()
 ) -> tuple[list[EdgeBorderFinding], dict[SideName, _UniformBarCandidate]]:
     """Detect letterbox, pillarbox, full perimeter borders, and razor-sharp single-side bars."""
+    h, w = rgb.shape[:2]
+    long_is_horizontal = w >= h
     candidates: dict[SideName, _UniformBarCandidate] = {}
     for side in _SIDES:
-        max_frac = 0.25 if side in ("top", "bottom") else 0.38
+        is_long_axis = (
+            side in ("left", "right") if long_is_horizontal else side in ("top", "bottom")
+        )
+        max_frac = 0.38 if is_long_axis else 0.25
         if cand := _measure_uniform_bar(_orient_side(rgb, side), side, max_depth_frac=max_frac):
             candidates[side] = cand
 
