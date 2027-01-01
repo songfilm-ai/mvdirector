@@ -581,3 +581,60 @@ def test_negative_boundary_solo_cast_choir_chorus_still_demotes_on_low_budget() 
     assert guard_active is True
     assert demoted == 2
     assert all(s.type is ShotType.PERFORMANCE and s.lock_mouth for s in shots[4:6])
+
+
+@pytest.mark.parametrize("ensemble_header", ["Chorus: Choir", "Chorus: All"])
+def test_negative_boundary_solo_artist_empty_characters_choir_chorus_demotes_via_build_manifest(
+    ensemble_header: str,
+) -> None:
+    """Single-artist manifests leave ``manifest.characters == {}``; choir/all choruses must
+    still demote to mouth-locked PERFORMANCE on low budgets instead of hitting ensemble bypass.
+    """
+    sections = ["Verse 1"] * 4 + [ensemble_header] * 2 + ["Verse 2"] * 4
+    analysis = _grid_analysis(
+        10,
+        bar_sec=2.0,
+        sections=sections,
+        polyphonic_windows=[TimeSpan(start=8.0, end=12.0)],
+    )
+    cfg = ProjectConfig(
+        planning=PlanningConfig(max_lipsync_share=0.35),
+        video=VideoConfig(min_clip_seconds=2.0, max_clip_seconds=2.0, cut_mode="bars"),
+    )
+    manifest = planner.build_manifest(
+        cfg, analysis, _lyrics_from_sections(sections), "Intimate solo acoustic session", llm=None
+    )
+    assert manifest.characters == {}
+    choir_shots = [s for s in manifest.shots if s.section == ensemble_header]
+    assert len(choir_shots) == 2
+    assert all(s.type is ShotType.PERFORMANCE and s.lock_mouth is True for s in choir_shots)
+
+    # Backstop reconcile must also demote when characters={} (single-artist manifest).
+    backstop_shot = _make_shot(4, 8.0, 10.0, section=ensemble_header)
+    assert (
+        planner.reconcile_polyphonic_solo_lipsync_shot(
+            backstop_shot,
+            analysis=analysis,
+            poly_spans=[TimeSpan(start=8.0, end=12.0)],
+            has_other_lipsync=True,
+            characters={},
+            solo_vocals=False,
+        )
+        is True
+    )
+    assert backstop_shot.type is ShotType.PERFORMANCE and backstop_shot.lock_mouth is True
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["Instrumental: Maya, Devon and Kai", "Interlude: Maya & Devon"],
+)
+def test_negative_boundary_instrumental_header_with_multiple_cast_names_not_ensemble(
+    header: str,
+) -> None:
+    """Instrumental/interlude headers mentioning multiple cast names must not count as ensembles."""
+    cast = _trio_cast()
+    assert planner._section_named_singers(header, cast) == []
+    assert planner._is_explicit_ensemble_section(header, cast) is False
+    # Non-instrumental possessive label with performance note still resolves via fallback.
+    assert planner._section_named_singers("Maya's Verse: softly", cast) == ["maya"]

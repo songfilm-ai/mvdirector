@@ -2810,14 +2810,12 @@ def _is_explicit_ensemble_section(
     solo_vocals: bool = False,
 ) -> bool:
     """True when ``section`` explicitly tags 2+ vocalists or an ensemble/unison chorus."""
-    if solo_vocals or not section:
-        return False
-    if characters and len(characters) < 2:
+    if solo_vocals or not section or len(characters) < 2:
         return False
     cues = section_singers(section)
     if cues is None or len(cues) >= 2:
         return True
-    return bool(characters and len(_section_named_singers(section, characters)) >= 2)
+    return len(_section_named_singers(section, characters)) >= 2
 
 
 def _effective_polyphonic_spans(
@@ -7188,6 +7186,8 @@ def _section_named_singers(label: str, characters: dict[str, Character]) -> list
     when the cue names nobody ("Ned's Verse: softly").
     """
     cue, _ = section_cue(label)
+    if not cue:
+        return []
     segments = [seg.strip() for seg in cue.split(",")]
     head_parts: list[str] = [segments[0]] if segments else []
     for seg in segments[1:]:
