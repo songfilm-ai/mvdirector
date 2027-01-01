@@ -72,6 +72,7 @@ Custom implementations must provide:
 - **`project_id`**: a stable string identity used to namespace ComfyUI uploads (the local store
   persists a random id in `.mvd_id`; return `""` to derive one from the config).
 - **`save_manifest(manifest)`**: persists the given `Manifest`; `Project` stamps `updated_at`.
+- **`patch_shots(shot_updates, ...)`** *(optional)*: incremental shot-level persistence invoked by `Project.merge_shot_updates()`, returning `(patched_ok, manifest)` (falling back to a locked manifest reload and full save when `patched_ok` is falsy).
 
 ### `AssetStorage`
 
@@ -80,17 +81,21 @@ the project through `api`, before any lock is taken. State-only stages (status, 
 reports) skip it. `push()` runs before every manifest save; if `push()` raises, the manifest is
 not saved. Stages that write files without saving the manifest (candidate generation for
 references, plates and props, and `assemble`) call `push()` themselves before returning. `push()`
-must be safe to call repeatedly. `LocalAssetStorage` is a no-op.
+must be safe to call repeatedly. Optional `push_paths(paths) -> bool` lets
+`Project.merge_shot_updates()` upload only newly written shot assets (falling back to `push()` when
+it returns `False`). `LocalAssetStorage` is a no-op.
 
 ### `ComfyEndpointProvider`
 
 `lease(project)` returns a context manager that yields a `ComfyClient`. The default
 `StaticComfyProvider` uses `comfy.base_url` from the project config. Stages that generate acquire
 the writer lock before calling `lease(project)` (unless called with `hold_project_lock=False`; see
-below). Providers that manage heterogeneous worker pools
-can also implement `ProfileAwareComfyProvider` (`lease_for_profile(project, *, profile_id, vram_class)`),
-which `ShotRunner` uses automatically with fallback to `lease(project)`. Pass a custom provider as
-`comfy_provider=` to any `api` function that talks to ComfyUI.
+below). Providers that manage heterogeneous worker pools can also implement
+`ProfileAwareComfyProvider` (`lease_for_profile(project, *, profile_id, vram_class)`) or
+`ShotAwareComfyProvider` (`lease_for_shot(project, *, shot_id, profile_id=None, vram_class="", asset_kind="")`,
+plus optional duck-typed `shot_pool_limit`), which `ShotRunner` uses automatically with fallback to
+`lease(project)`. Pass a custom provider as `comfy_provider=` to any `api` function that talks to
+ComfyUI.
 
 ### Wiring it together
 
@@ -163,6 +168,10 @@ core internals:
   lip-sync shots, and a clip whose vision QC was skipped is never sent to the tie-breaker, so a
   rescue cannot promote a take that vision QC never graded. Rescues are re-scored against the
   same bar the gate used (including `qc.opening_threshold_margin`).
+- **Per-shot workflow & parameter hooks (`shot_workflow_overrides`, `video_params_hook`):** Pass
+  `shot_workflow_overrides` to `api.generate` to override the resolved workflow per shot across
+  heterogeneous worker pools, or `video_params_hook` to inject host-level video generation
+  parameters before ComfyUI dispatch without modifying OSS core.
 - **Remote deterministic QC (`mvdirector.qc.remote.use_remote_local_qc`):** Bind a
   `RemoteLocalQCExecutor` so deterministic `ImageQC`/`VideoQC` checks (dimensions, sharpness, face
   presence/framing, lip-sync, temporal, continuity) run on an out-of-process worker without loading
@@ -181,7 +190,7 @@ Optional downstream extensions can register Python entry points in six groups wi
 - `mvdirector.clip_selectors` (`plugins.clip_selector`) — selects `Attempt.optimal_in_offset` within handle slack on non-lip-sync shots.
 - `mvdirector.post_assemble` (`plugins.post_assemble`) — sequential post-assembly finishing hooks run by `mvd post` / `api.post_assemble()` (ships with built-in `framing_overlays` and `device_transitions`).
 
-Config refers to plugins by registered allowlisted name (`^[a-z][a-z0-9_]{0,63}$`), never by import path.
+Config refers to plugins by registered allowlisted name (`^[a-z][a-z0-9_]{0,63}\Z`), never by import path.
 
 ## Security warnings
 
