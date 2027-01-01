@@ -1363,7 +1363,9 @@ def is_realistic_visual_style(
     """
     if is_realistic_style is not None:
         return bool(is_realistic_style)
-    combined = " ".join(t.strip() for t in texts if isinstance(t, str) and t.strip()).lower()
+    combined = " ".join(
+        " ".join(t.split()) for t in texts if isinstance(t, str) and t.strip()
+    ).lower()
     if not combined:
         return True
     return not any(marker in combined for marker in _LEGACY_STYLIZED_MARKERS)

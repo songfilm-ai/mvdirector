@@ -2904,8 +2904,9 @@ class VisionJudge:
                     "ANY turnaround angle; fail character_match <= 0.4 if visible): "
                     + ", ".join(absent_w)
                 )
-        if bible.style:
-            spec_lines.append(f"Look: {bible.style}")
+        clean_style = " ".join((bible.style or "").split())
+        if clean_style:
+            spec_lines.append(f"Look: {clean_style}")
         if not is_manifest_realistic_style(manifest):
             spec_lines.append(
                 "Style mode: stylized (do not penalize non-photographic skin texture or stylized "
@@ -2969,11 +2970,17 @@ class VisionJudge:
         if pinned := character.pinned():
             spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
         is_realistic = is_manifest_realistic_style(manifest)
-        if bible.style:
+        clean_style = " ".join((bible.style or "").split())
+        if clean_style:
             spec_lines.append(
-                f"Look: {bible.style} (rendering medium and surface finish MUST be uniform across "
+                f"Look: {clean_style} (rendering medium and surface finish MUST be uniform across "
                 "EVERY panel; fail cross-panel domain splits such as photographic + stylized "
                 "panels)."
+            )
+        if not is_realistic:
+            spec_lines.append(
+                "Style mode: stylized (do not penalize non-photographic skin texture or stylized "
+                "shading; require uniform rendering medium and surface finish across EVERY panel)."
             )
         if validated_sources:
             if is_realistic:

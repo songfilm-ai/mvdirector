@@ -116,6 +116,7 @@ def test_public_realism_helper_exports_and_typed_first_precedence() -> None:
     assert is_realistic_visual_style("warm lighting", "studio anime aesthetic") is False
     assert is_realistic_visual_style("hand-painted watercolor illustration") is False
     assert is_realistic_visual_style("stop-motion claymation diorama") is False
+    assert is_realistic_visual_style("3D\nrender", "pixel   art") is False
 
     # Manifest wrapper and legacy _infer_is_realistic delegate stay in lockstep.
     m_typed_stylized = _make_manifest(style="Stylized 3D CG feature film", is_realistic_style=False)
@@ -207,6 +208,14 @@ def test_turnaround_prompts_empty_style_punctuation_and_headless_layout() -> Non
     assert ".." not in sheet
     assert ".," not in sheet
 
+    multiline_manifest = _make_manifest(
+        style="Stylized 3D CG,\n  matte finish . ", is_realistic_style=False
+    )
+    multiline_sheet = prompts.sheet_prompt(multiline_manifest, "grid")
+    assert "Style: Stylized 3D CG, matte finish." in multiline_sheet
+    assert "\n" not in multiline_sheet
+    assert "  " not in multiline_sheet
+
     # Headless 3-panel on stylized style emits Style:, omits face & skin texture phrasing.
     for text in (
         prompts.sheet_prompt(punct_manifest, "headless_3panel"),
@@ -239,6 +248,7 @@ def test_reference_candidate_prompts_and_generate_candidates_stylized_wiring(
     )
     assert stylized_variants[0] == base
     for variant in stylized_variants[1:]:
+        assert variant.startswith(f"{base} Alternate styling take:")
         lower = variant.lower()
         assert "structural facial identity" in lower
         assert "target visual style" in lower
@@ -343,3 +353,24 @@ def test_turnaround_sheet_and_video_qc_prompts_are_style_aware(tmp_path: Path) -
         b["text"] for b in llm_real.calls[1]["content"] if b.get("type") == "text"
     ).lower()
     assert "style mode: stylized" not in real_vid_spec
+
+    # 4) Stylized sheet audit without source photos or with whitespace style still emits
+    #    Style mode: stylized and omits blank Look: lines.
+    ws_stylized = _make_manifest(style="   ", is_realistic_style=False)
+    llm_ws = _RecordingLLM()
+    judge_ws = VisionJudge(llm_ws)  # type: ignore[arg-type]
+    judge_ws.judge_reference_sheet(
+        sheet_path, ws_stylized.characters["lead"], ws_stylized, state_id="stage", layout="grid"
+    )
+    ws_sheet_spec = "\n".join(
+        b["text"] for b in llm_ws.calls[0]["content"] if b.get("type") == "text"
+    )
+    assert "Look:" not in ws_sheet_spec
+    assert "Style mode: stylized" in ws_sheet_spec
+
+    judge_ws.judge_turnaround_video({"front": frame}, ws_stylized.characters["lead"], ws_stylized)
+    ws_vid_spec = "\n".join(
+        b["text"] for b in llm_ws.calls[1]["content"] if b.get("type") == "text"
+    )
+    assert "Look:" not in ws_vid_spec
+    assert "Style mode: stylized" in ws_vid_spec

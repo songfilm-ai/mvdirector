@@ -2613,7 +2613,7 @@ def uses_fallback_wardrobe_sheet(character: Character, wardrobe_id: str | None) 
 
 
 def _sheet_style_clause(manifest: Manifest) -> str:
-    style = (manifest.visual_bible.style or "").strip().rstrip(".,;:")
+    style = sanitize_prompt_text(manifest.visual_bible.style or "", max_chars=0).rstrip(" .,:;")
     if not style:
         return ""
     return f"Style: {style}" if style[-1] in "!?" else f"Style: {style}."
@@ -2882,7 +2882,7 @@ def reference_candidate_prompts(
     is_realistic: bool = True,
 ) -> list[str]:
     base = base_prompt.rstrip(" .")
-    sep = "." if base_prompt and not base_prompt.rstrip().endswith((".", "!", "?")) else ""
+    sep = "" if (not base or base[-1] in "!?") else "."
     prefix = f"{base}{sep}" if base else ""
     if headless:
         variants = (
