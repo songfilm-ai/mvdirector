@@ -816,9 +816,11 @@ def test_lock_reference_explicit_grid_layout_on_default_row_project(
     assert locked.layout == "grid"
     assert list(locked.panels) == ["front", "profile", "three_quarter", "face"]
     for idx, name in enumerate(("front", "profile", "three_quarter", "face")):
-        panel_img = Image.open(project.path(locked.panels[name]))
-        assert panel_img.size == (768, 768)
-        assert _center(panel_img) == PANEL_COLORS[idx]
+        with Image.open(project.path(locked.panels[name])) as panel_img:
+            panel_size = panel_img.size
+            panel_center = _center(panel_img)
+        assert panel_size == (768, 768)
+        assert panel_center == PANEL_COLORS[idx]
 
     sidecar = reference.sheet_metadata_sidecar_path(project.path(locked.sheet))
     assert sidecar.is_file()
@@ -832,9 +834,11 @@ def test_lock_reference_explicit_grid_layout_on_default_row_project(
     inset_px = int(768 * project.config.reference.panel_inset)
     expected_dim = 768 - 2 * inset_px
     for idx, name in enumerate(("front", "profile", "three_quarter", "face")):
-        panel_img = Image.open(project.path(api_locked.panels[name]))
-        assert panel_img.size == (expected_dim, expected_dim)
-        assert _center(panel_img) == PANEL_COLORS[idx]
+        with Image.open(project.path(api_locked.panels[name])) as panel_img:
+            panel_size = panel_img.size
+            panel_center = _center(panel_img)
+        assert panel_size == (expected_dim, expected_dim)
+        assert panel_center == PANEL_COLORS[idx]
 
     reloaded = project.load_manifest()
     assert reloaded.character.references["bare"].layout == "grid"
@@ -911,15 +915,21 @@ def test_lock_reference_explicit_row_columns_and_headless_3panel_layouts(
     )
     assert locked_cols.layout == "columns"
     assert list(locked_cols.panels) == ["face", "profile", "front", "back"]
-    assert Image.open(project.path(locked_cols.panels["face"])).size == (512, 512)
-    assert Image.open(project.path(locked_cols.panels["front"])).size == (512, 1024)
+    with Image.open(project.path(locked_cols.panels["face"])) as img:
+        face_size = img.size
+    with Image.open(project.path(locked_cols.panels["front"])) as img:
+        front_size = img.size
+    assert face_size == (512, 512)
+    assert front_size == (512, 1024)
 
     locked_h3 = api.lock_reference(
         project.root, wide_3_2, state="bare", layout="headless_3panel", inset=0.0
     )
     assert locked_h3.layout == "headless_3panel"
     assert list(locked_h3.panels) == ["front", "side", "back"]
-    assert Image.open(project.path(locked_h3.panels["side"])).size == (512, 1024)
+    with Image.open(project.path(locked_h3.panels["side"])) as img:
+        side_size = img.size
+    assert side_size == (512, 1024)
 
 
 def test_lock_reference_invalid_layout_rejected_without_disk_mutation(
@@ -960,10 +970,11 @@ def test_lock_reference_auto_layout_detection_and_strict_rejections(
         project, staged, grid_path, state_id="cape", layout="auto", inset=0.0
     )
     assert locked_grid.layout == "grid"
-    assert [
-        _center(Image.open(project.path(locked_grid.panels[n])))
-        for n in ("front", "profile", "three_quarter", "face")
-    ] == PANEL_COLORS
+    grid_centers = []
+    for name in ("front", "profile", "three_quarter", "face"):
+        with Image.open(project.path(locked_grid.panels[name])) as img:
+            grid_centers.append(_center(img))
+    assert grid_centers == PANEL_COLORS
 
     # 2) layout="auto" resolves 2048x896 row sheet cleanly on a 'row' project and a 'grid' project.
     row_path = make_sheet(tmp_path / "auto_row.png", "row")
@@ -1050,7 +1061,9 @@ def test_lock_reference_sidecar_metadata_and_security_guards(project, staged, tm
         },
     )
     assert recropped.layout == "grid"
-    assert Image.open(project.path(recropped.panels["front"])).size == (700, 700)
+    with Image.open(project.path(recropped.panels["front"])) as img:
+        recropped_front_size = img.size
+    assert recropped_front_size == (700, 700)
 
     # 3b) Re-locking / recropping in place still works even if <sheet>.layout.json is missing,
     #     recovering layout & panel names from manifest.json and restoring the sidecar.
@@ -1071,7 +1084,9 @@ def test_lock_reference_sidecar_metadata_and_security_guards(project, staged, tm
     )
     assert recropped_manifest.layout == "grid"
     assert list(recropped_manifest.panels) == ["front", "profile", "back", "face"]
-    assert Image.open(project.path(recropped_manifest.panels["front"])).size == (680, 680)
+    with Image.open(project.path(recropped_manifest.panels["front"])) as img:
+        recropped_manifest_front_size = img.size
+    assert recropped_manifest_front_size == (680, 680)
     assert json.loads(locked_sidecar.read_text(encoding="utf-8")) == {
         "layout": "grid",
         "panel_names": list(reference.SEED_GRID_PANEL_NAMES),

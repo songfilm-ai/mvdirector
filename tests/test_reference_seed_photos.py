@@ -290,12 +290,11 @@ def test_seed_generate_grid_nolock_then_lock_reference_on_default_row_project(
     assert locked_back.layout == "grid"
     assert list(locked_back.panels) == ["front", "profile", "back", "face"]
     for idx, name in enumerate(ref_mod.SEED_GRID_PANEL_NAMES):
-        panel_img = Image.open(project.path(locked_back.panels[name]))
-        assert panel_img.size == (768, 768)
-        assert (
-            panel_img.getpixel((panel_img.width // 2, panel_img.height // 2))
-            == quadrant_colors[idx]
-        )
+        with Image.open(project.path(locked_back.panels[name])) as panel_img:
+            panel_size = panel_img.size
+            panel_center = panel_img.getpixel((panel_img.width // 2, panel_img.height // 2))
+        assert panel_size == (768, 768)
+        assert panel_center == quadrant_colors[idx]
 
     # 2) include_back=False -> candidate sidecar records layout="grid" without back override
     res_noback = api.seed_reference_from_photos(
