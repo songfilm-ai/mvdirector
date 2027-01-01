@@ -1571,6 +1571,25 @@
           "default": null,
           "description": "Optional locked silent turnaround and expression reference video.",
           "title": "Video"
+        },
+        "layout": {
+          "anyOf": [
+            {
+              "enum": [
+                "row",
+                "grid",
+                "columns",
+                "headless_3panel"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Sheet layout used to slice this reference ('row', 'grid', 'columns', or 'headless_3panel'), or null when locked as a single unsplit portrait.",
+          "title": "Layout"
         }
       },
       "title": "ReferenceSet",

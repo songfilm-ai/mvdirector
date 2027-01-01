@@ -4509,6 +4509,7 @@ COLUMNS_PANEL_NAMES = ("face", "profile", "front", "back")
 HEADLESS_3PANEL_NAMES = ("front", "side", "back")
 PLATE_ANGLE_NAMES = ("wide", "reverse", "side", "detail")
 PlatePanelSource = Literal["original", "ai_generated"]
+ReferenceLayout = Literal["row", "grid", "columns", "headless_3panel"]
 BASE_STATE = "base"  # reference key used when a character has no wardrobe states
 
 
@@ -4523,6 +4524,13 @@ class ReferenceSet(StrictModel):
     video: str | None = Field(
         default=None,
         description="Optional locked silent turnaround and expression reference video.",
+    )
+    layout: ReferenceLayout | None = Field(
+        default=None,
+        description=(
+            "Sheet layout used to slice this reference ('row', 'grid', 'columns', or "
+            "'headless_3panel'), or null when locked as a single unsplit portrait."
+        ),
     )
 
     def panel(self, name: str) -> str | None:

@@ -608,3 +608,43 @@ def test_job_manager_prunes_finished_jobs_and_caps_concurrency():
     assert any(j["job_id"] == long_job["job_id"] for j in jm.list_jobs())
     hold.set()
     jm.wait(long_job["job_id"], timeout=2)
+
+
+def test_mcp_lock_reference_supports_explicit_and_auto_layout(project, analysis):
+    from PIL import Image
+
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    project.save_manifest(manifest)
+
+    grid_candidate = project.reference_dir / "turnaround_grid.png"
+    grid_candidate.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (1536, 1536), (180, 120, 60)).save(grid_candidate)
+
+    server = MCPServer(default_project=project.root, allowed_roots=[project.root])
+
+    # Explicit layout="grid" locks 1536x1536 sheet on default 'row' project cleanly.
+    is_err, locked = _call_tool(
+        server,
+        "mvd_lock_reference",
+        {"image": "assets/reference/turnaround_grid.png", "layout": "grid"},
+    )
+    assert not is_err, locked
+    assert locked["layout"] == "grid"
+    assert locked["panels"] == ["front", "profile", "three_quarter", "face"]
+
+    # layout="auto" also locks unambiguously.
+    is_err, locked_auto = _call_tool(
+        server,
+        "mvd_lock_reference",
+        {"image": "assets/reference/turnaround_grid.png", "layout": "auto"},
+    )
+    assert not is_err, locked_auto
+    assert locked_auto["layout"] == "grid"
+
+    # Invalid layout fails cleanly.
+    is_err, err = _call_tool(
+        server,
+        "mvd_lock_reference",
+        {"image": "assets/reference/turnaround_grid.png", "layout": "bogus"},
+    )
+    assert is_err and "Unknown sheet layout" in str(err)
