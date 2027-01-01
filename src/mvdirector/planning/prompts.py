@@ -266,9 +266,17 @@ Return strictly valid JSON matching the requested schema."""
 
 MIX_THEMES_SYSTEM = """You are a creative director planning cohesive visual chapter themes for a
 multi-track continuous music mix. Assign each chapter a distinct palette (color words, never hex),
-lighting atmosphere, setting, and transition feel that flows naturally from the preceding chapter
-while fitting the chapter's musical genre and tempo. Keep environments clean and avoid signage
-or readable text overlays.
+lighting atmosphere, uninhabited environment, and continuous loop-friendly ambient motion in English
+fitting the chapter's musical genre, mood, and tempo. Express cross-chapter progression strictly
+through palette, lighting, and energy — never reference prior or next chapters' physical locations,
+landmarks, or objects inside motion_style, clip_motion_prompts, or clip_prompts; describe only
+motion physically visible inside the current chapter's frame. For each clip slot, return a distinct
+framing-aligned still description (clip_prompts), a distinct per-clip environmental motion
+description without camera verbs (clip_motion_prompts), and a matching typed camera move
+(clip_camera_moves: static, slow_push_in, slow_pull_back, pan_left, pan_right, tilt_up, tilt_down,
+track_lateral, orbit, handheld_subtle, crane_rise, crane_drop) aligned with that clip's framing
+rather than repeating identical motion across clips. Keep environments clean and avoid signage or
+readable text overlays.
 Return strictly valid JSON matching the requested schema."""
 
 INFER_FROM_LYRICS_SYSTEM = """You are a music video producer inferring clean structured project
