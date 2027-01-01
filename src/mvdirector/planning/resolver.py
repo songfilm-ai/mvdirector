@@ -207,6 +207,7 @@ class ClampRecord(StrictModel):
         "hands_detail_mouth_none",
         "rear_crowd_requires_rear_singer",
         "prompt_budget",
+        "prompt_compacted",
     ]
     reason: str
 
@@ -228,6 +229,7 @@ class CharacterRenderInfo(StrictModel):
     appearance: str = ""
     wardrobe: str = ""
     wardrobe_id: str = ""
+    wardrobe_upper_body: str = ""
     accessories: list[str] = Field(default_factory=list)
     invariants: str = ""
     demeanor: str = ""
@@ -1419,6 +1421,7 @@ def _resolve_characters(
     for cid, char, wid in visible:
         wardrobe_obj = resolve_character_state(char, wid)
         wardrobe_desc = wardrobe_text_for_framing(wardrobe_obj, framing=framing)
+        wardrobe_upper = wardrobe_obj.valid_upper_body() if wardrobe_obj else ""
         active_accessories = list(wardrobe_obj.accessories) if wardrobe_obj else []
         cid_str = cid or "lead"
         appearance = char.appearance.strip()
@@ -1437,6 +1440,7 @@ def _resolve_characters(
                 appearance=appearance,
                 wardrobe=wardrobe_desc,
                 wardrobe_id=wardrobe_obj.id if wardrobe_obj else "",
+                wardrobe_upper_body=wardrobe_upper,
                 accessories=active_accessories,
                 invariants=invariants,
                 demeanor=(demeanor_override or "").strip(),
