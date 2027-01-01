@@ -408,3 +408,133 @@ def test_mix_fallback_themes_follow_text_free_theme_rules() -> None:
         text = " ".join(archetype).lower()
         assert "cinematic" not in text, archetype
         assert [word for word in banned if word in text] == [], archetype
+
+
+def test_mix_config_visual_pacing_defaults_and_validation() -> None:
+    from pydantic import ValidationError
+
+    from mvdirector.config import MixConfig
+
+    cfg = MixConfig()
+    assert cfg.visual_pacing == "visual_acts"
+    assert cfg.clip_seconds == 8.0
+    assert cfg.clips_per_segment == 3
+
+    for mode in ("visual_acts", "living_scene", "unified_pool", "per_track"):
+        assert MixConfig(visual_pacing=mode).visual_pacing == mode  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        MixConfig(visual_pacing="invalid_mode")  # type: ignore[arg-type]
+
+
+def test_compute_visual_act_groups_partitions_all_mix_lengths_cleanly() -> None:
+    from mvdirector.planning.mix_planner import chapter_act_index, compute_visual_act_groups
+
+    assert compute_visual_act_groups(0) == []
+    assert compute_visual_act_groups(-3) == []
+    for n in range(1, 6):
+        assert compute_visual_act_groups(n) == [[i] for i in range(n)]
+
+    for n in range(6, 25):
+        groups = compute_visual_act_groups(n)
+        assert len(groups) >= 2
+        flattened = [idx for g in groups for idx in g]
+        assert flattened == list(range(n))
+        assert all(3 <= len(g) <= 5 for g in groups), (n, [len(g) for g in groups])
+        for act_idx, members in enumerate(groups):
+            for ch_idx in members:
+                assert chapter_act_index(ch_idx, n) == (act_idx, len(groups))
+
+    # 17-track hour-long mix splits into 4 balanced acts: [4, 4, 4, 5].
+    assert [len(g) for g in compute_visual_act_groups(17)] == [4, 4, 4, 5]
+
+
+def test_mix_planner_visual_pacing_modes_shape_prompts_camera_and_shot_counts() -> None:
+    from mvdirector.models import Analysis, AnalyzedChapter, CameraMove
+
+    chapters = [
+        AnalyzedChapter(
+            id=f"ch{i + 1:02d}",
+            index=i,
+            start=float(i * 60),
+            end=float((i + 1) * 60),
+            title=f"Track {i + 1}",
+            bpm=118.0 + (i % 4) * 6.0,
+            downbeat_offset=float(i * 60),
+            energy=0.35 + 0.07 * i,
+            genre_tags=["electronic"],
+            mood_tags=["driving" if i >= 4 else "atmospheric"],
+        )
+        for i in range(8)
+    ]
+    analysis = Analysis(
+        duration=480.0,
+        tempo_bpm=124.0,
+        beats=[],
+        bars=[],
+        bar_intensity=[],
+        vocal_windows=[],
+        chapters=chapters,
+    )
+
+    class _CaptureLLM:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def complete_json(self, *, system: str, content, schema):  # noqa: ANN001
+            self.prompts.append(
+                " ".join(
+                    block["text"] if isinstance(block, dict) and "text" in block else str(block)
+                    for block in content
+                )
+            )
+            return schema.model_validate({"style": "Ambient architecture", "chapters": []})
+
+    # 1. living_scene: always 1 shot/chapter, STATIC camera, locked-camera motion phrasing.
+    cfg_living = ProjectConfig(title="Ambient Hour", mode=ProjectMode.MIX)
+    cfg_living.mix.visual_pacing = "living_scene"
+    cfg_living.mix.clips_per_segment = 4
+    llm_living = _CaptureLLM()
+    m_living = build_mix_manifest(cfg_living, analysis, "Minimal mist", llm_living)  # type: ignore[arg-type]
+    assert len(m_living.shots) == 8
+    assert all(len(ch.shot_ids) == 1 for ch in m_living.chapters)
+    assert all(
+        s.spec is not None and s.spec.camera_move is CameraMove.STATIC for s in m_living.shots
+    )
+    assert all("locked-off stationary camera" in s.motion_prompt.lower() for s in m_living.shots)
+    assert "CLIPS PER CHAPTER: 1" in llm_living.prompts[0]
+    assert "PACING DIRECTIVE (LIVING SCENE)" in llm_living.prompts[0]
+
+    # 2. visual_acts: 8 tracks -> 2 acts of 4; Act members share cohesive offline archetype.
+    cfg_acts = ProjectConfig(title="Progressive Set", mode=ProjectMode.MIX)
+    cfg_acts.mix.visual_pacing = "visual_acts"
+    cfg_acts.mix.clips_per_segment = 3
+    llm_acts = _CaptureLLM()
+    m_acts = build_mix_manifest(cfg_acts, analysis, "Evolving horizons", llm_acts)  # type: ignore[arg-type]
+    assert len(m_acts.shots) == 24
+    assert "PACING DIRECTIVE (VISUAL ACTS — 2 ACTS)" in llm_acts.prompts[0]
+    assert "act=Act 1/2" in llm_acts.prompts[0]
+    assert "act=Act 2/2" in llm_acts.prompts[0]
+    assert len({ch.palette for ch in m_acts.chapters[:4]}) == 1
+    assert len({ch.palette for ch in m_acts.chapters[4:]}) == 1
+    assert m_acts.chapters[0].palette != m_acts.chapters[4].palette
+
+    # 3. unified_pool: mix-wide cohesion directive, full shot count.
+    cfg_pool = ProjectConfig(title="Unified Drift", mode=ProjectMode.MIX)
+    cfg_pool.mix.visual_pacing = "unified_pool"
+    cfg_pool.mix.clips_per_segment = 3
+    llm_pool = _CaptureLLM()
+    m_pool = build_mix_manifest(cfg_pool, analysis, "Monochrome prism", llm_pool)  # type: ignore[arg-type]
+    assert len(m_pool.shots) == 24
+    assert "PACING DIRECTIVE (UNIFIED MIX POOL)" in llm_pool.prompts[0]
+
+    # 4. per_track: isolated chapters with distinct offline archetypes and no act annotations.
+    cfg_track = ProjectConfig(title="Isolated Chapters", mode=ProjectMode.MIX)
+    cfg_track.mix.visual_pacing = "per_track"
+    cfg_track.mix.clips_per_segment = 2
+    llm_track = _CaptureLLM()
+    m_track = build_mix_manifest(cfg_track, analysis, "Varied worlds", llm_track)  # type: ignore[arg-type]
+    assert len(m_track.shots) == 16
+    assert "act=Act" not in llm_track.prompts[0]
+    assert "PACING DIRECTIVE" not in llm_track.prompts[0]
+    assert len({ch.palette for ch in m_track.chapters}) == 8

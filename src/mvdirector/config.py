@@ -2833,6 +2833,9 @@ class MixHudConfig(_Section):
         return value
 
 
+MixVisualPacing = Literal["visual_acts", "living_scene", "unified_pool", "per_track"]
+
+
 class MixConfig(_Section):
     default_segment_seconds: float = Field(
         default=240.0,
@@ -2848,6 +2851,17 @@ class MixConfig(_Section):
             "high-res t2i hero stills and animates them with camera drift and beat pulse."
         ),
     )
+    visual_pacing: MixVisualPacing = Field(
+        default="visual_acts",
+        description=(
+            "How loop clips are planned and cycled across chapters: 'visual_acts' groups "
+            "long mixes into 3-4 cohesive multi-track visual acts (~12-15 clips/act) to avoid "
+            "short per-track repetition while preserving hour-long progression; 'living_scene' "
+            "generates 1 seamless locked-camera ambient loop per track (0 mid-song cuts); "
+            "'unified_pool' shuffles clips across the entire mix with adjacent-chapter cooldown; "
+            "'per_track' isolates each track to its own clip cycle."
+        ),
+    )
     clips_per_segment: int = Field(
         default=3,
         ge=1,
@@ -2855,7 +2869,7 @@ class MixConfig(_Section):
         description="Number of loopable visual units generated per track chapter.",
     )
     clip_seconds: float = Field(
-        default=6.0,
+        default=8.0,
         ge=4.0,
         le=8.0,
         allow_inf_nan=False,

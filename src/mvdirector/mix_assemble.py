@@ -11,10 +11,12 @@ single track splices into a 60-to-90+ minute video in seconds without re-encodin
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
+import random
 import tempfile
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
@@ -33,7 +35,10 @@ from mvdirector.audio.tracklist import (
 from mvdirector.config import MixConfig, MixHudConfig
 from mvdirector.errors import ConfigError, MVDError
 from mvdirector.models import Manifest, MixChapter
-from mvdirector.planning.mix_planner import quantize_loop_clip_seconds
+from mvdirector.planning.mix_planner import (
+    compute_visual_act_groups,
+    quantize_loop_clip_seconds,
+)
 from mvdirector.project import Project, require_safe_id
 from mvdirector.review.policy import is_ready, refresh_reviews, uses_stills_only
 from mvdirector.store import atomic_write
@@ -315,7 +320,19 @@ def _read_stamp(marker: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _resolve_chapter_sources(
+_MAX_LOOP_POOL_SOURCES = 15
+
+
+def _seeded_rng(seed_key: str) -> random.Random:
+    digest = hashlib.sha256(seed_key.encode("utf-8")).digest()
+    return random.Random(int.from_bytes(digest[:8], "big"))
+
+
+def _effective_loop_blend(mix_cfg: MixConfig) -> str:
+    return "smoothstep" if mix_cfg.visual_pacing == "living_scene" else mix_cfg.loop_blend
+
+
+def _resolve_own_chapter_sources(
     project: Project,
     manifest: Manifest,
     chapter: MixChapter,
@@ -372,6 +389,113 @@ def _resolve_chapter_sources(
     return sources
 
 
+def _dedup_sources(items: Sequence[LoopUnitSource]) -> list[LoopUnitSource]:
+    seen: set[str] = set()
+    out: list[LoopUnitSource] = []
+    for src in items:
+        if src.shot_id not in seen:
+            seen.add(src.shot_id)
+            out.append(src)
+    return out
+
+
+def _anchor_and_shuffle_pool(
+    own_sources: Sequence[LoopUnitSource],
+    pool_sources: Sequence[LoopUnitSource],
+    *,
+    seed_key: str,
+    max_sources: int = _MAX_LOOP_POOL_SOURCES,
+    cooldown_ids: Collection[str] = (),
+) -> list[LoopUnitSource]:
+    """Build a deterministic chapter loop anchored on ``own_sources[0]`` when available."""
+    deduped = _dedup_sources(pool_sources)
+    if not deduped:
+        return []
+    anchor = own_sources[0] if own_sources else None
+    remaining = [s for s in deduped if anchor is None or s.shot_id != anchor.shot_id]
+    rng = _seeded_rng(seed_key)
+    cooldown_set = set(cooldown_ids)
+    fresh = [s for s in remaining if s.shot_id not in cooldown_set]
+    cooled = [s for s in remaining if s.shot_id in cooldown_set]
+    rng.shuffle(fresh)
+    rng.shuffle(cooled)
+    ordered = ([anchor] if anchor is not None else []) + fresh + cooled
+    return ordered[: max(1, max_sources)]
+
+
+def _resolve_all_chapter_sources(
+    project: Project,
+    manifest: Manifest,
+    *,
+    draft: bool,
+) -> dict[str, list[LoopUnitSource]]:
+    """Resolve loop clip pools for every chapter according to ``config.mix.visual_pacing``."""
+    pacing = project.config.mix.visual_pacing
+    chapters = list(manifest.chapters)
+    own_by_id: dict[str, list[LoopUnitSource]] = {
+        ch.id: _resolve_own_chapter_sources(project, manifest, ch, draft=draft) for ch in chapters
+    }
+    if pacing == "per_track":
+        return own_by_id
+    if pacing == "living_scene":
+        return {ch_id: srcs[:1] for ch_id, srcs in own_by_id.items()}
+
+    seed_prefix = f"{manifest.title}:{pacing}"
+    if pacing == "visual_acts":
+        groups = compute_visual_act_groups(len(chapters))
+        resolved: dict[str, list[LoopUnitSource]] = {}
+        for act_members in groups:
+            if len(act_members) <= 1:
+                for ch_idx in act_members:
+                    ch = chapters[ch_idx]
+                    resolved[ch.id] = own_by_id[ch.id]
+                continue
+            act_pool = _dedup_sources(
+                [src for ch_idx in act_members for src in own_by_id[chapters[ch_idx].id]]
+            )
+            prev_act_ids: set[str] = set()
+            for ch_idx in act_members:
+                ch = chapters[ch_idx]
+                chosen = _anchor_and_shuffle_pool(
+                    own_by_id[ch.id],
+                    act_pool,
+                    seed_key=f"{seed_prefix}:{ch.id}",
+                    cooldown_ids=prev_act_ids,
+                )
+                resolved[ch.id] = chosen
+                prev_act_ids = {s.shot_id for s in chosen}
+        return resolved
+
+    # unified_pool: shuffle across the entire mix with an adjacent-chapter cooldown.
+    all_pool = _dedup_sources([src for ch in chapters for src in own_by_id[ch.id]])
+    resolved = {}
+    prev_ids: set[str] = set()
+    for ch in chapters:
+        chosen = _anchor_and_shuffle_pool(
+            own_by_id[ch.id],
+            all_pool,
+            seed_key=f"{seed_prefix}:{ch.id}",
+            cooldown_ids=prev_ids,
+        )
+        resolved[ch.id] = chosen
+        prev_ids = {s.shot_id for s in chosen}
+    return resolved
+
+
+def _resolve_chapter_sources(
+    project: Project,
+    manifest: Manifest,
+    chapter: MixChapter,
+    *,
+    draft: bool,
+) -> list[LoopUnitSource]:
+    resolved = _resolve_all_chapter_sources(project, manifest, draft=draft)
+    if chapter.id in resolved:
+        return resolved[chapter.id]
+    own = _resolve_own_chapter_sources(project, manifest, chapter, draft=draft)
+    return own[:1] if project.config.mix.visual_pacing == "living_scene" else own
+
+
 def _build_chapter_stamp(
     project: Project,
     chapter: MixChapter,
@@ -413,9 +537,10 @@ def _build_chapter_stamp(
         "fps": fps,
         "draft": draft,
         "visual_source": mix_cfg.visual_source,
+        "visual_pacing": mix_cfg.visual_pacing,
         "clip_seconds": round(mix_cfg.clip_seconds, 4),
         "xfade_seconds": round(mix_cfg.xfade_seconds, 4),
-        "loop_blend": mix_cfg.loop_blend,
+        "loop_blend": _effective_loop_blend(mix_cfg),
         "chapter_fade_seconds": round(mix_cfg.chapter_fade_seconds, 4),
         "beat_pulse": round(mix_cfg.beat_pulse, 4),
         "hud": hud_cfg.model_dump(mode="json"),
@@ -449,6 +574,7 @@ def cached_segment_count(
     except MVDError:
         return 0
     out_w, out_h = _resolve_output_size(project, draft=draft, width=None, height=None)
+    all_sources = _resolve_all_chapter_sources(project, manifest, draft=draft)
     hits = 0
     for ch, frames in zip(manifest.chapters, chapter_frame_counts(manifest.chapters, manifest.fps)):
         if frames <= 0:
@@ -457,7 +583,7 @@ def cached_segment_count(
         stamp_path = project.segment_stamp_path(ch.id, draft=draft)
         if not seg_path.is_file():
             continue
-        sources = _resolve_chapter_sources(project, manifest, ch, draft=draft)
+        sources = all_sources.get(ch.id, [])
         expected = _build_chapter_stamp(
             project,
             ch,
@@ -657,7 +783,7 @@ def _build_seamless_loop(
     )
 
     prev_label = "s0"
-    xfade_mode = loop_xfade_transition(mix_cfg.loop_blend)
+    xfade_mode = loop_xfade_transition(_effective_loop_blend(mix_cfg))
     for step in range(1, k + 1):
         out_label = "vloop" if step == k else f"xf{step}"
         offset_sec = ((step - 1) * stride_frames) / fps
@@ -948,7 +1074,12 @@ def plan_mix_chapters(
     refresh_reviews(manifest, project.config)
 
     stills_only = uses_stills_only(manifest, project.config)
-    blocked = [s.id for s in manifest.shots if not is_ready(s, stills_only=stills_only)]
+    if project.config.mix.visual_pacing == "living_scene":
+        required_ids = {ch.shot_ids[0] for ch in manifest.chapters if ch.shot_ids}
+        required_shots = [s for s in manifest.shots if s.id in required_ids]
+    else:
+        required_shots = list(manifest.shots)
+    blocked = [s.id for s in required_shots if not is_ready(s, stills_only=stills_only)]
     if blocked and not force:
         raise NotReadyError(
             f"{len(blocked)} loop unit(s) are unfinished or awaiting review: "
@@ -967,6 +1098,7 @@ def plan_mix_chapters(
     needs_mix_audio = bool(hud_cfg.enabled and hud_cfg.show_spectrum)
     mix_path = project.input_path(project.config.inputs.mix, "mix") if needs_mix_audio else None
 
+    all_sources = _resolve_all_chapter_sources(project, manifest, draft=draft)
     plans: list[MixChapterPlan] = []
     for ch, frames in zip(manifest.chapters, chapter_frame_counts(manifest.chapters, manifest.fps)):
         if frames <= 0:
@@ -974,7 +1106,7 @@ def plan_mix_chapters(
         safe_id = require_safe_id(ch.id, "chapter id")
         seg_path = project.segment_video_path(safe_id, draft=draft)
         stamp_path = project.segment_stamp_path(safe_id, draft=draft)
-        sources = tuple(_resolve_chapter_sources(project, manifest, ch, draft=draft))
+        sources = tuple(all_sources.get(ch.id, ()))
         stamp = _build_chapter_stamp(
             project,
             ch,
