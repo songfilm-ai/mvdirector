@@ -3596,6 +3596,8 @@ def assemble(
     height: int | None = None,
     chapters: list[str] | None = None,
     rebuild_cache: bool = False,
+    reclaim_disk: Callable[[int], Any] | None = None,
+    prune_segments_after_mux: bool = False,
 ) -> Path:
     """Join the approved clips (or cached mix chapters) and lay the original mix over them."""
     project = open_project(project_dir, review_mode)
@@ -3621,6 +3623,8 @@ def assemble(
             height=height,
             chapters=chapters,
             rebuild_cache=rebuild_cache,
+            reclaim_disk=reclaim_disk,
+            prune_segments_after_mux=prune_segments_after_mux,
         )
     else:
         if chapters is not None or rebuild_cache:
