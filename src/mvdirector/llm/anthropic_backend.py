@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
+import httpx
 from pydantic import BaseModel
 
 from mvdirector.errors import DependencyMissing, LLMError, LLMQuotaError, LLMUnavailableError
@@ -24,6 +26,31 @@ from mvdirector.llm.http import is_quota_error
 
 _MAX_CACHE_BREAKPOINTS = 4
 _NON_WIRE_KEYS = frozenset({"cacheable", "detail"})
+
+
+def _http_error_types() -> tuple[tuple[type[BaseException], ...], tuple[type[BaseException], ...]]:
+    """Return ``(timeout_errors, transport_errors)`` across both ``httpx`` and ``httpx2``.
+
+    Anthropic SDK v2+ uses ``httpx2`` while v0.x/v1.x used ``httpx``. Mid-stream SSE read
+    timeouts and connection drops bubble out of ``MessageStream`` as raw client exceptions
+    rather than ``anthropic.APIError``, so both families are mapped cleanly here.
+    """
+    timeout_types: list[type[BaseException]] = [httpx.TimeoutException]
+    transport_types: list[type[BaseException]] = [httpx.HTTPError, httpx.StreamError]
+    try:
+        import httpx2
+    except ImportError:
+        pass
+    else:
+        for attr, bucket in (
+            ("TimeoutException", timeout_types),
+            ("HTTPError", transport_types),
+            ("StreamError", transport_types),
+        ):
+            exc_type = getattr(httpx2, attr, None)
+            if isinstance(exc_type, type) and issubclass(exc_type, BaseException):
+                bucket.append(exc_type)
+    return tuple(timeout_types), tuple(transport_types)
 
 
 def _anthropic_usage(response: Any) -> TokenUsage | None:
@@ -75,6 +102,13 @@ class AnthropicChat(ChatBackend):
             anthropic.PermissionDeniedError,
             anthropic.NotFoundError,
         )
+        anthropic_base = getattr(anthropic, "AnthropicError", None)
+        self._sdk_error: tuple[type[BaseException], ...] = (
+            (anthropic_base,)
+            if isinstance(anthropic_base, type) and issubclass(anthropic_base, BaseException)
+            else ()
+        )
+        self._timeout_error, self._transport_error = _http_error_types()
         self._owned_client = False
         if client is None:
             options: dict[str, Any] = {"timeout": timeout}
@@ -163,21 +197,50 @@ class AnthropicChat(ChatBackend):
                 target_block["cache_control"] = {"type": "ephemeral"}
         return wire_system, wire_messages
 
-    def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:
-        hints = current_request_hints()
-        effective_max_tokens = hints.max_tokens or self._max_tokens
-        wire_system, wire_messages = self._wire_payload(
-            system, messages, cache_system=hints.cache_system
-        )
+    def _request_message(
+        self,
+        *,
+        max_tokens: int,
+        system: str | list[dict[str, Any]],
+        messages: list[dict[str, Any]],
+    ) -> Any:
+        """Send one Messages API request, streaming via ``messages.stream`` when available.
+
+        Using ``messages.stream()`` keeps SSE chunks flowing during long planning replies so
+        intermediate reverse proxies do not close idle connections with 504 Gateway Timeout.
+        Clients or test doubles without a callable ``messages.stream`` fall back to
+        ``messages.create``.
+        """
+        request_kwargs: dict[str, Any] = {
+            "model": self._model,
+            "max_tokens": max_tokens,
+            "system": system,
+            "messages": messages,
+        }
+        messages_api = self._client.messages
+        stream_fn = getattr(messages_api, "stream", None)
+        label = "stream" if callable(stream_fn) else "call"
         try:
-            response = self._client.messages.create(
-                model=self._model,
-                max_tokens=effective_max_tokens,
-                system=wire_system,
-                messages=wire_messages,
-            )
+            if callable(stream_fn):
+                with stream_fn(**request_kwargs) as stream:
+                    try:
+                        response = stream.get_final_message()
+                    except AssertionError as exc:
+                        raise LLMError(
+                            "Anthropic API stream ended without a final message."
+                        ) from exc
+                if response is None:
+                    raise LLMError("Anthropic API stream ended without a final message.")
+                return response
+            return messages_api.create(**request_kwargs)
         except self._unavailable as exc:
             raise LLMUnavailableError(f"Anthropic API call failed: {exc}") from exc
+        except self._timeout_error as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            raise LLMUnavailableError(f"Anthropic API {label} timed out: {detail}") from exc
+        except self._transport_error as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            raise LLMUnavailableError(f"Anthropic API {label} interrupted: {detail}") from exc
         except self._api_error as exc:
             if is_quota_error(str(exc)):
                 raise LLMQuotaError(
@@ -186,6 +249,22 @@ class AnthropicChat(ChatBackend):
                     "or local Ollama."
                 ) from exc
             raise LLMError(f"Anthropic API call failed: {exc}") from exc
+        except self._sdk_error as exc:
+            raise LLMError(f"Anthropic API call failed: {exc}") from exc
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise LLMError(f"Anthropic API stream returned malformed data: {exc}") from exc
+
+    def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:
+        hints = current_request_hints()
+        effective_max_tokens = hints.max_tokens or self._max_tokens
+        wire_system, wire_messages = self._wire_payload(
+            system, messages, cache_system=hints.cache_system
+        )
+        response = self._request_message(
+            max_tokens=effective_max_tokens,
+            system=wire_system,
+            messages=wire_messages,
+        )
         text = "".join(block.text for block in response.content if block.type == "text")
         stop_reason = getattr(response, "stop_reason", None)
         if not text and stop_reason == "refusal":
