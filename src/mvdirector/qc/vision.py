@@ -2245,11 +2245,17 @@ def _build_shot_dynamic_spec(
                     "a performer is newly duplicated/cloned onto two bodies, vanishes "
                     "unexpectedly, or is replaced by an unrequested stranger after Frame 1."
                 )
-            elif _BACKGROUND_CROWD_RE.search(active_still):
+            elif (
+                eff_compiled.inhabited_background
+                or eff_compiled.expected_extra_faces is True
+                or _BACKGROUND_CROWD_RE.search(active_still)
+            ):
                 lines.append(
                     f"Visible cast parity: all {len(visible)} distinct named foreground "
-                    f"performers ({vis_names}) must appear clearly — fail spec_match (<= 0.35) "
-                    "if any named performer is missing or duplicated onto two bodies."
+                    f"performers ({vis_names}) must appear clearly — intentional soft-focus "
+                    "anonymous background figures in the distant depth plane are acceptable, "
+                    "but fail spec_match (<= 0.35) if any named performer is missing or "
+                    "duplicated/cloned onto two bodies."
                 )
             else:
                 lines.append(
@@ -2263,6 +2269,34 @@ def _build_shot_dynamic_spec(
             and shot.type.shows_singer
             and not hands_detail
             and not is_ots_shot
+            and eff_compiled.inhabited_background
+        ):
+            solo_id, solo_char, _ = visible[0]
+            solo_name = solo_char.name or solo_id or "performer"
+            if approved_frame1_video:
+                lines.append(
+                    f"Temporal foreground solo parity (frames 2 -> N only): keep {solo_name} as "
+                    "the sole sharply focused foreground hero — soft-focus anonymous background "
+                    "figures in the distant depth plane are intentional, but HARD-FAIL "
+                    "spec_match <= 0.35 and artifact_free <= 0.40 (defect_tags: "
+                    f"['subject_count']) if {solo_name} is newly duplicated/cloned onto a second "
+                    "body or an unrequested foreground head/shoulder intrudes after Frame 1."
+                )
+            else:
+                lines.append(
+                    f"Foreground solo parity (inhabited background): keep {solo_name} as the sole "
+                    "sharply focused foreground hero — soft-focus anonymous background figures in "
+                    "the distant depth plane are intentional and acceptable, but HARD-FAIL "
+                    "spec_match <= 0.35 and artifact_free <= 0.40 (defect_tags: "
+                    f"['subject_count']) if {solo_name} is duplicated/cloned onto a second body "
+                    "or an unrequested foreground head/shoulder intrudes in front of the hero."
+                )
+        elif (
+            len(visible) == 1
+            and shot.type.shows_singer
+            and not hands_detail
+            and not is_ots_shot
+            and not eff_compiled.inhabited_background
             and eff_compiled.expected_extra_faces is not True
             and not (shot.spec is not None and shot.spec.background_crowd_receding)
         ):

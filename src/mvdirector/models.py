@@ -2249,6 +2249,14 @@ class ShotSpec(StrictModel):
             "bystanders, confronting/facing crowds, or OTS shots)."
         ),
     )
+    inhabited_background: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed per-shot override: true to populate soft-focus anonymous background "
+            "figures in the depth plane of non-close-up narrative/establishing shots; false to "
+            "stage solitude/desertion (overrides SetDesign.inhabited_background)."
+        ),
+    )
     motion_facts: MotionFacts | None = Field(
         default=None,
         description=(
@@ -2284,6 +2292,7 @@ class ShotSpec(StrictModel):
         "expected_oscillation",
         "expected_extra_faces",
         "ensemble_stage",
+        "inhabited_background",
         mode="before",
     )
     @classmethod
@@ -2319,6 +2328,7 @@ class ShotSpec(StrictModel):
             "expected_oscillation",
             "expected_extra_faces",
             "ensemble_stage",
+            "inhabited_background",
             "motion_facts",
         ):
             if data.get(key) is None:
@@ -4840,6 +4850,15 @@ class SetDesign(StrictModel):
     is_exterior: bool | None = Field(
         default=None,
         description="Typed exterior/interior flag so exterior sets never inherit indoor lighting.",
+    )
+    inhabited_background: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag: true when this setting is a public, social, or communal space "
+            "that naturally holds soft-focus anonymous background figures on non-close-up "
+            "narrative/establishing shots unless a shot opts into solitude; false when private, "
+            "empty, or deserted."
+        ),
     )
     lighting: str = Field(
         default="",

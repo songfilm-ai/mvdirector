@@ -36,6 +36,7 @@ from mvdirector.models import (
     MouthStateMode,
     PaletteMode,
     PlateAngle,
+    ProjectMode,
     RetryOverride,
     RuleProposal,
     SetDesign,
@@ -208,6 +209,7 @@ class ClampRecord(StrictModel):
         "hands_detail_static_camera",
         "hands_detail_mouth_none",
         "rear_crowd_requires_rear_singer",
+        "inhabited_background_requires_open_non_lipsync_shot",
         "prompt_budget",
         "prompt_compacted",
     ]
@@ -303,6 +305,7 @@ class ResolvedShotIntent(StrictModel):
     is_distant_subject: bool = False
     is_overhead_wide: bool = False
     background_crowd_receding: bool = False
+    inhabited_background: bool = False
     mirror_reflection_view: str = ""
     composited_surface: Literal["screen", "mirror", "sign"] | None = None
     background_crowd_silhouetted: bool = False
@@ -1119,6 +1122,48 @@ def has_empty_of_people_phrase(text: str) -> bool:
     return bool(text and _EMPTY_OF_PEOPLE_RE.search(text))
 
 
+def resolve_inhabited_background(
+    shot_type: ShotType,
+    framing: Framing,
+    face_visibility: FaceVisibilityMode,
+    *,
+    spec_flag: bool | None,
+    set_flag: bool | None,
+    is_uninhabited_broll: bool = False,
+    is_tight_insert: bool = False,
+    is_ots: bool = False,
+    camera_angle: CameraAnglePreset | None = None,
+    background_crowd_receding: bool = False,
+    expected_extra_faces: bool | None = None,
+    is_mix_mode: bool = False,
+) -> bool:
+    """Resolve whether soft-focus anonymous background extras belong in the depth plane.
+
+    Precedence: explicit ``ShotSpec.inhabited_background`` overrides
+    ``SetDesign.inhabited_background``. Automatically suppressed on Mix Mode, lip-sync,
+    close-ups/tight inserts, hands-detail, uninhabited B-roll, OTS framing, receding rear
+    crowds, and explicit ``expected_extra_faces=False``.
+    """
+    if is_mix_mode:
+        return False
+    wants = spec_flag if spec_flag is not None else bool(set_flag)
+    if not wants:
+        return False
+    if expected_extra_faces is False:
+        return False
+    if shot_type is ShotType.LIPSYNC:
+        return False
+    if framing is Framing.CLOSE_UP or is_tight_insert:
+        return False
+    if face_visibility is FaceVisibilityMode.HANDS_DETAIL:
+        return False
+    if is_uninhabited_broll:
+        return False
+    if is_ots or camera_angle is CameraAnglePreset.OVER_THE_SHOULDER:
+        return False
+    return not background_crowd_receding
+
+
 def _infer_is_uninhabited_broll(
     shot: Shot,
     spec: ShotSpec,
@@ -1130,6 +1175,7 @@ def _infer_is_uninhabited_broll(
     still_matches_spec: bool = True,
     motion_facts: MotionFacts | None = None,
     declared_prop_names: Sequence[str] = (),
+    inhabited_background_requested: bool = False,
 ) -> bool:
     """Compute once whether a B-roll shot is uninhabited (shared by pos & neg renderers).
 
@@ -1148,6 +1194,8 @@ def _infer_is_uninhabited_broll(
             return not bool(spec.contains_people)
         if spec.is_uninhabited is not None:
             return bool(spec.is_uninhabited)
+        if inhabited_background_requested:
+            return False
     facts = (
         motion_facts
         if motion_facts is not None
@@ -2527,6 +2575,24 @@ def resolve_shot_intent(
         bounded_still_scene,
         (*manifest.visual_bible.rules, *active_rules),
     )
+    is_mix_mode = manifest.mode is ProjectMode.MIX
+    set_inhabited = set_design.inhabited_background if set_design is not None else None
+    spec_inhabited = spec.inhabited_background if still_matches_spec else None
+    is_ots_shot = bool(shot.ots_shoulder) or camera_angle is CameraAnglePreset.OVER_THE_SHOULDER
+    inhabited_for_broll = resolve_inhabited_background(
+        shot.type,
+        framing,
+        face_visibility,
+        spec_flag=spec_inhabited,
+        set_flag=set_inhabited,
+        is_uninhabited_broll=False,
+        is_tight_insert=is_tight_insert,
+        is_ots=is_ots_shot,
+        camera_angle=camera_angle,
+        background_crowd_receding=background_crowd_receding,
+        expected_extra_faces=spec.expected_extra_faces if still_matches_spec else None,
+        is_mix_mode=is_mix_mode,
+    )
     is_uninhabited_broll = _infer_is_uninhabited_broll(
         shot,
         spec,
@@ -2537,7 +2603,35 @@ def resolve_shot_intent(
         still_matches_spec=still_matches_spec,
         motion_facts=motion_facts,
         declared_prop_names=[prop.name for prop in manifest.visual_bible.resolve_props(shot.props)],
+        inhabited_background_requested=inhabited_for_broll,
     )
+    inhabited_background = resolve_inhabited_background(
+        shot.type,
+        framing,
+        face_visibility,
+        spec_flag=spec_inhabited,
+        set_flag=set_inhabited,
+        is_uninhabited_broll=is_uninhabited_broll,
+        is_tight_insert=is_tight_insert,
+        is_ots=is_ots_shot,
+        camera_angle=camera_angle,
+        background_crowd_receding=background_crowd_receding,
+        expected_extra_faces=spec.expected_extra_faces if still_matches_spec else None,
+        is_mix_mode=is_mix_mode,
+    )
+    if spec_inhabited is True and not inhabited_background:
+        clamps.append(
+            ClampRecord(
+                axis="inhabited_background",
+                requested="true",
+                clamped_to="false",
+                constraint="inhabited_background_requires_open_non_lipsync_shot",
+                reason=(
+                    "inhabited background extras are suppressed on lip-sync, close-up/tight "
+                    "insert, OTS, Mix Mode, or explicitly uninhabited shots"
+                ),
+            )
+        )
 
     resolved_vocal_dynamics = shot.vocal_dynamics
     ctx_pre_onset = (
@@ -2683,6 +2777,7 @@ def resolve_shot_intent(
         is_distant_subject=is_distant_subject,
         is_overhead_wide=is_overhead_wide,
         background_crowd_receding=background_crowd_receding,
+        inhabited_background=inhabited_background,
         mirror_reflection_view=mirror_reflection_view,
         composited_surface=shot.composited_surface,
         background_crowd_silhouetted=background_crowd_silhouetted,

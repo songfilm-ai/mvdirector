@@ -1962,6 +1962,19 @@
           "description": "Typed exterior/interior flag so exterior sets never inherit indoor lighting.",
           "title": "Is Exterior"
         },
+        "inhabited_background": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional typed flag: true when this setting is a public, social, or communal space that naturally holds soft-focus anonymous background figures on non-close-up narrative/establishing shots unless a shot opts into solitude; false when private, empty, or deserted.",
+          "title": "Inhabited Background"
+        },
         "lighting": {
           "default": "",
           "description": "ONE fixed time of day and lighting state overriding global bible lighting (never mix two times of day such as dusk and night in one set).",
@@ -3356,6 +3369,19 @@
           "description": "Opt-in flag for non-OTS rear-view singer shots staging a background crowd or procession moving away in the same direction (never set for concert audiences, bystanders, confronting/facing crowds, or OTS shots).",
           "title": "Background Crowd Receding",
           "type": "boolean"
+        },
+        "inhabited_background": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional typed per-shot override: true to populate soft-focus anonymous background figures in the depth plane of non-close-up narrative/establishing shots; false to stage solitude/desertion (overrides SetDesign.inhabited_background).",
+          "title": "Inhabited Background"
         },
         "motion_facts": {
           "anyOf": [
