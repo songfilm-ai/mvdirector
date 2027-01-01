@@ -181,6 +181,8 @@ qc:
   on_missing_dependency: fail    # fail (recommended) | skip
   # image: and video: thresholds are documented in docs/pipeline-and-qc.md and src/mvdirector/config.py; calibrate them on your own clips.
   # image:
+  #   edge_border_check: true    # deterministic full-bleed border, rounded-mask & edge-bar check
+  #   edge_border_hard: false    # advisory (weight 0) by default until calibrated; true = hard fail
   #   hand_crop_check: false     # opt-in 100% native-res hand-crop VLM anatomy trace
   #   hand_crop_hard: false      # advisory (weight 0) by default until calibrated; true = hard fail
 

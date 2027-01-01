@@ -25,6 +25,7 @@ from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import validate_max_concurrency
 from mvdirector.errors import BudgetExceeded, ComfyCancelledError, ConfigError, MediaToolError
 from mvdirector.project import Project, require_safe_id
+from mvdirector.retry import knuth_seed
 from mvdirector.store import path_is_file
 
 if TYPE_CHECKING:
@@ -49,10 +50,10 @@ def render_candidate_batch(
     cancel_event: threading.Event | None = None,
     budget: RunBudget | None = None,
 ) -> list[Path]:
-    """Render ``count`` candidate files into ``folder`` with deterministic sequential seeds.
+    """Render ``count`` candidate files into ``folder`` with deterministic Knuth-dispersed seeds.
 
     When ``variant_params`` is provided, each entry's keys override ``base_params`` for the
-    corresponding candidate index (while keeping deterministic ``base_seed + index`` seeds).
+    corresponding candidate index while deriving each seed via ``knuth_seed(base_seed, index)``.
     """
     if isinstance(count, bool) or count < 1:
         raise ConfigError(f"{label} candidate count must be >= 1, got {count}.")
@@ -72,10 +73,11 @@ def render_candidate_batch(
         ).resolve()
         if not destination.is_relative_to(resolved_folder):
             raise ConfigError(f"Candidate path '{destination}' escapes {resolved_folder}")
+        seed = knuth_seed(base_seed, index)
         merged_params = (
-            {**base_params, **variant_params[index], "seed": base_seed + index}
+            {**base_params, **variant_params[index], "seed": seed}
             if variant_params is not None
-            else {**base_params, "seed": base_seed + index}
+            else {**base_params, "seed": seed}
         )
         graph = template.render(merged_params)
         tasks.append((index, destination, graph))

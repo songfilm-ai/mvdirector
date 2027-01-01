@@ -27,6 +27,7 @@ from mvdirector.models import (
     SetWeather,
     ShotType,
     allows_receding_rear_crowd,
+    sanitize_prompt_text,
 )
 from mvdirector.planning.resolver import (
     ClampRecord,
@@ -34,6 +35,8 @@ from mvdirector.planning.resolver import (
     find_camera_move_matches,
     has_empty_of_people_phrase,
 )
+from mvdirector.planning.wardrobe import _DASH_TABLE as _WARDROBE_DASH_TABLE
+from mvdirector.planning.wardrobe import contains_whole_phrase
 
 if TYPE_CHECKING:
     from mvdirector.comfy.profiles import PromptDialectSpec
@@ -504,15 +507,247 @@ _BUDGET_TIER_RANK: dict[BudgetTier, int] = {
     "setting": 5,
     "flavor": 6,
 }
+# Pass 2 all-or-nothing upgrade priority: action first, then unplated environment, then identity,
+# then setting (plated lighting + style).
+_UPGRADE_TIER_RANK: dict[BudgetTier, int] = {
+    "governed": 0,
+    "refs": 1,
+    "action": 2,
+    "environment": 3,
+    "identity": 4,
+    "setting": 5,
+    "flavor": 6,
+}
 
 
 @dataclass(frozen=True)
 class BudgetClause:
-    """One prompt clause annotated with its eviction priority tier."""
+    """One prompt clause annotated with its eviction priority tier and optional compact form."""
 
     text: str
     tier: BudgetTier
     label: str = ""
+    compact_text: str = ""
+    upgrade_max_words: int | None = None
+
+
+@dataclass
+class _NormalizedClause:
+    idx: int
+    tier: BudgetTier
+    label: str
+    full_clause: str
+    full_words: int
+    compact_clause: str = ""
+    compact_words: int = 0
+    upgrade_max_words: int | None = None
+
+
+def _try_trim_clause(
+    clause: str,
+    *,
+    tier: BudgetTier,
+    has_admitted: bool,
+    rem_words: int,
+    rem_chars: int | None,
+) -> str | None:
+    """Trim an oversized action/environment (or sole) clause into remaining budget cleanly."""
+    can_trim = (
+        (tier in ("action", "environment") or not has_admitted)
+        and rem_words >= (1 if not has_admitted else 6)
+        and (rem_chars is None or rem_chars >= (12 if not has_admitted else 36))
+    )
+    if not can_trim:
+        return None
+    trimmed = _trim_words_cleanly(clause, rem_words)
+    if rem_chars is not None and len(trimmed) > rem_chars:
+        trimmed = trim_prompt_cleanly(trimmed, rem_chars)
+    is_bare_header = has_admitted and trimmed.rstrip(".!?").lower() in {
+        "setting:",
+        "setting",
+        "lighting:",
+        "lighting",
+    }
+    if not (trimmed and not is_bare_header and len(trimmed.split()) <= rem_words):
+        return None
+    return trimmed if (rem_chars is None or len(trimmed) <= rem_chars) else None
+
+
+def _fit_two_pass_budget(
+    normalized: list[_NormalizedClause],
+    *,
+    effective_max_words: int,
+    effective_max_chars: int | None,
+) -> tuple[str, list[ClampRecord]]:
+    """Two-pass budget packer: Pass 1 floors -> Pass 1b trim -> Pass 2 upgrades -> Pass 3 flavor."""
+    clamps: list[ClampRecord] = []
+    admitted: dict[int, tuple[_NormalizedClause, str, int, bool]] = {}
+    word_total = 0
+    char_total = 0
+
+    def _rec(
+        label: str,
+        req: str,
+        to: str,
+        reason: str,
+        c: Literal["prompt_budget", "prompt_compacted"] = "prompt_budget",
+    ) -> None:
+        clamps.append(
+            ClampRecord(
+                axis=f"budget:{label}", requested=req, clamped_to=to, constraint=c, reason=reason
+            )
+        )
+
+    def _fits(w: int, c: int, sep: int, cap_w: int = effective_max_words) -> bool:
+        return (word_total + w) <= cap_w and (
+            effective_max_chars is None or (char_total + c + sep) <= effective_max_chars
+        )
+
+    non_flavor = sorted(
+        (item for item in normalized if item.tier != "flavor"),
+        key=lambda item: (_BUDGET_TIER_RANK[item.tier], item.idx),
+    )
+    flavor_items = [item for item in normalized if item.tier == "flavor"]
+
+    # Group non-flavor clauses by tier rank so trimmable higher-priority tiers (action,
+    # environment) resolve before lower-priority tiers (setting) can consume remaining words.
+    tier_groups: list[list[_NormalizedClause]] = []
+    for item in non_flavor:
+        if (
+            not tier_groups
+            or _BUDGET_TIER_RANK[tier_groups[-1][0].tier] != _BUDGET_TIER_RANK[item.tier]
+        ):
+            tier_groups.append([item])
+        else:
+            tier_groups[-1].append(item)
+
+    # Pass 1: admit compact floors (or full text when no compact_text is set) strictly tier by tier.
+    for group in tier_groups:
+        tier_deferred: list[_NormalizedClause] = []
+        for item in group:
+            use_compact = bool(item.compact_clause)
+            floor_clause = item.compact_clause if use_compact else item.full_clause
+            floor_words = item.compact_words if use_compact else item.full_words
+            sep = 1 if admitted else 0
+            if _fits(floor_words, len(floor_clause), sep):
+                admitted[item.idx] = (item, floor_clause, floor_words, use_compact)
+                word_total += floor_words
+                char_total += len(floor_clause) + sep
+            elif item.tier == "governed":
+                cap_str = f"{effective_max_words}w/{effective_max_chars or 'unbounded'}c"
+                _rec(
+                    item.label,
+                    f"{floor_words}w/{len(floor_clause)}c",
+                    "governed_over_budget",
+                    f"Governed clause {item.label!r} ({floor_words}w/{len(floor_clause)}c) "
+                    f"exceeded budget ({cap_str}).",
+                )
+                if not admitted:
+                    trimmed = _trim_words_cleanly(floor_clause, effective_max_words)
+                    if effective_max_chars is not None and len(trimmed) > effective_max_chars:
+                        trimmed = trim_prompt_cleanly(trimmed, effective_max_chars)
+                    if trimmed:
+                        tw = len(trimmed.split())
+                        admitted[item.idx] = (item, trimmed, tw, False)
+                        word_total, char_total = tw, len(trimmed)
+            else:
+                tier_deferred.append(item)
+
+        # Cleanly trim unadmitted trimmable clauses (action/environment/sole) before lower tiers.
+        cap_str = f"{effective_max_words}w/{effective_max_chars or 'unbounded'}c"
+        for item in tier_deferred:
+            floor_clause = item.compact_clause or item.full_clause
+            sep = 1 if admitted else 0
+            rem_chars = (
+                (effective_max_chars - char_total - sep)
+                if effective_max_chars is not None
+                else None
+            )
+            trimmed_deferred = _try_trim_clause(
+                floor_clause,
+                tier=item.tier,
+                has_admitted=bool(admitted),
+                rem_words=effective_max_words - word_total,
+                rem_chars=rem_chars,
+            )
+            if trimmed_deferred is not None:
+                tw = len(trimmed_deferred.split())
+                admitted[item.idx] = (item, trimmed_deferred, tw, False)
+                word_total += tw
+                char_total += len(trimmed_deferred) + sep
+                _rec(
+                    item.label,
+                    f"{item.full_words}w",
+                    f"trimmed:{tw}w",
+                    f"Trimmed {item.tier} clause {item.label!r} ({item.full_words}w -> {tw}w) "
+                    f"to fit {cap_str}.",
+                )
+            else:
+                _rec(
+                    item.label,
+                    f"{item.full_words}w",
+                    "dropped",
+                    f"Dropped {item.tier} clause {item.label!r} ({item.full_words}w) "
+                    f"to fit {cap_str} budget.",
+                )
+
+    # Pass 2: all-or-nothing upgrades from compact_clause -> full_clause.
+    for item, active_clause, active_words, _ in sorted(
+        (entry for entry in admitted.values() if entry[3]),
+        key=lambda entry: (_UPGRADE_TIER_RANK[entry[0].tier], entry[0].idx),
+    ):
+        delta_w = item.full_words - active_words
+        delta_c = len(item.full_clause) - len(active_clause)
+        cap_w = (
+            min(effective_max_words, item.upgrade_max_words)
+            if (item.upgrade_max_words is not None and delta_w > 0)
+            else effective_max_words
+        )
+        if _fits(delta_w, delta_c, 0, cap_w=cap_w):
+            admitted[item.idx] = (item, item.full_clause, item.full_words, False)
+            word_total += delta_w
+            char_total += delta_c
+        else:
+            _rec(
+                item.label,
+                f"{item.full_words}w",
+                f"compacted:{active_words}w",
+                f"Compacted {item.tier} clause {item.label!r} "
+                f"({item.full_words}w -> {active_words}w) within {cap_w}w budget.",
+                "prompt_compacted",
+            )
+
+    # Pass 3: admit flavor clauses with whatever budget remains.
+    for item in flavor_items:
+        sep = 1 if admitted else 0
+        if _fits(item.full_words, len(item.full_clause), sep):
+            admitted[item.idx] = (item, item.full_clause, item.full_words, False)
+            word_total += item.full_words
+            char_total += len(item.full_clause) + sep
+        elif item.compact_clause and _fits(item.compact_words, len(item.compact_clause), sep):
+            admitted[item.idx] = (item, item.compact_clause, item.compact_words, True)
+            word_total += item.compact_words
+            char_total += len(item.compact_clause) + sep
+            _rec(
+                item.label,
+                f"{item.full_words}w",
+                f"compacted:{item.compact_words}w",
+                f"Compacted flavor clause {item.label!r} "
+                f"({item.full_words}w -> {item.compact_words}w).",
+                "prompt_compacted",
+            )
+        else:
+            _rec(
+                item.label,
+                f"{item.full_words}w",
+                "dropped",
+                f"Dropped flavor clause {item.label!r} ({item.full_words}w).",
+            )
+
+    joined = _polish_hygiene(" ".join(admitted[k][1] for k in sorted(admitted)))
+    if effective_max_chars is not None and len(joined) > effective_max_chars:
+        joined = trim_prompt_cleanly(joined, effective_max_chars)
+    return joined, clamps
 
 
 def fit_prompt_budget_with_report(
@@ -527,34 +762,76 @@ def fit_prompt_budget_with_report(
     Admitted clauses are emitted in their original natural display order. Governed clauses are
     never evicted by lower-tier prose; if governed clauses alone exceed ``max_words`` or
     ``max_chars``, a ``governed_over_budget`` ``ClampRecord`` is emitted without exceeding
-    ``max_chars``.
+    ``max_chars``. When any clause sets a shorter ``compact_text``, a two-pass packer admits
+    compact floors first and then performs all-or-nothing upgrades; when no clause sets
+    ``compact_text``, the original single-pass packer executes unchanged.
     """
+    effective_max_words = max(1, int(max_words))
+    effective_max_chars: int | None = (
+        int(max_chars) if max_chars is not None and int(max_chars) > 0 else None
+    )
+
     normalized: list[tuple[int, BudgetTier, str, str, int]] = []
+    rich_normalized: list[_NormalizedClause] = []
     has_tiers = False
+    has_compact = False
     for raw_item in clauses:
         if isinstance(raw_item, BudgetClause):
             has_tiers = True
             raw_text = raw_item.text
             tier: BudgetTier = raw_item.tier
             label = raw_item.label or raw_item.tier
+            raw_compact = raw_item.compact_text
+            upgrade_max = raw_item.upgrade_max_words
         else:
             raw_text = raw_item
             tier = "action"
             label = "clause"
+            raw_compact = ""
+            upgrade_max = None
         clause = _polish_hygiene(raw_text)
         if not clause:
             continue
         clause = _ensure_period(clause)
         words = len(clause.split())
-        normalized.append((len(normalized), tier, label, clause, words))
+        idx = len(normalized)
+        normalized.append((idx, tier, label, clause, words))
+
+        compact_clause = ""
+        compact_words = 0
+        if raw_compact:
+            cleaned_c = _polish_hygiene(raw_compact)
+            if cleaned_c:
+                cleaned_c = _ensure_period(cleaned_c)
+                cw = len(cleaned_c.split())
+                if cw < words or (
+                    effective_max_chars is not None and cw == words and len(cleaned_c) < len(clause)
+                ):
+                    compact_clause = cleaned_c
+                    compact_words = cw
+                    has_compact = True
+        rich_normalized.append(
+            _NormalizedClause(
+                idx=idx,
+                tier=tier,
+                label=label,
+                full_clause=clause,
+                full_words=words,
+                compact_clause=compact_clause,
+                compact_words=compact_words,
+                upgrade_max_words=upgrade_max,
+            )
+        )
 
     if not normalized:
         return "", []
 
-    effective_max_words = max(1, int(max_words))
-    effective_max_chars: int | None = (
-        int(max_chars) if max_chars is not None and int(max_chars) > 0 else None
-    )
+    if has_tiers and has_compact:
+        return _fit_two_pass_budget(
+            rich_normalized,
+            effective_max_words=effective_max_words,
+            effective_max_chars=effective_max_chars,
+        )
 
     clamps: list[ClampRecord] = []
     if not has_tiers:
@@ -840,10 +1117,18 @@ _CHAR_IMAGE_REF_PREFIXES = (
     "reference_profile",
     "reference_three_quarter",
 )
+_CHAR_REF_PREFIXES = (*_CHAR_IMAGE_REF_PREFIXES, "reference_video")
 
 
 def _is_char_image_ref(role: str) -> bool:
     return role.startswith(_CHAR_IMAGE_REF_PREFIXES)
+
+
+def has_character_ref(bound_references: Sequence[str] | None) -> bool:
+    """True when ``bound_references`` contains at least one character identity reference role."""
+    if not bound_references:
+        return False
+    return any(role.startswith(_CHAR_REF_PREFIXES) for role in bound_references)
 
 
 def _render_references(
@@ -1012,18 +1297,33 @@ _APPEARANCE_ABBREVS = frozenset({"dr.", "mr.", "ms.", "mrs.", "st.", "jr.", "sr.
 
 
 def _split_appearance_clauses(cleaned: str) -> list[str]:
-    """Split appearance text on commas, semicolons, and sentence periods without regex."""
+    """Split appearance text on top-level commas, semicolons, and sentence periods."""
     clauses: list[str] = []
     cur: list[str] = []
+    paren_depth = 0
     for raw_tok in cleaned.split():
-        parts = raw_tok.replace(";", ",").split(",")
-        for idx, part in enumerate(parts):
-            if part:
-                cur.append(part)
-            if idx < len(parts) - 1 and cur:
-                clauses.append(" ".join(cur))
-                cur = []
-        if cur and cur[-1].endswith("."):
+        if paren_depth > 0 or "(" in raw_tok or ")" in raw_tok:
+            cur.append(raw_tok)
+            paren_depth = max(0, paren_depth + raw_tok.count("(") - raw_tok.count(")"))
+            if paren_depth == 0 and raw_tok.endswith((",", ";")):
+                cur[-1] = raw_tok.rstrip(",;")
+                if not cur[-1]:
+                    cur.pop()
+                if cur:
+                    clauses.append(" ".join(cur))
+                    cur = []
+                continue
+            if paren_depth > 0:
+                continue
+        else:
+            parts = raw_tok.replace(";", ",").split(",")
+            for idx, part in enumerate(parts):
+                if part:
+                    cur.append(part)
+                if idx < len(parts) - 1 and cur:
+                    clauses.append(" ".join(cur))
+                    cur = []
+        if paren_depth == 0 and cur and cur[-1].endswith("."):
             tok = cur[-1]
             bare = tok.lstrip("([\"'")
             is_abbrev = bare.lower() in _APPEARANCE_ABBREVS
@@ -1044,16 +1344,133 @@ def _split_appearance_clauses(cleaned: str) -> list[str]:
     return [c.strip() for c in clauses if c.strip()]
 
 
-def _condense_appearance_anchor(text: str, *, max_words: int = 14) -> str:
-    """Keep concise distinguishing appearance traits without mid-clause truncation."""
+_STRUCTURAL_JOINER_RE = re.compile(
+    r"\s+(?:(?:and|or)\s+)?(?:with|over|under|beneath|against|wearing|featuring)\b",
+    re.IGNORECASE,
+)
+_PREPOSITION_LEAD_WORDS = frozenset({"with", "over", "under", "beneath", "against"})
+_COPULA_TAIL_WORDS = frozenset({"is", "are", "was", "were"})
+_DET_PRE_WORDS = frozenset({"a", "an", "the", "his", "her", "their", "its", "my", "our", "your"})
+_AND_JOIN_RE = re.compile(r"\s+and\s+", re.IGNORECASE)
+_AND_FUNC_WORDS: frozenset[str] = frozenset(
+    w
+    for line in (
+        "a an the with over under beneath against in on at of by",
+        "for to from across through into onto around beside along and or",
+    )
+    for w in line.split()
+)
+_INVARIANT_LEAD_WORDS: frozenset[str] = frozenset(
+    {"same", "always", "keep", "consistent", "identical", "matching"}
+)
+
+
+def _strip_invariant_lead(text: str) -> str:
+    s = text.strip()
+    if ":" in s and s.split(":", 1)[0].strip().lower() in _INVARIANT_LEAD_WORDS:
+        return s.split(":", 1)[1].lstrip()
+    parts = s.split(None, 1)
+    return parts[1].lstrip() if len(parts) == 2 and parts[0].lower() in _INVARIANT_LEAD_WORDS else s
+
+
+def _paren_depths(text: str) -> list[int]:
+    depths: list[int] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        depths.append(depth)
+    return depths
+
+
+def _balance_unclosed_parens(head: str) -> str:
+    """Drop an unclosed trailing parenthetical (or unmatched leading '(') after raw slicing."""
+    out = head
+    while out.count("(") > out.count(")"):
+        pos = out.rfind("(")
+        trimmed = out[:pos].rstrip(" ,;:-") if pos > 0 else ""
+        out = trimmed if trimmed else out[pos + 1 :].lstrip()
+    return out
+
+
+def _split_and_balanced(text: str, *, min_side_words: int = 2) -> list[str]:
+    """Split ``text`` on top-level ``' and '`` when both halves have enough content words."""
+    if _AND_JOIN_RE.search(text) is None:
+        return [text]
+    depths = _paren_depths(text) if "(" in text else None
+    out: list[str] = []
+    cursor = 0
+    for m in _AND_JOIN_RE.finditer(text):
+        if depths is not None and depths[m.start()] > 0:
+            continue
+        left, right = text[cursor : m.start()].strip(), text[m.end() :].strip()
+        if any(
+            sum(1 for w in side.split() if w.strip(".,;:()\"'").lower() not in _AND_FUNC_WORDS)
+            < min_side_words
+            for side in (left, right)
+        ):
+            continue
+        out.append(left)
+        cursor = m.end()
+    if tail := text[cursor:].strip():
+        out.append(tail)
+    return out or [text]
+
+
+def _split_structural_subphrases(clause: str) -> list[str]:
+    """Split a comma-less clause at top-level structural joiners preserving joiners."""
+    depths = _paren_depths(clause) if "(" in clause else None
+    starts = [
+        m.start()
+        for m in _STRUCTURAL_JOINER_RE.finditer(clause)
+        if depths is None or depths[m.start()] == 0
+    ]
+    if not starts:
+        return [clause.strip()]
+    bounds = [0, *starts, len(clause)]
+    return [clause[a:b].strip() for a, b in zip(bounds, bounds[1:]) if clause[a:b].strip()]
+
+
+def _strip_condense_tail(text: str, *, dropped_next: str = "") -> str:
+    """Trim dangling function words, copulas, and past participles before a dropped preposition."""
+    out = _strip_dangling_tail(text) or text.rstrip(" ,;:-")
+    lead_toks = [t for t in dropped_next.lower().split()[:2] if t not in ("and", "or")]
+    tokens = out.split()
+    if lead_toks and lead_toks[0] in _PREPOSITION_LEAD_WORDS and len(tokens) >= 2:
+        last = tokens[-1].strip(".,;:'\"()").lower()
+        prev_tok = tokens[-2].strip(".,;:'\"()").lower()
+        if (
+            len(last) >= 5
+            and last.endswith("ed")
+            and not last.endswith(("eed", "bed", "shed", "sled"))
+            and prev_tok not in _DET_PRE_WORDS
+        ):
+            tokens.pop()
+            if (
+                len(tokens) >= 2
+                and (adv := tokens[-1].strip(".,;:'\"()").lower()).endswith("ly")
+                and len(adv) >= 5
+            ):
+                tokens.pop()
+            out = _strip_dangling_tail(" ".join(tokens)) or " ".join(tokens).rstrip(" ,;:-")
+            tokens = out.split()
+    while len(tokens) >= 2 and tokens[-1].strip(".,;:'\"()").lower() in _COPULA_TAIL_WORDS:
+        tokens.pop()
+        out = _strip_dangling_tail(" ".join(tokens)) or " ".join(tokens).rstrip(" ,;:-")
+        tokens = out.split()
+    return out
+
+
+def _condense_clauses(text: str, *, max_words: int = 14, soft_slack: int = 4) -> str:
+    """Keep leading clauses within ``max_words``, splitting clause 0 only on structural joiners."""
     cleaned = " ".join(text.split()).strip().rstrip(".;,")
     if not cleaned:
         return ""
     words = cleaned.split()
     if len(words) <= max_words:
         return cleaned
-    # Prefer cutting at a clause boundary (comma, semicolon, or sentence period — preserving
-    # decimals like "5.8" and title/initial abbreviations like "Dr." or "J.").
     clauses = _split_appearance_clauses(cleaned)
     picked: list[str] = []
     used_words = 0
@@ -1062,30 +1479,231 @@ def _condense_appearance_anchor(text: str, *, max_words: int = 14) -> str:
         if picked and used_words + cw > max_words:
             break
         if not picked and cw > max_words:
-            head = " ".join(clause.split()[:max_words]).rstrip(",;:")
-            return _strip_dangling_tail(head) or head
+            subphrases = _split_structural_subphrases(clause)
+            sub_picked: list[str] = []
+            sub_used = 0
+            for sub in subphrases:
+                sw = len(sub.split())
+                if sub_picked and sub_used + sw > max_words:
+                    break
+                if not sub_picked and sw > max_words + soft_slack:
+                    break
+                sub_picked.append(sub)
+                sub_used += sw
+            if sub_picked:
+                next_sub = subphrases[len(sub_picked)] if len(sub_picked) < len(subphrases) else ""
+                joined_sub = " ".join(sub_picked).rstrip(",;:")
+                return _strip_condense_tail(joined_sub, dropped_next=next_sub) or joined_sub
+            if cw <= max_words + soft_slack:
+                return clause.rstrip(",;:")
+            head = _balance_unclosed_parens(" ".join(clause.split()[:max_words]).rstrip(",;:"))
+            return _strip_condense_tail(head) or head
         picked.append(clause)
         used_words += cw
     if picked:
         return ", ".join(picked)
-    head = " ".join(words[:max_words]).rstrip(",;:")
-    return _strip_dangling_tail(head) or head
+    head = _balance_unclosed_parens(" ".join(words[:max_words]).rstrip(",;:"))
+    return _strip_condense_tail(head) or head
 
 
-def _still_extra_char_words(resolved: ResolvedShotIntent) -> int:
-    """Scale still word budget for multi-character casts and concise MINIMAL anchors."""
+def _condense_appearance_anchor(text: str, *, max_words: int = 14) -> str:
+    """Keep concise distinguishing appearance traits without mid-clause truncation."""
+    return _condense_clauses(text, max_words=max_words)
+
+
+def _split_invariant_phrases(text: str) -> list[str]:
+    """Split pinned invariants on ``;,.`` and balanced ``and``, stripping boilerplate leads."""
+    raw = _clean_char_piece(text)
+    if not raw:
+        return []
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for seg in _split_appearance_clauses(raw):
+        stripped_seg = _strip_invariant_lead(seg).strip(" .,;:")
+        if not stripped_seg:
+            continue
+        for p_idx, piece in enumerate(_split_and_balanced(stripped_seg, min_side_words=2)):
+            cleaned = (_strip_invariant_lead(piece) if p_idx > 0 else piece.strip()).strip(" .,;:")
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            if key not in seen:
+                seen.add(key)
+                phrases.append(cleaned)
+    return phrases
+
+
+def _strip_scene_lead(text: str, words: tuple[str, ...] = ("and", "with")) -> str:
+    parts = text.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() in words:
+        return parts[1].strip()
+    return text.strip()
+
+
+def _is_scene_dedup_eligible(phrase: str) -> bool:
+    """Require multi-word phrases (>=2 words) to avoid single-word scene homonyms."""
+    return len(phrase.split()) >= 2
+
+
+def _is_scene_word_char(ch: str) -> bool:
+    """Treat hyphens as word-internal so 'rose-gold ring' never matches 'gold ring'."""
+    return ch.isalnum() or ch in ("_", "-")
+
+
+def _contains_scene_whole_phrase(phrase: str, scene_text: str) -> bool:
+    """Case-insensitive exact whole-phrase match against ``scene_text`` without 80-char cutoff."""
+    cleaned = sanitize_prompt_text(phrase or "", max_chars=0).translate(_WARDROBE_DASH_TABLE)
+    needle = " ".join(cleaned.strip(" ,;.").split()).casefold()
+    haystack = " ".join((scene_text or "").translate(_WARDROBE_DASH_TABLE).split()).casefold()
+    if not needle or not haystack:
+        return False
+    nlen, hlen = len(needle), len(haystack)
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx < 0:
+            return False
+        left_ok = idx == 0 or not _is_scene_word_char(haystack[idx - 1])
+        right_ok = (idx + nlen) == hlen or not _is_scene_word_char(haystack[idx + nlen])
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
+def _dedup_appearance_against_scene(appearance: str, scene_text: str) -> tuple[str, str]:
+    """Drop standalone appearance clauses already stated verbatim in solo ``scene_text``.
+
+    Returns ``(kept_appearance, dropped_clauses_text)``; preserves original punctuation when no
+    clause is dropped, and hands dropped clauses back so short invariants covered by them are
+    never re-exposed in ``Always:``.
+    """
+    raw = _clean_char_piece(appearance)
+    if not raw or not scene_text:
+        return raw, ""
+    clauses = _split_appearance_clauses(raw)
+    kept: list[str] = []
+    dropped: list[str] = []
+    dropped_first = False
+    for idx, clause in enumerate(clauses):
+        probe = _strip_scene_lead(clause)
+        if (
+            probe
+            and _is_scene_dedup_eligible(probe)
+            and _contains_scene_whole_phrase(probe, scene_text)
+        ):
+            dropped.append(probe)
+            if idx == 0:
+                dropped_first = True
+            continue
+        kept.append(clause)
+    if not dropped:
+        return raw, ""
+    if kept and dropped_first:
+        kept[0] = _strip_scene_lead(kept[0])
+    elif kept and _strip_scene_lead(raw, ("and",)) == raw:
+        kept[0] = _strip_scene_lead(kept[0], ("and",))
+    return ", ".join(c for c in kept if c), ", ".join(dropped)
+
+
+def _dedup_invariants_against_text(
+    invariants: str,
+    emitted_text: str,
+    *,
+    inv_phrases: Sequence[str] | None = None,
+) -> str:
+    """Drop invariant phrases already contained whole-phrase inside ``emitted_text``."""
+    phrases = list(inv_phrases) if inv_phrases is not None else _split_invariant_phrases(invariants)
+    return ", ".join(
+        p for p in phrases if not emitted_text or not contains_whole_phrase(p, emitted_text)
+    )
+
+
+def _allocate_appearance_and_invariants(
+    appearance: str,
+    invariants: str,
+    *,
+    combined_cap: int,
+    clause0_cap: int,
+    max_app_words: int | None = None,
+    inv_phrases: Sequence[str] | None = None,
+) -> tuple[str, str, bool]:
+    """One-pass net-cost allocation keeping pinned invariants intact and deduplicated."""
+    parsed_inv = (
+        list(inv_phrases) if inv_phrases is not None else _split_invariant_phrases(invariants)
+    )
+    app_clauses = _split_appearance_clauses(_clean_char_piece(appearance)) if appearance else []
+
+    def _total_words(kept_app: Sequence[str], rem_inv: Sequence[str]) -> int:
+        app_w = sum(len(c.split()) for c in kept_app)
+        inv_w = (1 + sum(len(p.split()) for p in rem_inv)) if rem_inv else 0
+        return app_w + inv_w
+
+    kept_app: list[str] = []
+    remaining_inv = list(parsed_inv)
+    invariants_compacted = False
+
+    if app_clauses:
+        clause0 = _condense_clauses(app_clauses[0], max_words=clause0_cap)
+        if clause0:
+            kept_app.append(clause0)
+            remaining_inv = [p for p in remaining_inv if not contains_whole_phrase(p, clause0)]
+
+    # Guard: if clause 0 + remaining pinned invariants already exceed combined_cap, compact
+    # invariants at phrase boundaries so the floor stays bounded and reports compaction.
+    if remaining_inv and _total_words(kept_app, remaining_inv) > combined_cap:
+        app0_w = sum(len(c.split()) for c in kept_app)
+        inv_budget = max(0, combined_cap - app0_w - 1)
+        fitted_inv: list[str] = []
+        used_inv = 0
+        for phrase in remaining_inv:
+            pw = len(phrase.split())
+            if used_inv + pw <= inv_budget:
+                fitted_inv.append(phrase)
+                used_inv += pw
+        if len(fitted_inv) < len(remaining_inv):
+            invariants_compacted = True
+        remaining_inv = fitted_inv
+
+    if not invariants_compacted:
+        app_w = sum(len(c.split()) for c in kept_app)
+        cur_total = _total_words(kept_app, remaining_inv)
+        for clause in app_clauses[1:]:
+            cw = len(clause.split())
+            candidate_inv = [p for p in remaining_inv if not contains_whole_phrase(p, clause)]
+            new_total = _total_words([*kept_app, clause], candidate_inv)
+            if max_app_words is not None and new_total > cur_total and app_w + cw > max_app_words:
+                break
+            if new_total <= combined_cap:
+                kept_app.append(clause)
+                app_w += cw
+                remaining_inv = candidate_inv
+                cur_total = new_total
+            else:
+                break
+
+    return ", ".join(kept_app), ", ".join(remaining_inv), invariants_compacted
+
+
+def _still_extra_char_words(resolved: ResolvedShotIntent, *, base_words: int = 135) -> int:
+    """Scale still word budget for multi-character casts and solo identity anchors."""
     n = len(resolved.characters)
     if n >= 2:
         return 35 * (n - 1) + 15
-    if (
-        n == 1
-        and resolved.identity_anchor_mode is IdentityAnchorMode.MINIMAL
-        and resolved.face_visibility not in (FaceVisibilityMode.REAR, FaceVisibilityMode.SILHOUETTE)
+    if n == 1 and resolved.face_visibility not in (
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
     ):
-        extra = 12 if resolved.characters[0].appearance else 0
-        if resolved.characters[0].invariants:
-            extra += min(len(resolved.characters[0].invariants.split()), 10)
-        return extra
+        char0 = resolved.characters[0]
+        if resolved.identity_anchor_mode is IdentityAnchorMode.MINIMAL:
+            extra = 12 if char0.appearance else 0
+            if char0.invariants:
+                extra += min(len(char0.invariants.split()), 10)
+            return extra
+        if resolved.identity_anchor_mode is IdentityAnchorMode.FULL and base_words >= 80:
+            extra = 18 if char0.appearance else 0
+            if char0.invariants:
+                extra += min(len(char0.invariants.split()), 10)
+            return extra
     return 0
 
 
@@ -1104,22 +1722,54 @@ def _clean_wardrobe_for_wearing(text: str) -> str:
     return _clean_char_piece(cleaned)
 
 
-def _render_character_clause(
+def _has_body_sheet_for_slot(bound_references: Sequence[str] | None, char_idx: int) -> bool:
+    """True when ``bound_references`` includes a full-body turnaround sheet for ``char_idx``."""
+    if not bound_references:
+        return False
+    expected = "reference_image" if char_idx == 0 else f"reference_image_{char_idx + 1}"
+    return expected in bound_references
+
+
+def _render_character_clause_detailed(
     resolved: ResolvedShotIntent,
     *,
     scene_text: str = "",
-) -> str:
+    fallback_wardrobe: bool = False,
+    bound_references: Sequence[str] | None = None,
+    compact: bool = False,
+) -> tuple[str, bool]:
     if not resolved.characters or resolved.identity_anchor_mode is IdentityAnchorMode.NONE:
-        return ""
+        return "", False
     face_hidden = resolved.face_visibility in (
         FaceVisibilityMode.REAR,
         FaceVisibilityMode.SILHOUETTE,
     )
     is_silhouette = resolved.face_visibility is FaceVisibilityMode.SILHOUETTE
-    max_app_words = 14 if len(resolved.characters) == 1 else 12
+    is_full = resolved.identity_anchor_mode is IdentityAnchorMode.FULL
+    solo = len(resolved.characters) == 1
+    max_app_words = 14 if solo else 12
+    compact_app_cap: int | None = None
+    if compact:
+        if solo:
+            if is_full:
+                combined_cap = 27
+                clause0_cap = 12
+                compact_wardrobe_cap = 14 if fallback_wardrobe else 10
+            else:
+                combined_cap = 18 if fallback_wardrobe else 22
+                clause0_cap = 8
+                compact_app_cap = 10
+                compact_wardrobe_cap = 14 if fallback_wardrobe else 10
+        else:
+            combined_cap = 18 if is_full else 16
+            clause0_cap = 10 if is_full else 8
+            compact_app_cap = None if is_full else 8
+            compact_wardrobe_cap = 12 if fallback_wardrobe else 8
     segments: list[str] = []
     display_names: list[str] = []
-    for char in resolved.characters:
+    any_inv_compacted = False
+    is_tight_framing = resolved.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+    for char_idx, char in enumerate(resolved.characters):
         raw_name = (char.name or "").strip()
         label = (
             raw_name[0].upper() + raw_name[1:] if raw_name and raw_name[0].islower() else raw_name
@@ -1138,43 +1788,97 @@ def _render_character_clause(
         clean_inv = (
             _clean_char_piece(char.invariants) if (char.invariants and not face_hidden) else ""
         )
-        if resolved.identity_anchor_mode is IdentityAnchorMode.FULL:
+        inv_phrases = _split_invariant_phrases(clean_inv) if clean_inv else []
+        if solo and scene_text:
+            dropped_app = ""
             if clean_app:
-                pieces.append(f"{label}: {clean_app}" if label else clean_app)
-            if clean_wardrobe:
+                clean_app, dropped_app = _dedup_appearance_against_scene(clean_app, scene_text)
+            if inv_phrases:
+                inv_phrases = [
+                    p
+                    for p in inv_phrases
+                    if not (
+                        (
+                            _is_scene_dedup_eligible(p)
+                            and _contains_scene_whole_phrase(p, scene_text)
+                        )
+                        or (dropped_app and contains_whole_phrase(p, dropped_app))
+                    )
+                ]
+        if compact:
+            out_app, out_inv, inv_comp = _allocate_appearance_and_invariants(
+                clean_app,
+                clean_inv,
+                combined_cap=combined_cap,
+                clause0_cap=clause0_cap,
+                max_app_words=compact_app_cap,
+                inv_phrases=inv_phrases,
+            )
+            if inv_comp:
+                any_inv_compacted = True
+            wardrobe_src = clean_wardrobe
+            # On MEDIUM/WIDE, never substitute chest-up upper_body when FULL no-ref,
+            # fallback_wardrobe=True, or no matching full-body turnaround sheet is bound.
+            if (
+                not is_tight_framing
+                and not is_full
+                and not fallback_wardrobe
+                and char.wardrobe_upper_body
+                and _has_body_sheet_for_slot(bound_references, char_idx)
+            ):
+                clean_upper = _clean_wardrobe_for_wearing(char.wardrobe_upper_body)
+                if clean_upper and len(clean_upper.split()) < len(clean_wardrobe.split()):
+                    wardrobe_src = clean_upper
+            out_wardrobe = (
+                _condense_clauses(wardrobe_src, max_words=compact_wardrobe_cap)
+                if wardrobe_src
+                else ""
+            )
+        elif is_full:
+            out_app = clean_app
+            out_wardrobe = clean_wardrobe
+            out_inv = (
+                _dedup_invariants_against_text(clean_inv, out_app, inv_phrases=inv_phrases)
+                if inv_phrases
+                else ""
+            )
+        else:
+            out_app = _condense_clauses(clean_app, max_words=max_app_words) if clean_app else ""
+            out_wardrobe = clean_wardrobe
+            out_inv = (
+                _dedup_invariants_against_text(clean_inv, out_app, inv_phrases=inv_phrases)
+                if inv_phrases
+                else ""
+            )
+
+        if is_full:
+            if out_app:
+                pieces.append(f"{label}: {out_app}" if label else out_app)
+            if out_wardrobe:
                 pieces.append(
-                    f"{label} wearing {clean_wardrobe}"
+                    f"{label} wearing {out_wardrobe}"
                     if (label and not pieces)
-                    else f"wearing {clean_wardrobe}"
+                    else f"wearing {out_wardrobe}"
                 )
             elif label and not pieces:
                 pieces.append(label)
-            if clean_inv:
-                pieces.append(f"Always: {clean_inv}")
         else:
-            # Minimal mode preserves a concise appearance anchor alongside wardrobe so
-            # attached cast members carry distinguishing traits into fresh renders/rewrites
-            # without overwhelming attached reference images. Suppress facial appearance on
-            # rear/silhouette views so front-facing features never leak onto back-turned shots.
-            short_app = (
-                _condense_appearance_anchor(clean_app, max_words=max_app_words) if clean_app else ""
-            )
-            if short_app and clean_wardrobe:
+            if out_app and out_wardrobe:
                 pieces.append(
-                    f"{label} ({short_app}), wearing {clean_wardrobe}"
+                    f"{label} ({out_app}), wearing {out_wardrobe}"
                     if label
-                    else f"{short_app}, wearing {clean_wardrobe}"
+                    else f"{out_app}, wearing {out_wardrobe}"
                 )
-            elif clean_wardrobe:
+            elif out_wardrobe:
                 pieces.append(
-                    f"{label} wearing {clean_wardrobe}" if label else f"wearing {clean_wardrobe}"
+                    f"{label} wearing {out_wardrobe}" if label else f"wearing {out_wardrobe}"
                 )
-            elif short_app:
-                pieces.append(f"{label}: {short_app}" if label else short_app)
-            elif label and face_hidden:
+            elif out_app:
+                pieces.append(f"{label}: {out_app}" if label else out_app)
+            elif label and (face_hidden or out_inv):
                 pieces.append(label)
-            if clean_inv:
-                pieces.append(f"Always: {clean_inv}")
+        if out_inv:
+            pieces.append(f"Always: {out_inv}")
         emitted_char_text = f"{' '.join(pieces)} {scene_text}".lower()
         clean_scale = _clean_char_piece(char.scale_anchor) if char.scale_anchor else ""
         if (
@@ -1184,17 +1888,23 @@ def _render_character_clause(
             and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
             and clean_scale.lower() not in emitted_char_text
         ):
-            pieces.append(f"scale: {clean_scale}")
+            out_scale = _condense_clauses(clean_scale, max_words=4) if compact else clean_scale
+            if out_scale:
+                pieces.append(f"scale: {out_scale}")
         clean_demeanor = (
             _clean_char_piece(char.demeanor) if (char.demeanor and not is_silhouette) else ""
         )
         if clean_demeanor:
-            pieces.append(f"demeanor: {clean_demeanor}")
+            out_demeanor = (
+                _condense_clauses(clean_demeanor, max_words=6) if compact else clean_demeanor
+            )
+            if out_demeanor:
+                pieces.append(f"demeanor: {out_demeanor}")
         if pieces:
             segments.append(", ".join(pieces))
     joined = "; ".join(segments)
     if not joined:
-        return ""
+        return "", any_inv_compacted
     if (
         len(resolved.characters) >= 2
         and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
@@ -1219,8 +1929,23 @@ def _render_character_clause(
                 if names_str
                 else (f"Exactly {len(resolved.characters)} performers (no duplicates/extras): ")
             )
-        return prefix + joined
-    return joined
+        return prefix + joined, any_inv_compacted
+    return joined, any_inv_compacted
+
+
+def _render_character_clause(
+    resolved: ResolvedShotIntent,
+    *,
+    scene_text: str = "",
+    fallback_wardrobe: bool = False,
+) -> str:
+    clause, _ = _render_character_clause_detailed(
+        resolved,
+        scene_text=scene_text,
+        fallback_wardrobe=fallback_wardrobe,
+        compact=False,
+    )
+    return clause
 
 
 _DETERMINER_RE = re.compile(
@@ -1324,6 +2049,7 @@ def _render_props_clause(
     bound_references: Sequence[str] | None = None,
     bound_prop_names: Mapping[str, str] | None = None,
     scene_text: str = "",
+    compact: bool = False,
 ) -> str:
     if not resolved.props:
         return ""
@@ -1357,6 +2083,14 @@ def _render_props_clause(
             if needle in emitted_detail.lower() or needle in scene_text.lower():
                 return ""
             return note
+
+        if compact:
+            if prop.state:
+                short_state = _condense_clauses(prop.state, max_words=8)
+                items.append(f"{anchor}, now {short_state}" if short_state else anchor)
+            elif not (named_in_refs and in_scene):
+                items.append(anchor)
+            continue
 
         if prop.state:
             # A transforming hero prop: hold the reference's silhouette and scale, change only
@@ -1596,7 +2330,27 @@ def mirror_staging_clause(reflection_view: str, *, video: bool) -> str:
     )
 
 
-def render_still_prompt_with_report(
+def _render_compact_style_clause(
+    effective_style: str,
+    effective_palette: str,
+    palette_mode_cue: str,
+) -> str:
+    """Compact ~16-22w Style/Palette digest always preserving per-shot ``Color tone:`` whole."""
+    pieces: list[str] = []
+    if effective_style:
+        short_style = _condense_clauses(effective_style, max_words=10)
+        if short_style:
+            pieces.append(f"Style: {short_style}")
+    if effective_palette:
+        short_palette = _condense_clauses(effective_palette, max_words=10)
+        if short_palette:
+            pieces.append(f"Palette: {short_palette}")
+    if palette_mode_cue:
+        pieces.append(f"Color tone: {palette_mode_cue}")
+    return ". ".join(pieces)
+
+
+def render_still_prompt_detailed(
     resolved: ResolvedShotIntent,
     *,
     dialect: PromptDialectSpec | None = None,
@@ -1609,11 +2363,14 @@ def render_still_prompt_with_report(
     aspect: str = "16:9",
     end_frame_note: str = "",
     pre_onset_silence_min_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
-) -> tuple[str, list[ClampRecord]]:
-    """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
+) -> tuple[str, list[ClampRecord], int]:
+    """Compile a ``ResolvedShotIntent`` into ``(prompt, clamps, effective_word_budget)``."""
     base_words = dialect.still_word_budget if dialect is not None else 135
     cleaned_end_note = _polish_hygiene(end_frame_note) if end_frame_note else ""
-    max_words = base_words + _still_extra_char_words(resolved) + (25 if cleaned_end_note else 0)
+    extra_char_words = _still_extra_char_words(resolved, base_words=base_words)
+    end_note_reserve = 25 if cleaned_end_note else 0
+    non_unplated_budget = base_words + extra_char_words + end_note_reserve
+    max_words = non_unplated_budget
     max_chars = dialect.max_prompt_chars if dialect is not None else None
     weak_at = dialect.weak_at if dialect is not None else ()
 
@@ -1622,7 +2379,7 @@ def render_still_prompt_with_report(
         raw_out = _polish_hygiene(resolved.raw_still_override)
         if cleaned_end_note:
             raw_out = f"{_ensure_period(raw_out)} {_ensure_period(cleaned_end_note)}".strip()
-        return (trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out), []
+        return (trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out), [], max_words
 
     notation = (
         (dialect.reference_notation if dialect is not None and dialect.reference_notation else None)
@@ -1674,7 +2431,20 @@ def render_still_prompt_with_report(
         framing_clause = f"{framing_clause}, uninhabited empty scene with no people"
 
     # 3. Character, props, setting, lighting, style/palette, references, diegetic, suffix, cue.
-    character_clause = _render_character_clause(resolved, scene_text=scene_text)
+    character_clause, _ = _render_character_clause_detailed(
+        resolved,
+        scene_text=scene_text,
+        fallback_wardrobe=fallback_wardrobe,
+        bound_references=bound_references,
+        compact=False,
+    )
+    compact_character_clause, compact_inv_trimmed = _render_character_clause_detailed(
+        resolved,
+        scene_text=scene_text,
+        fallback_wardrobe=fallback_wardrobe,
+        bound_references=bound_references,
+        compact=True,
+    )
     props_unbound_on_closeup = (
         resolved.framing is Framing.CLOSE_UP
         and resolved.shot_type.shows_singer
@@ -1689,6 +2459,17 @@ def render_still_prompt_with_report(
             bound_references=bound_references,
             bound_prop_names=bound_prop_names,
             scene_text=scene_text,
+        )
+    )
+    compact_props_clause = (
+        ""
+        if (closeup_lower_body_conflict and props_unbound_on_closeup)
+        else _render_props_clause(
+            resolved,
+            bound_references=bound_references,
+            bound_prop_names=bound_prop_names,
+            scene_text=scene_text,
+            compact=True,
         )
     )
 
@@ -1742,13 +2523,30 @@ def render_still_prompt_with_report(
             else f"Scale depth: {monumental_note}"
         )
 
+    compact_setting_clause = ""
+    if setting_clause:
+        if setting_clause.startswith("Setting: "):
+            short_set = _condense_clauses(setting_clause.removeprefix("Setting: "), max_words=14)
+            compact_setting_clause = f"Setting: {short_set}" if short_set else ""
+        else:
+            compact_setting_clause = _condense_clauses(setting_clause, max_words=14)
+
     lighting_clause = f"Lighting: {resolved.lighting_text}" if resolved.lighting_text else ""
+    compact_lighting_clause = ""
+    if resolved.lighting_text:
+        short_light = _condense_clauses(resolved.lighting_text, max_words=11)
+        compact_lighting_clause = f"Lighting: {short_light}" if short_light else ""
     weather_text = weather_clause_text(
         resolved.set_weather, shows_people=resolved.shot_type.shows_singer
     )
     if weather_text:
         lighting_clause = (
             f"{lighting_clause}; {weather_text}" if lighting_clause else f"Weather: {weather_text}"
+        )
+        compact_lighting_clause = (
+            f"{compact_lighting_clause}; {weather_text}"
+            if compact_lighting_clause
+            else f"Weather: {weather_text}"
         )
 
     effective_style = resolved.style
@@ -1781,6 +2579,9 @@ def render_still_prompt_with_report(
     if resolved.palette_mode_cue:
         style_pieces.append(f"Color tone: {resolved.palette_mode_cue}")
     style_clause = ". ".join(style_pieces)
+    compact_style_clause = _render_compact_style_clause(
+        effective_style, effective_palette, resolved.palette_mode_cue
+    )
 
     hands_detail = resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL
     allow_backdrop_note = bool(setting_clause) and base_words >= 80
@@ -1924,6 +2725,22 @@ def render_still_prompt_with_report(
         "cue": cue_clause,
     }
 
+    compact_sections: dict[str, str] = (
+        {
+            "character": compact_character_clause,
+            "props": compact_props_clause,
+            "setting": compact_setting_clause,
+            "lighting": compact_lighting_clause,
+            "style": compact_style_clause,
+        }
+        if base_words >= 80
+        else {}
+    )
+    upgrade_caps: dict[str, int] = {
+        # Unplated setting/backdrop reserves never subsidize expanding verbose Style/Palette essays.
+        "style": non_unplated_budget,
+    }
+
     order = (
         tuple(dialect.field_order)
         if (dialect and dialect.field_order)
@@ -1946,6 +2763,8 @@ def render_still_prompt_with_report(
                     text=sections[key],
                     tier=tier,
                     label=key,
+                    compact_text=compact_sections.get(key, ""),
+                    upgrade_max_words=upgrade_caps.get(key),
                 )
             )
     if cleaned_end_note:
@@ -1957,7 +2776,56 @@ def render_still_prompt_with_report(
             )
         )
 
-    return fit_prompt_budget_with_report(ordered_clauses, max_words=max_words, max_chars=max_chars)
+    rendered, clamps = fit_prompt_budget_with_report(
+        ordered_clauses, max_words=max_words, max_chars=max_chars
+    )
+    if compact_inv_trimmed and any(
+        c.axis == "budget:character" and c.constraint == "prompt_compacted" for c in clamps
+    ):
+        clamps.append(
+            ClampRecord(
+                axis="budget:invariants",
+                requested="pinned",
+                clamped_to="compacted:clause_boundary",
+                constraint="prompt_compacted",
+                reason=(
+                    "Compacted pinned character invariants at phrase boundaries because "
+                    "clause 0 + pinned invariants exceeded the character floor budget."
+                ),
+            )
+        )
+    return rendered, clamps, max_words
+
+
+def render_still_prompt_with_report(
+    resolved: ResolvedShotIntent,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
+    fallback_wardrobe: bool = False,
+    sketch_guidance: str = "",
+    prompt_cue: str | None = None,
+    aspect: str = "16:9",
+    end_frame_note: str = "",
+    pre_onset_silence_min_seconds: float = PRE_ONSET_SILENCE_MIN_SECONDS,
+) -> tuple[str, list[ClampRecord]]:
+    """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
+    rendered, clamps, _ = render_still_prompt_detailed(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        reference_notation=reference_notation,
+        fallback_wardrobe=fallback_wardrobe,
+        sketch_guidance=sketch_guidance,
+        prompt_cue=prompt_cue,
+        aspect=aspect,
+        end_frame_note=end_frame_note,
+        pre_onset_silence_min_seconds=pre_onset_silence_min_seconds,
+    )
+    return rendered, clamps
 
 
 def render_still_prompt(
@@ -2147,7 +3015,7 @@ def _render_vocal_acting_modifiers(resolved: ResolvedShotIntent) -> str:
     return " ".join(parts)
 
 
-def render_motion_prompt_with_report(
+def render_motion_prompt_detailed(
     resolved: ResolvedShotIntent,
     *,
     dialect: PromptDialectSpec | None = None,
@@ -2159,8 +3027,8 @@ def render_motion_prompt_with_report(
     single_take: bool = True,
     prompt_cue: str | None = None,
     char_ref_videos: Sequence[tuple[str, bool]] = (),
-) -> tuple[str, list[ClampRecord]]:
-    """Compile a ``ResolvedShotIntent`` into a priority-budgeted motion prompt + drop report."""
+) -> tuple[str, list[ClampRecord], int]:
+    """Compile a ``ResolvedShotIntent`` into ``(motion_prompt, clamps, effective_word_budget)``."""
     base_words = dialect.motion_word_budget if dialect is not None else 60
     total_ref_count = len(bound_references or ()) + len(char_ref_videos)
     extra_ref_words = 10 * total_ref_count if total_ref_count > 3 else 0
@@ -2170,7 +3038,7 @@ def render_motion_prompt_with_report(
 
     if resolved.raw_motion_override:
         raw_out = _polish_hygiene(resolved.raw_motion_override)
-        return (trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out), []
+        return (trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out), [], max_words
 
     clauses: list[BudgetClause] = []
 
@@ -2547,7 +3415,39 @@ def render_motion_prompt_with_report(
     if effective_cue:
         clauses.append(BudgetClause(text=effective_cue, tier="flavor", label="cue"))
 
-    return fit_prompt_budget_with_report(clauses, max_words=max_words, max_chars=max_chars)
+    rendered, clamps = fit_prompt_budget_with_report(
+        clauses, max_words=max_words, max_chars=max_chars
+    )
+    return rendered, clamps, max_words
+
+
+def render_motion_prompt_with_report(
+    resolved: ResolvedShotIntent,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
+    has_audio_video: bool = False,
+    include_lyrics: bool = False,
+    single_take: bool = True,
+    prompt_cue: str | None = None,
+    char_ref_videos: Sequence[tuple[str, bool]] = (),
+) -> tuple[str, list[ClampRecord]]:
+    """Compile a ``ResolvedShotIntent`` into a priority-budgeted motion prompt + drop report."""
+    rendered, clamps, _ = render_motion_prompt_detailed(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        reference_notation=reference_notation,
+        has_audio_video=has_audio_video,
+        include_lyrics=include_lyrics,
+        single_take=single_take,
+        prompt_cue=prompt_cue,
+        char_ref_videos=char_ref_videos,
+    )
+    return rendered, clamps
 
 
 def render_motion_prompt(
