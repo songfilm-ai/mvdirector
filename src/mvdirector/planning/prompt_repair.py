@@ -473,9 +473,13 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
                 anchor_kind = "overflow"
                 break
 
+        def _tok_inner_start(tok: tuple[int, int, str]) -> int:
+            pos, _, raw = tok
+            return pos + (len(raw) - len(raw.lstrip("(")))
+
         if anchor_kind == "article" and anchor_idx is not None:
             in_open_paren = tokens[anchor_idx][2].startswith("(")
-            del_start = tokens[anchor_idx][0] + (1 if in_open_paren else 0)
+            del_start = _tok_inner_start(tokens[anchor_idx])
             consume_of = has_of
             prev_idx = anchor_idx - 1
             if not in_open_paren and prev_idx >= 0 and not tokens[prev_idx][2].endswith(","):
@@ -483,44 +487,46 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
                 if prev_core in _CLAUSE_PREPOSITIONS:
                     prev2_is_intro = (
                         prev_idx >= 1
-                        and tokens[prev_idx - 1][2].strip(",;:").lower()
+                        and tokens[prev_idx - 1][2].strip(",;:(").lower()
                         in _FRAMING_INTRO_PARTICIPLES
                     )
                     if has_of:
                         if prev2_is_intro:
-                            del_start = tokens[prev_idx - 1][0]
+                            del_start = _tok_inner_start(tokens[prev_idx - 1])
                     else:
-                        del_start = (
-                            tokens[prev_idx - 1][0] if prev2_is_intro else tokens[prev_idx][0]
+                        del_start = _tok_inner_start(
+                            tokens[prev_idx - 1] if prev2_is_intro else tokens[prev_idx]
                         )
         elif anchor_kind == "prep" and anchor_idx is not None:
             prev_is_intro = (
                 anchor_idx >= 1
-                and tokens[anchor_idx - 1][2].strip(",;:").lower() in _FRAMING_INTRO_PARTICIPLES
+                and tokens[anchor_idx - 1][2].strip(",;:(").lower() in _FRAMING_INTRO_PARTICIPLES
             )
             if has_of:
                 if prev_is_intro:
-                    del_start = tokens[anchor_idx - 1][0]
+                    del_start = _tok_inner_start(tokens[anchor_idx - 1])
                 else:
                     del_start = (
                         tokens[anchor_idx + 1][0] if anchor_idx + 1 < len(tokens) else m_start
                     )
                 consume_of = True
             elif at_end or has_delim:
-                del_start = tokens[anchor_idx - 1][0] if prev_is_intro else tokens[anchor_idx][0]
+                del_start = _tok_inner_start(
+                    tokens[anchor_idx - 1] if prev_is_intro else tokens[anchor_idx]
+                )
         elif anchor_kind in ("", "boundary") and (has_of or has_delim or at_end):
             if paren_token_idx is not None:
-                del_start = tokens[paren_token_idx][0] + 1
+                del_start = _tok_inner_start(tokens[paren_token_idx])
             else:
                 first_mod_idx = stop_after_idx + 1
                 if first_mod_idx < len(tokens):
-                    del_start = tokens[first_mod_idx][0]
+                    del_start = _tok_inner_start(tokens[first_mod_idx])
             consume_of = has_of
 
     # 4. Splice cleanly, repairing punctuation seams and sentence-initial capitalization.
     if consume_of:
         del_end = after_of
-    elif has_delim and del_start == clause_start:
+    elif has_delim and (del_start == clause_start or text[:del_start].rstrip(" \t").endswith("(")):
         del_end = after_delim
     else:
         del_end = r_end
@@ -532,7 +538,7 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
     # Drop empty parentheses left behind by parenthetical framing notes like "(medium shot)".
     before_r = before.rstrip(" \t")
     after_l = after.lstrip(" \t")
-    if before_r.endswith("(") and after_l.startswith(")"):
+    while before_r.endswith("(") and after_l.startswith(")"):
         before = before_r[:-1]
         after = after_l[1:]
         before_r = before.rstrip(" \t")

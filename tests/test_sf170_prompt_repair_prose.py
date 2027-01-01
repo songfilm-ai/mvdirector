@@ -296,6 +296,26 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "Elena stands (empty docks).",
         ),
         (
+            "Elena walks (in a wide shot) under amber lamps.",
+            "Elena walks under amber lamps.",
+        ),
+        (
+            "Elena walks (captured in a wide shot) under amber lamps.",
+            "Elena walks under amber lamps.",
+        ),
+        (
+            "Elena walks (wide shot, under amber lamps).",
+            "Elena walks (under amber lamps).",
+        ),
+        (
+            "Elena walks (dramatic wide shot, dimly lit).",
+            "Elena walks (dimly lit).",
+        ),
+        (
+            "Elena walks ((wide shot)) under amber lamps.",
+            "Elena walks under amber lamps.",
+        ),
+        (
             "Rain falls: sweeping wide shot.",
             "Rain falls.",
         ),
