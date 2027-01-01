@@ -52,7 +52,7 @@ from mvdirector.models import (
     ReferenceSet,
 )
 from mvdirector.planning import prompts
-from mvdirector.planning.resolver import is_manifest_realistic_style
+from mvdirector.planning.resolver import is_manifest_realistic_style, is_realistic_visual_style
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.planning.wardrobe import compute_state_sheet_negative_terms
 from mvdirector.project import Project, require_safe_id
@@ -60,6 +60,9 @@ from mvdirector.qc.vision import (
     MAX_AUDIT_SOURCE_PHOTOS as MAX_AUDIT_SOURCE_PHOTOS,
 )
 from mvdirector.qc.vision import (
+    PortraitMedium,
+    SourcePortraitMediumVerdict,
+    normalize_portrait_photos,
     reject_symlink_ancestors,
     validate_audit_source_photos,
 )
@@ -92,8 +95,48 @@ _TURNAROUND_ANGLES = ("0°", "90°", "180°", "270°", "360°")
 _DEFAULT_TURNAROUND_BORDER_FRACTION = 0.08
 _DEFAULT_TURNAROUND_MAX_BORDER_DIFF = 12.0
 _DEFAULT_TURNAROUND_MIN_VISION_SCORE = 0.70
+DEFAULT_UPLOAD_MEDIUM_MIN_CONFIDENCE = 0.65
 _MAX_TURNAROUND_SIDECAR_BYTES = 256 * 1024
 _MAX_SHEET_META_SIDECAR_BYTES = 16 * 1024
+
+UploadDomainRecommendation = Literal["preserve_original", "restyle_all_angles", "unknown"]
+PostCompositionAuditStatus = Literal["unverified", "passed", "warning", "skipped"]
+_VALID_POST_COMPOSITION_STATUSES: frozenset[str] = frozenset(
+    {"unverified", "passed", "warning", "skipped"}
+)
+
+
+@dataclass(frozen=True)
+class UploadStyleDomainCheckResult:
+    """Typed comparison of uploaded portrait rendering domain against project visual style."""
+
+    uploaded_medium: PortraitMedium
+    confidence: float
+    style_summary: str
+    reason: str
+    target_is_realistic: bool
+    mismatch_detected: bool
+    recommendation: UploadDomainRecommendation
+    recommended_preserve_uploaded_angles: bool | None
+    warning: str | None = None
+    skipped: bool = False
+    skip_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ReferenceSheetPostCompositionResult:
+    """Typed provenance and optional consistency-audit result after post-audit panel paste."""
+
+    sheet_path: Path
+    sidecar_path: Path
+    panels_replaced_post_audit: bool
+    replaced_panels: tuple[str, ...]
+    passed: bool
+    pre_replacement_passed: bool | None
+    post_composition_audit: PostCompositionAuditStatus
+    verdict: VisionVerdict | None = None
+    warnings: tuple[str, ...] = ()
+    issues: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -115,6 +158,7 @@ class SeedReferenceResult:
     candidates: list[Path]
     mode: Literal["direct", "generate"]
     layout: str
+    domain_check: UploadStyleDomainCheckResult | None = None
 
 
 def _estimate_studio_background(arr: np.ndarray) -> np.ndarray | None:
@@ -878,6 +922,92 @@ def turnaround_qc_sidecar_path(video_path: Path) -> Path:
     return video_path.with_name(f"{video_path.name}.qc.json")
 
 
+def reference_sheet_qc_sidecar_path(image_path: Path) -> Path:
+    """Return the ``<image>.qc.json`` sidecar path next to a character reference sheet."""
+    return turnaround_qc_sidecar_path(image_path)
+
+
+def _check_writable_qc_sidecar(asset_path: Path) -> Path:
+    """Return ``<asset>.qc.json`` after verifying it is neither a symlink nor a non-file."""
+    sidecar = reference_sheet_qc_sidecar_path(asset_path)
+    for parent in sidecar.parents:
+        if parent == parent.parent:
+            break
+        try:
+            os.lstat(parent)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ConfigError(f"Could not inspect reference QC sidecar {sidecar}: {exc}") from exc
+        reject_symlink_ancestors(parent / sidecar.name, "reference QC sidecar")
+        break
+    try:
+        st = os.lstat(sidecar)
+    except FileNotFoundError:
+        return sidecar
+    except OSError as exc:
+        raise ConfigError(f"Could not inspect reference QC sidecar {sidecar}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ConfigError(f"Refusing to overwrite symlinked reference QC sidecar: {sidecar}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ConfigError(f"Reference QC sidecar is not a regular file: {sidecar}")
+    return sidecar
+
+
+def _remove_qc_sidecar(asset_path: Path) -> None:
+    """Remove any stale ``<asset>.qc.json`` sidecar, refusing symlinks."""
+    sidecar = _check_writable_qc_sidecar(asset_path)
+    try:
+        sidecar.unlink(missing_ok=True)
+    except OSError as exc:
+        raise ConfigError(f"Could not remove reference QC sidecar {sidecar}: {exc}") from exc
+
+
+def read_reference_sheet_qc_sidecar(image_path: Path) -> dict[str, Any] | None:
+    """Safely read ``<image>.qc.json`` for a reference sheet, refusing symlinks."""
+    path = Path(image_path)
+    reject_symlink_ancestors(path, "reference sheet")
+    if path.is_symlink():
+        raise ConfigError(f"Refusing to read QC sidecar for symlinked reference sheet: {path}")
+    _, parsed = _read_json_sidecar(
+        reference_sheet_qc_sidecar_path(path),
+        label="reference QC sidecar",
+        max_bytes=_MAX_TURNAROUND_SIDECAR_BYTES,
+        strict=False,
+        error_cls=ConfigError,
+    )
+    return parsed
+
+
+def _read_copyable_qc_sidecar_text(image_path: Path) -> str | None:
+    raw_text, parsed = _read_json_sidecar(
+        reference_sheet_qc_sidecar_path(image_path),
+        label="reference QC sidecar",
+        max_bytes=_MAX_TURNAROUND_SIDECAR_BYTES,
+        strict=False,
+        error_cls=ConfigError,
+    )
+    return raw_text if parsed is not None else None
+
+
+def _sync_locked_sheet_qc_sidecar(
+    src_image: Path,
+    dest_sheet: Path,
+    *,
+    allow_copy: bool,
+    src_sidecar_text: str | None = None,
+) -> None:
+    dest_sidecar = _check_writable_qc_sidecar(dest_sheet)
+    if src_image.resolve() == dest_sheet.resolve():
+        if not allow_copy:
+            _remove_qc_sidecar(dest_sheet)
+        return
+    if allow_copy and src_sidecar_text is not None:
+        atomic_write(dest_sidecar, src_sidecar_text)
+    else:
+        _remove_qc_sidecar(dest_sheet)
+
+
 def measure_turnaround_camera_stability(
     frames: Sequence[np.ndarray],
     *,
@@ -1561,6 +1691,13 @@ def lock_reference(
 
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
     _check_writable_sheet_sidecar(sheet_path)
+    _check_writable_qc_sidecar(sheet_path)
+    allow_qc_copy = split and panel_bounds is None
+    src_qc_text = (
+        _read_copyable_qc_sidecar_text(image)
+        if allow_qc_copy and image.resolve() != sheet_path.resolve()
+        else None
+    )
 
     project.reference_dir.mkdir(parents=True, exist_ok=True)
     atomic_save_png(sheet, sheet_path)
@@ -1580,6 +1717,9 @@ def lock_reference(
         )
     else:
         _remove_sheet_metadata_sidecar(sheet_path)
+    _sync_locked_sheet_qc_sidecar(
+        image, sheet_path, allow_copy=allow_qc_copy, src_sidecar_text=src_qc_text
+    )
     reference = ReferenceSet(
         sheet=project.rel(sheet_path),
         panels=panels,
@@ -1727,6 +1867,433 @@ def _available_ref_slots(template: WorkflowTemplate) -> list[str]:
     return slots
 
 
+def _validate_unit_float(value: float, label: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not (0.0 <= float(value) <= 1.0)
+    ):
+        raise ConfigError(f"{label} must be a finite float in [0.0, 1.0], got {value!r}.")
+    return float(value)
+
+
+def _normalize_replaced_panels(replaced_panels: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(
+        replaced_panels, (str, bytes, bytearray, memoryview, os.PathLike)
+    ) or not isinstance(replaced_panels, Sequence):
+        raise ConfigError("replaced_panels must be a non-empty sequence of panel names.")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in replaced_panels:
+        if not isinstance(raw, str):
+            raise ConfigError(f"Invalid panel name {raw!r}; expected a string.")
+        norm = (
+            raw.strip().lower().replace("3/4", "three_quarter").replace("-", "_").replace(" ", "_")
+        )
+        if norm not in _ALLOWED_SHEET_PANEL_NAMES:
+            allowed = ", ".join(sorted(_ALLOWED_SHEET_PANEL_NAMES))
+            raise ConfigError(f"Unknown reference panel name {raw!r} (expected one of: {allowed}).")
+        if norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+    if not normalized:
+        raise ConfigError("replaced_panels must contain at least one panel name.")
+    return tuple(normalized)
+
+
+def _resolve_target_is_realistic(
+    *,
+    manifest: Manifest | None = None,
+    style_texts: Sequence[str | None] | None = None,
+    is_realistic_style: bool | None = None,
+) -> bool:
+    if is_realistic_style is not None:
+        return bool(is_realistic_style)
+    if manifest is not None:
+        if manifest.visual_bible.is_realistic_style is not None:
+            return bool(manifest.visual_bible.is_realistic_style)
+        return is_realistic_visual_style(manifest.visual_bible.style, *(style_texts or ()))
+    return is_realistic_visual_style(*(style_texts or ()))
+
+
+def _reference_verdict_avg_score(verdict: VisionVerdict) -> float:
+    parts = [float(verdict.spec_match), float(verdict.artifact_free)]
+    if verdict.character_match is not None:
+        parts.append(float(verdict.character_match))
+    return round(max(0.0, min(1.0, sum(parts) / len(parts))), 4)
+
+
+def classify_source_portrait_medium(
+    photos: Path | Sequence[Path],
+    *,
+    judge: VisionJudge | None = None,
+) -> SourcePortraitMediumVerdict | None:
+    """Classify uploaded portrait(s) as photorealistic vs. stylized, failing open if unavailable."""
+    validated = normalize_portrait_photos(photos)
+    if judge is None or getattr(judge, "disabled_reason", None) is not None:
+        return None
+    try:
+        return judge.classify_source_portrait_medium(validated)
+    except LLMError as exc:
+        log.warning("Source portrait medium classification skipped: %s", exc)
+        return None
+
+
+def _skipped_domain_result(
+    *, target_is_realistic: bool, skip_reason: str
+) -> UploadStyleDomainCheckResult:
+    return UploadStyleDomainCheckResult(
+        uploaded_medium="unknown",
+        confidence=0.0,
+        style_summary="",
+        reason="",
+        target_is_realistic=target_is_realistic,
+        mismatch_detected=False,
+        recommendation="unknown",
+        recommended_preserve_uploaded_angles=None,
+        warning=None,
+        skipped=True,
+        skip_reason=skip_reason,
+    )
+
+
+def check_upload_style_domain_mismatch(
+    photos: Path | Sequence[Path],
+    *,
+    manifest: Manifest | None = None,
+    style_texts: Sequence[str | None] | None = None,
+    is_realistic_style: bool | None = None,
+    judge: VisionJudge | None = None,
+    min_confidence: float = DEFAULT_UPLOAD_MEDIUM_MIN_CONFIDENCE,
+    skip_reason: str | None = None,
+) -> UploadStyleDomainCheckResult:
+    """Compare uploaded portrait medium against the project's visual realism target.
+
+    Fails open cleanly (``skipped=True``, ``mismatch_detected=False``) when the vision judge is
+    absent, disabled, or raises ``LLMError``. Invalid/unsafe paths always raise ``ConfigError``.
+    """
+    threshold = _validate_unit_float(min_confidence, "min_confidence")
+    validated = normalize_portrait_photos(photos)
+    target_is_realistic = _resolve_target_is_realistic(
+        manifest=manifest, style_texts=style_texts, is_realistic_style=is_realistic_style
+    )
+    if judge is None:
+        return _skipped_domain_result(
+            target_is_realistic=target_is_realistic,
+            skip_reason=skip_reason or "vision judge unavailable",
+        )
+    if (disabled := getattr(judge, "disabled_reason", None)) is not None:
+        return _skipped_domain_result(
+            target_is_realistic=target_is_realistic, skip_reason=str(disabled)
+        )
+    try:
+        verdict = judge.classify_source_portrait_medium(validated)
+    except LLMError as exc:
+        log.warning("Source portrait domain check skipped: %s", exc)
+        return _skipped_domain_result(target_is_realistic=target_is_realistic, skip_reason=str(exc))
+
+    mismatch = False
+    recommendation: UploadDomainRecommendation = "unknown"
+    recommended_preserve: bool | None = None
+    warning: str | None = None
+    if verdict.medium != "unknown" and verdict.confidence >= threshold:
+        detail = f" ({verdict.style_summary})" if verdict.style_summary else ""
+        if verdict.medium == "stylized" and target_is_realistic:
+            mismatch, recommendation, recommended_preserve = True, "restyle_all_angles", False
+            warning = (
+                f"Uploaded character portrait appears stylized/non-photographic{detail}, while "
+                "this project targets a realistic live-action visual style. Restyling all "
+                "turnaround angles into the project's visual style is recommended to avoid a "
+                "mixed-domain turnaround sheet (you can still opt in to preserve the original "
+                "upload verbatim if intended)."
+            )
+        elif verdict.medium == "photorealistic" and not target_is_realistic:
+            mismatch, recommendation, recommended_preserve = True, "restyle_all_angles", False
+            warning = (
+                f"Uploaded character portrait appears photorealistic{detail}, while this project "
+                "targets a stylized visual style. Restyling all turnaround angles into the "
+                "project's target medium is recommended to keep every panel visually consistent "
+                "(you can still opt in to preserve the original upload verbatim if intended)."
+            )
+        elif verdict.medium == "photorealistic" and target_is_realistic:
+            recommendation, recommended_preserve = "preserve_original", True
+        # Stylized upload on a stylized project: no realistic-vs-stylized clash, so leave
+        # sub-style preservation policy to the caller (recommended_preserve=None).
+
+    return UploadStyleDomainCheckResult(
+        uploaded_medium=verdict.medium,
+        confidence=verdict.confidence,
+        style_summary=verdict.style_summary,
+        reason=verdict.reason,
+        target_is_realistic=target_is_realistic,
+        mismatch_detected=mismatch,
+        recommendation=recommendation,
+        recommended_preserve_uploaded_angles=recommended_preserve,
+        warning=warning,
+    )
+
+
+def _validate_auditable_sheet(
+    sheet_path: Path, *, layout: str, min_score: float
+) -> tuple[Path, float]:
+    threshold = _validate_unit_float(min_score, "min_score")
+    if layout not in _ASPECT_RANGE:
+        allowed = ", ".join(sorted(_ASPECT_RANGE))
+        raise ConfigError(f"Unsupported reference sheet layout {layout!r} (expected: {allowed}).")
+    target = Path(sheet_path)
+    reject_symlink_ancestors(target, "reference sheet")
+    if target.is_symlink():
+        raise ConfigError(f"Refusing to audit symlinked reference sheet: {target}")
+    if not path_is_file(target):
+        raise ConfigError(f"Reference sheet image not found: {target}")
+    load_rgb_candidate(target, "Reference sheet").close()
+    return target, threshold
+
+
+def mark_reference_sheet_panels_replaced(
+    sheet_path: Path,
+    replaced_panels: Sequence[str],
+    *,
+    source_sidecar_path: Path | None = None,
+    post_composition_verdict: VisionVerdict | None = None,
+    post_composition_passed: bool | None = None,
+    post_composition_status: PostCompositionAuditStatus | None = None,
+    min_score: float = _DEFAULT_TURNAROUND_MIN_VISION_SCORE,
+    warnings: Sequence[str] = (),
+    write_sidecar: bool = True,
+) -> ReferenceSheetPostCompositionResult:
+    """Record post-audit verbatim panel replacement in ``<sheet>.qc.json``.
+
+    Invalidates any stale ``passed: true`` badge unless a non-retrying post-composition
+    consistency check (``post_composition_verdict``) explicitly verified the recomposed sheet.
+    """
+    threshold = _validate_unit_float(min_score, "min_score")
+    norm_panels = _normalize_replaced_panels(replaced_panels)
+    if (
+        post_composition_status is not None
+        and post_composition_status not in _VALID_POST_COMPOSITION_STATUSES
+    ):
+        allowed = ", ".join(sorted(_VALID_POST_COMPOSITION_STATUSES))
+        raise ConfigError(
+            f"Unsupported post_composition_status {post_composition_status!r} "
+            f"(expected: {allowed})."
+        )
+    target = Path(sheet_path)
+    reject_symlink_ancestors(target, "reference sheet")
+    if target.is_symlink():
+        raise ConfigError(f"Refusing to update QC sidecar for symlinked reference sheet: {target}")
+    if not path_is_file(target):
+        raise ConfigError(f"Reference sheet image not found: {target}")
+    sidecar = (
+        _check_writable_qc_sidecar(target)
+        if write_sidecar
+        else reference_sheet_qc_sidecar_path(target)
+    )
+    prior_path = Path(source_sidecar_path) if source_sidecar_path is not None else sidecar
+    if source_sidecar_path is not None:
+        reject_symlink_ancestors(prior_path, "source reference QC sidecar")
+    _, existing_payload = _read_json_sidecar(
+        prior_path,
+        label="reference QC sidecar",
+        max_bytes=_MAX_TURNAROUND_SIDECAR_BYTES,
+        strict=True,
+        error_cls=ConfigError,
+    )
+    existing = dict(existing_payload) if existing_payload else {}
+    pre_passed = (
+        existing["pre_replacement_passed"]
+        if isinstance(existing.get("pre_replacement_passed"), bool)
+        else (existing["passed"] if isinstance(existing.get("passed"), bool) else None)
+    )
+    raw_pre_score = existing.get("pre_replacement_score", existing.get("score"))
+    pre_score = (
+        float(raw_pre_score)
+        if isinstance(raw_pre_score, (int, float))
+        and not isinstance(raw_pre_score, bool)
+        and math.isfinite(float(raw_pre_score))
+        else None
+    )
+
+    panel_list_text = ", ".join(norm_panels)
+    clean_warnings = [w.strip() for w in warnings if isinstance(w, str) and w.strip()]
+    if post_composition_verdict is None:
+        if post_composition_passed is True or post_composition_status == "passed":
+            raise ConfigError(
+                "Cannot mark post-composition audit as passed without a post_composition_verdict."
+            )
+        status: PostCompositionAuditStatus = post_composition_status or "unverified"
+        passed = False
+        if not clean_warnings:
+            suffix = (
+                "the recomposed sheet has not passed post-composition consistency verification."
+                if status == "unverified"
+                else "post-composition consistency check was skipped."
+            )
+            clean_warnings.append(
+                f"Panels ({panel_list_text}) were replaced verbatim after candidate Vision QC; "
+                + suffix
+            )
+        raw_existing_issues = existing.get("issues")
+        issues = (
+            [str(i).strip() for i in raw_existing_issues if str(i).strip()]
+            if isinstance(raw_existing_issues, list)
+            else []
+        )
+        score = round(max(0.0, min(1.0, pre_score)), 4) if pre_score is not None else 0.0
+        payload: dict[str, Any] = {
+            **existing,
+            "passed": False,
+            "score": score,
+            "issues": issues,
+            "reason": clean_warnings[0],
+        }
+    else:
+        v = post_composition_verdict
+        computed_passed = (
+            (
+                v.spec_match >= threshold
+                and v.artifact_free >= threshold
+                and (v.character_match is None or v.character_match >= threshold)
+            )
+            if post_composition_passed is None
+            else bool(post_composition_passed)
+        )
+        status = post_composition_status or ("passed" if computed_passed else "warning")
+        if status == "passed" and not computed_passed:
+            raise ConfigError(
+                "post_composition_status='passed' conflicts with post_composition_passed=False."
+            )
+        passed = computed_passed and status == "passed"
+        issues = [str(item).strip() for item in (v.issues or []) if str(item).strip()]
+        if not passed and not clean_warnings:
+            detail = "; ".join(issues) if issues else (v.fix or "cross-panel mismatch detected")
+            clean_warnings.append(
+                f"Post-composition consistency check flagged replaced panel(s) "
+                f"({panel_list_text}): {detail}"
+            )
+        reason = (
+            ("; ".join(issues) if issues else clean_warnings[0])
+            if not passed
+            else (
+                (v.observed_summary or "").strip()
+                or f"Recomposed sheet verified consistent after replacing: {panel_list_text}."
+            )
+        )
+        payload = {
+            **existing,
+            "passed": passed,
+            "score": _reference_verdict_avg_score(v),
+            "spec_match": round(float(v.spec_match), 4),
+            "artifact_free": round(float(v.artifact_free), 4),
+            "character_match": (
+                round(float(v.character_match), 4) if v.character_match is not None else None
+            ),
+            "issues": issues,
+            "fix": str(v.fix or ""),
+            "reason": reason,
+        }
+
+    payload.update(
+        {
+            "panels_replaced_post_audit": True,
+            "replaced_panels": list(norm_panels),
+            "pre_replacement_passed": pre_passed,
+            "pre_replacement_score": pre_score,
+            "post_composition_audit": status,
+            "warnings": list(clean_warnings),
+        }
+    )
+    if write_sidecar:
+        atomic_write(sidecar, json.dumps(payload, indent=2) + "\n")
+    return ReferenceSheetPostCompositionResult(
+        sheet_path=target,
+        sidecar_path=sidecar,
+        panels_replaced_post_audit=True,
+        replaced_panels=norm_panels,
+        passed=passed,
+        pre_replacement_passed=pre_passed,
+        post_composition_audit=status,
+        verdict=post_composition_verdict,
+        warnings=tuple(clean_warnings),
+        issues=tuple(issues),
+    )
+
+
+def audit_post_composition_reference_sheet(
+    sheet_path: Path,
+    manifest: Manifest,
+    replaced_panels: Sequence[str],
+    *,
+    judge: VisionJudge | None = None,
+    character_id: str | None = None,
+    state_id: str | None = None,
+    layout: str = "row",
+    min_score: float = _DEFAULT_TURNAROUND_MIN_VISION_SCORE,
+    source_sidecar_path: Path | None = None,
+    write_sidecar: bool = True,
+    skip_reason: str | None = None,
+) -> ReferenceSheetPostCompositionResult:
+    """Run a single-pass, non-retrying consistency check after verbatim panel replacement.
+
+    Never triggers generation retries over immutable user uploads: returns advisory findings and
+    updates ``<sheet>.qc.json`` provenance (when ``write_sidecar=True``) so mixed-domain or
+    unverified recomposed sheets never keep a stale ``passed: true`` badge.
+    """
+    target, threshold = _validate_auditable_sheet(sheet_path, layout=layout, min_score=min_score)
+    norm_panels = _normalize_replaced_panels(replaced_panels)
+    _, character = _resolve_character(manifest, character_id)
+
+    verdict: VisionVerdict | None = None
+    post_passed: bool | None = None
+    status: PostCompositionAuditStatus = "skipped"
+    advisory_warnings: list[str] = []
+    panel_text = ", ".join(norm_panels)
+
+    if judge is None or getattr(judge, "disabled_reason", None) is not None:
+        why = (
+            skip_reason or "vision judge unavailable"
+            if judge is None
+            else str(judge.disabled_reason)
+        )
+        advisory_warnings.append(
+            f"Panels ({panel_text}) were replaced verbatim after candidate Vision QC; "
+            f"post-composition consistency check was skipped ({why})."
+        )
+    else:
+        try:
+            verdict = judge.audit_post_composition_sheet(
+                target, character, manifest, norm_panels, state_id=state_id, layout=layout
+            )
+        except LLMError as exc:
+            log.warning(
+                "Post-composition reference sheet audit skipped for %s: %s", target.name, exc
+            )
+            advisory_warnings.append(
+                f"Panels ({panel_text}) were replaced verbatim after candidate Vision QC; "
+                f"post-composition consistency check was skipped ({exc})."
+            )
+        else:
+            post_passed = (
+                verdict.spec_match >= threshold
+                and verdict.artifact_free >= threshold
+                and (verdict.character_match is None or verdict.character_match >= threshold)
+            )
+            status = "passed" if post_passed else "warning"
+
+    return mark_reference_sheet_panels_replaced(
+        target,
+        norm_panels,
+        source_sidecar_path=source_sidecar_path,
+        post_composition_verdict=verdict,
+        post_composition_passed=post_passed,
+        post_composition_status=status,
+        min_score=threshold,
+        warnings=advisory_warnings,
+        write_sidecar=write_sidecar,
+    )
+
+
 def audit_reference_sheet(
     sheet_path: Path,
     manifest: Manifest,
@@ -1744,23 +2311,7 @@ def audit_reference_sheet(
     panels), mismatched accessories, garment-layer drift, panel artifacts, and (when uploaded
     ``source_photos`` are supplied) facial identity drift against the ground-truth source photo(s).
     """
-    if (
-        isinstance(min_score, bool)
-        or not isinstance(min_score, (int, float))
-        or not math.isfinite(float(min_score))
-        or not (0.0 <= float(min_score) <= 1.0)
-    ):
-        raise ConfigError(f"min_score must be a finite float in [0.0, 1.0], got {min_score!r}.")
-    if layout not in _ASPECT_RANGE:
-        allowed = ", ".join(sorted(_ASPECT_RANGE))
-        raise ConfigError(f"Unsupported reference sheet layout {layout!r} (expected: {allowed}).")
-    reject_symlink_ancestors(sheet_path, "reference sheet")
-    if sheet_path.is_symlink():
-        raise ConfigError(f"Refusing to audit symlinked reference sheet: {sheet_path}")
-    if not path_is_file(sheet_path):
-        raise ConfigError(f"Reference sheet image not found: {sheet_path}")
-    # Verify the candidate and any source photos are real, decodable images before calling an LLM.
-    load_rgb_candidate(sheet_path, "Reference sheet").close()
+    target, threshold = _validate_auditable_sheet(sheet_path, layout=layout, min_score=min_score)
     validated_sources = validate_audit_source_photos(source_photos)
     _, character = _resolve_character(manifest, character_id)
     judge_kwargs: dict[str, Any] = {
@@ -1770,12 +2321,11 @@ def audit_reference_sheet(
     if validated_sources:
         judge_kwargs["source_photos"] = validated_sources
     verdict = judge.judge_reference_sheet(
-        sheet_path,
+        target,
         character,
         manifest,
         **judge_kwargs,
     )
-    threshold = float(min_score)
     char_ok = (
         verdict.character_match is not None and verdict.character_match >= threshold
         if validated_sources
@@ -1800,6 +2350,8 @@ def seed_from_photos(
     lock: bool = True,
     comfy: ComfyClient | None = None,
     templates: dict[str, WorkflowTemplate] | None = None,
+    check_upload_domain: bool = False,
+    vision_judge: VisionJudge | None = None,
     cancel_event: threading.Event | None = None,
     budget: RunBudget | None = None,
 ) -> SeedReferenceResult:
@@ -1822,6 +2374,15 @@ def seed_from_photos(
     loaded_images = [
         _load_seed_photo(Path(photo), f"Seed photo #{idx + 1}") for idx, photo in enumerate(photos)
     ]
+    domain_check: UploadStyleDomainCheckResult | None = None
+    if check_upload_domain:
+        domain_check = check_upload_style_domain_mismatch(
+            list(photos)[:MAX_AUDIT_SOURCE_PHOTOS],
+            manifest=manifest,
+            judge=vision_judge,
+        )
+        if domain_check.mismatch_detected and domain_check.warning:
+            log.warning("Seeded reference %s: %s", prefix, domain_check.warning)
 
     if mode == "direct":
         effective_layout = layout or "grid"
@@ -1838,6 +2399,7 @@ def seed_from_photos(
             default_order = ("front", "profile", "three_quarter", "face", "back")
         sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
         _check_writable_sheet_sidecar(sheet_path)
+        _check_writable_qc_sidecar(sheet_path)
         project.reference_dir.mkdir(parents=True, exist_ok=True)
         panel_dir = project.path(Path("assets") / "reference" / prefix)
         panel_dir.mkdir(parents=True, exist_ok=True)
@@ -1885,6 +2447,7 @@ def seed_from_photos(
             _write_sheet_metadata_sidecar(sheet_path, direct_sheet_layout)
         else:
             _remove_sheet_metadata_sidecar(sheet_path)
+        _remove_qc_sidecar(sheet_path)
 
         reference: ReferenceSet | None = None
         if lock:
@@ -1904,6 +2467,7 @@ def seed_from_photos(
             candidates=[],
             mode="direct",
             layout=effective_layout,
+            domain_check=domain_check,
         )
 
     # mode == "generate": synthesize locked 4-panel turnaround via ComfyUI `still` edit
@@ -1994,6 +2558,7 @@ def seed_from_photos(
             candidates=candidates,
             mode="generate",
             layout=effective_layout,
+            domain_check=domain_check,
         )
 
     chosen = load_rgb_candidate(candidates[0], "Seeded reference")
@@ -2006,6 +2571,12 @@ def seed_from_photos(
         )
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
     _check_writable_sheet_sidecar(sheet_path)
+    _check_writable_qc_sidecar(sheet_path)
+    src_qc_text = (
+        _read_copyable_qc_sidecar_text(candidates[0])
+        if candidates[0].resolve() != sheet_path.resolve()
+        else None
+    )
     split_panels = split_sheet(
         chosen, effective_layout, config.panel_inset, panel_names=panel_names
     )
@@ -2018,6 +2589,9 @@ def seed_from_photos(
     atomic_save_png(chosen, sheet_path)
     remove_derived_cutout(project.root, sheet_path)
     _write_sheet_metadata_sidecar(sheet_path, typed_layout, panel_names=panel_names)
+    _sync_locked_sheet_qc_sidecar(
+        candidates[0], sheet_path, allow_copy=True, src_sidecar_text=src_qc_text
+    )
 
     panel_dir = project.path(Path("assets") / "reference" / prefix)
     panel_dir.mkdir(parents=True, exist_ok=True)
@@ -2046,4 +2620,5 @@ def seed_from_photos(
         candidates=candidates,
         mode="generate",
         layout=effective_layout,
+        domain_check=domain_check,
     )
