@@ -2812,9 +2812,10 @@ def _is_explicit_ensemble_section(
     """True when ``section`` explicitly tags 2+ vocalists or an ensemble/unison chorus."""
     if solo_vocals or not section or len(characters) < 2:
         return False
-    cues = section_singers(section)
-    if cues is None or len(cues) >= 2:
+    if section_singers(section) is None:
         return True
+    # Count only cast-matched singers so a capitalised performance note ("Verse: Maya, Live")
+    # is never mistaken for a second vocalist.
     return len(_section_named_singers(section, characters)) >= 2
 
 

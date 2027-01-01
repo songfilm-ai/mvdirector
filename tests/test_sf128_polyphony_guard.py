@@ -638,3 +638,14 @@ def test_negative_boundary_instrumental_header_with_multiple_cast_names_not_ense
     assert planner._is_explicit_ensemble_section(header, cast) is False
     # Non-instrumental possessive label with performance note still resolves via fallback.
     assert planner._section_named_singers("Maya's Verse: softly", cast) == ["maya"]
+
+
+@pytest.mark.parametrize(
+    "header", ["Verse: Maya, Live", "Verse 2: Maya, Acoustic", "Hook: Devon, Reprise"]
+)
+def test_capitalised_performance_note_is_not_a_second_ensemble_singer(header: str) -> None:
+    """A capitalised note after one named singer must not make a solo section an ensemble."""
+    cast = _trio_cast()
+    assert planner._is_explicit_ensemble_section(header, cast) is False
+    assert planner._is_explicit_ensemble_section("Chorus: Maya, Devon and Kai", cast) is True
+    assert planner._is_explicit_ensemble_section("Final Chorus: All", cast) is True
