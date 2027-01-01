@@ -257,6 +257,7 @@ class CompiledAttempt(StrictModel):
     still_matches_spec: bool = True
     motion_matches_spec: bool = True
     mirror_staging: bool = False
+    framing_device: bool = False
     contains_people: bool | None = None
     subject_locomotion: SubjectLocomotion | None = None
     lighting_change: LightingChange | None = None
@@ -1047,6 +1048,7 @@ def render_compiled_attempt(
             and spec.mirror_staging
             and shot.composited_surface != "mirror"
         ),
+        framing_device=bool(spec is not None and spec.framing_device),
         contains_people=spec.contains_people if (spec is not None and still_ok) else None,
         subject_locomotion=spec.subject_locomotion if (spec is not None and motion_ok) else None,
         lighting_change=spec.lighting_change if (spec is not None and motion_ok) else None,
