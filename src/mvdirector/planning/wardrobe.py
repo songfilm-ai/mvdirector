@@ -10,7 +10,7 @@ from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
 from mvdirector import models as _m
-from mvdirector.models import Character, Manifest, PropDesign, Shot, WardrobeState
+from mvdirector.models import Character, Framing, Manifest, PropDesign, Shot, WardrobeState
 
 MAX_TRANSITION_NEGATIVE_TERMS = 6
 _MAX_TERM_CHARS = 80
@@ -72,6 +72,55 @@ def resolve_character_state(character: Character, state_id: str | None) -> Wardr
         return None
     found = character.state(state_id) if (state_id and state_id != _m.BASE_STATE) else None
     return found or character.wardrobe[0]
+
+
+def wardrobe_text_for_framing(
+    state: WardrobeState | None,
+    *,
+    framing: Framing,
+) -> str:
+    """Resolve wardrobe prose for ``framing``, preferring valid typed ``upper_body`` on tight shots.
+
+    On ``CLOSE_UP`` and ``MEDIUM_CLOSE``, uses ``state.valid_upper_body()`` directly (complete
+    chest-up look including chest-up/headwear accessories) with zero prose parsing. When
+    ``upper_body`` is absent or stale, falls back to the small legacy lower-body scrub on
+    ``description`` (with ``allow_empty=False`` to preserve single-clause mixed outfits on
+    legacy manifests) and each item of ``accessories`` (with ``allow_empty=True`` to drop
+    off-frame accessories) separately before merging so no ``Accessories:`` label leaks into
+    ``wearing ...``.
+    """
+    if state is None:
+        return ""
+    if framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        typed_upper = state.valid_upper_body()
+        if typed_upper:
+            return typed_upper
+        from mvdirector.planning.prompts import scrub_lower_body_wardrobe
+
+        include_waist = framing is Framing.CLOSE_UP
+        base = (
+            scrub_lower_body_wardrobe(
+                state.description, include_waist=include_waist, allow_empty=False
+            )
+            if state.description.strip()
+            else ""
+        )
+        visible_acc = [
+            cleaned
+            for acc in state.accessories
+            if (
+                cleaned := scrub_lower_body_wardrobe(
+                    acc, include_waist=include_waist, allow_empty=True
+                )
+            )
+        ]
+        if visible_acc:
+            return merge_active_accessories_into_description(base.rstrip(".;, "), visible_acc)
+        return base
+    base = state.description.strip()
+    if state.accessories:
+        return merge_active_accessories_into_description(base.rstrip(".;, "), state.accessories)
+    return base
 
 
 def merge_active_accessories_into_description(description: str, accessories: Sequence[str]) -> str:

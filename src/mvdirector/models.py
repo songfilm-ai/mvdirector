@@ -4341,10 +4341,34 @@ def update_shot_spec(shot: Shot, **updates: Any) -> ShotSpec:
     return updated
 
 
+def wardrobe_source_fingerprint(description: str, accessories: Sequence[str] = ()) -> str:
+    """Stable fingerprint of ``WardrobeState.description`` + ``accessories`` (case/ws-folded)."""
+    norm_desc = " ".join((description or "").split()).casefold()
+    norm_acc = "\x1e".join(
+        " ".join((a or "").split()).casefold() for a in accessories if (a or "").strip()
+    )
+    return hashlib.sha256(f"{norm_desc}\x1f{norm_acc}".encode()).hexdigest()[:16]
+
+
 class WardrobeState(StrictModel):
     id: str
     description: str = Field(
         description="Everything worn in this state, including what is absent (e.g. 'no cape')."
+    )
+    upper_body: str = Field(
+        default="",
+        description=(
+            "Complete chest-up look for tight framings (collar/neckline, shoulders, sleeves, "
+            "and any chest-up/headwear/ear/neck accessories for this state; omit lower-body "
+            "garments, footwear, waistbands, and full-length hems)."
+        ),
+    )
+    upper_body_source_hash: str = Field(
+        default="",
+        description=(
+            "Optional wardrobe_source_fingerprint() stamped when upper_body is planner-generated; "
+            "if set and no longer matching description/accessories, callers fall back cleanly."
+        ),
     )
     accessories: list[str] = Field(
         default_factory=list,
@@ -4359,6 +4383,26 @@ class WardrobeState(StrictModel):
     def _check_id(cls, value: str) -> str:
         return validate_safe_id(value, "wardrobe state id")
 
+    @field_validator("upper_body", mode="before")
+    @classmethod
+    def _clean_upper_body(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(f"upper_body must be a string, not {type(value).__name__}.")
+        return sanitize_prompt_text(value, max_chars=300)
+
+    @field_validator("upper_body_source_hash", mode="before")
+    @classmethod
+    def _clean_upper_body_source_hash(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(
+                f"upper_body_source_hash must be a string, not {type(value).__name__}."
+            )
+        return value.strip()
+
     @field_validator("accessories", mode="before")
     @classmethod
     def _clean_accessories(cls, value: Any) -> list[str]:
@@ -4369,6 +4413,26 @@ class WardrobeState(StrictModel):
         else:
             raw = value
         return sanitize_rule_list(raw, field_name="accessories", max_items=16, max_chars=80)
+
+    def valid_upper_body(self) -> str:
+        """Return ``upper_body`` when present and not invalidated by a stale source hash."""
+        clean = self.upper_body.strip()
+        if not clean:
+            return ""
+        if self.upper_body_source_hash and (
+            self.upper_body_source_hash
+            != wardrobe_source_fingerprint(self.description, self.accessories)
+        ):
+            return ""
+        return clean
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for key in ("upper_body", "upper_body_source_hash"):
+            if not data.get(key):
+                data.pop(key, None)
+        return data
 
 
 PANEL_NAMES = ("front", "profile", "three_quarter", "face")

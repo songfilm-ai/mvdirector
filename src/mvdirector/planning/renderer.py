@@ -198,6 +198,30 @@ def _should_suppress_camera_clause(resolved: ResolvedShotIntent, text: str) -> b
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _SENTENCE_CAP_RE = re.compile(r"(^|[.!?]\s+)([a-z])")
 _DOUBLE_PUNCT_RE = re.compile(r"(?<!\.)([,;!?])\s*[,;!?]+|(?<!\.)\.\.(?!\.)")
+_PERIOD_COMMA_JOIN_RE = re.compile(r"(?<!\.)\.\s*([,;])")
+_PUNCT_SAFE_ABBREVS = frozenset(
+    {
+        "dr.",
+        "mr.",
+        "ms.",
+        "mrs.",
+        "st.",
+        "jr.",
+        "sr.",
+        "ave.",
+        "blvd.",
+        "rd.",
+        "inc.",
+        "ltd.",
+        "co.",
+        "corp.",
+        "mt.",
+        "vs.",
+        "etc.",
+        "e.g.",
+        "i.e.",
+    }
+)
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,;!?]|\.(?!\.\.))")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _BRACKET_TAG_RE = re.compile(r"\[(?:PIN:[^\]]+|BOOKEND:[^\]]+|Diegetic\s+Typography)\]", re.I)
@@ -375,12 +399,42 @@ def humanize_schema_enums(text: str) -> str:
     return _SCHEMA_ENUM_RE.sub(_sub, text)
 
 
+def is_safe_period_comma_abbrev(text: str, dot_index: int) -> bool:
+    """True when ``text[dot_index]`` ends an abbreviation/initial (``St.,``, ``Dr.,``, ``J.,``)."""
+    start = dot_index
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    token = text[start : dot_index + 1].lstrip("([\"'\u2018\u201c")
+    if not token.endswith("."):
+        return False
+    if token.lower() in _PUNCT_SAFE_ABBREVS:
+        return True
+    if len(token) == 2 and token[0].isalpha() and token[0].isupper():
+        return True
+    return len(token) >= 4 and token[-2].isalpha() and token[-3] == "."
+
+
+def _clean_period_comma_joins(text: str) -> str:
+    """Replace malformed ``.,`` / ``.;`` joins while preserving abbreviations like ``St.,``."""
+    if "." not in text:
+        return text
+
+    def _sub(match: re.Match[str]) -> str:
+        if is_safe_period_comma_abbrev(text, match.start()):
+            return match.group(0)
+        return match.group(1)
+
+    return _PERIOD_COMMA_JOIN_RE.sub(_sub, text)
+
+
 def _polish_hygiene(text: str) -> str:
     cleaned = _CTRL_CHARS_RE.sub(" ", text)
     cleaned = humanize_schema_enums(cleaned)
     cleaned = _BRACKET_TAG_RE.sub("", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
     cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    cleaned = _DOUBLE_PUNCT_RE.sub(lambda m: m.group(1) or ".", cleaned)
+    cleaned = _clean_period_comma_joins(cleaned)
     cleaned = _DOUBLE_PUNCT_RE.sub(lambda m: m.group(1) or ".", cleaned)
     return cleaned.strip()
 
@@ -1035,6 +1089,21 @@ def _still_extra_char_words(resolved: ResolvedShotIntent) -> int:
     return 0
 
 
+def _clean_char_piece(text: str) -> str:
+    """Strip trailing clause-breaking punctuation while keeping ``?``/``!`` and leading ``.``."""
+    return text.strip().rstrip(".,;: ")
+
+
+def _clean_wardrobe_for_wearing(text: str) -> str:
+    """Strip redundant ``Accessories:`` label and trailing punctuation before ``wearing ``."""
+    cleaned = text.strip()
+    if ":" in cleaned:
+        head, tail = cleaned.split(":", 1)
+        if head.strip().lower() == "accessories":
+            cleaned = tail.lstrip()
+    return _clean_char_piece(cleaned)
+
+
 def _render_character_clause(
     resolved: ResolvedShotIntent,
     *,
@@ -1058,57 +1127,69 @@ def _render_character_clause(
         if label:
             display_names.append(label)
         pieces: list[str] = []
+        clean_app = (
+            _clean_char_piece(char.appearance) if (char.appearance and not face_hidden) else ""
+        )
+        clean_wardrobe = (
+            _clean_wardrobe_for_wearing(char.wardrobe)
+            if (char.wardrobe and not is_silhouette)
+            else ""
+        )
+        clean_inv = (
+            _clean_char_piece(char.invariants) if (char.invariants and not face_hidden) else ""
+        )
         if resolved.identity_anchor_mode is IdentityAnchorMode.FULL:
-            if char.appearance and not face_hidden:
-                pieces.append(f"{label}: {char.appearance}" if label else char.appearance)
-            if char.wardrobe and not is_silhouette:
+            if clean_app:
+                pieces.append(f"{label}: {clean_app}" if label else clean_app)
+            if clean_wardrobe:
                 pieces.append(
-                    f"{label} wearing {char.wardrobe}"
+                    f"{label} wearing {clean_wardrobe}"
                     if (label and not pieces)
-                    else f"wearing {char.wardrobe}"
+                    else f"wearing {clean_wardrobe}"
                 )
             elif label and not pieces:
                 pieces.append(label)
-            if char.invariants and not face_hidden:
-                pieces.append(f"Always: {char.invariants}")
+            if clean_inv:
+                pieces.append(f"Always: {clean_inv}")
         else:
             # Minimal mode preserves a concise appearance anchor alongside wardrobe so
             # attached cast members carry distinguishing traits into fresh renders/rewrites
             # without overwhelming attached reference images. Suppress facial appearance on
             # rear/silhouette views so front-facing features never leak onto back-turned shots.
             short_app = (
-                _condense_appearance_anchor(char.appearance, max_words=max_app_words)
-                if (char.appearance and not face_hidden)
-                else ""
+                _condense_appearance_anchor(clean_app, max_words=max_app_words) if clean_app else ""
             )
-            wardrobe_text = char.wardrobe if not is_silhouette else ""
-            if short_app and wardrobe_text:
+            if short_app and clean_wardrobe:
                 pieces.append(
-                    f"{label} ({short_app}), wearing {wardrobe_text}"
+                    f"{label} ({short_app}), wearing {clean_wardrobe}"
                     if label
-                    else f"{short_app}, wearing {wardrobe_text}"
+                    else f"{short_app}, wearing {clean_wardrobe}"
                 )
-            elif wardrobe_text:
+            elif clean_wardrobe:
                 pieces.append(
-                    f"{label} wearing {wardrobe_text}" if label else f"wearing {wardrobe_text}"
+                    f"{label} wearing {clean_wardrobe}" if label else f"wearing {clean_wardrobe}"
                 )
             elif short_app:
                 pieces.append(f"{label}: {short_app}" if label else short_app)
             elif label and face_hidden:
                 pieces.append(label)
-            if char.invariants and not face_hidden:
-                pieces.append(f"Always: {char.invariants}")
+            if clean_inv:
+                pieces.append(f"Always: {clean_inv}")
         emitted_char_text = f"{' '.join(pieces)} {scene_text}".lower()
+        clean_scale = _clean_char_piece(char.scale_anchor) if char.scale_anchor else ""
         if (
-            char.scale_anchor
+            clean_scale
             and resolved.framing in (Framing.MEDIUM, Framing.WIDE)
             and not resolved.is_tight_insert
             and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
-            and char.scale_anchor.lower() not in emitted_char_text
+            and clean_scale.lower() not in emitted_char_text
         ):
-            pieces.append(f"scale: {char.scale_anchor}")
-        if char.demeanor and not is_silhouette:
-            pieces.append(f"demeanor: {char.demeanor}")
+            pieces.append(f"scale: {clean_scale}")
+        clean_demeanor = (
+            _clean_char_piece(char.demeanor) if (char.demeanor and not is_silhouette) else ""
+        )
+        if clean_demeanor:
+            pieces.append(f"demeanor: {clean_demeanor}")
         if pieces:
             segments.append(", ".join(pieces))
     joined = "; ".join(segments)
@@ -1556,8 +1637,9 @@ def render_still_prompt_with_report(
         framing_parts.append(angle_phrase)
     if resolved.ots_shoulder:
         framing_parts.append(f"over-the-{resolved.ots_shoulder}-shoulder")
-    if resolved.camera_side:
-        framing_parts.append(f"camera on {resolved.camera_side} side")
+    cam_side = resolved.camera_side.strip().lower()
+    if cam_side in ("left", "right"):
+        framing_parts.append(f"camera on {cam_side} side")
     if resolved.look_direction:
         look_lbl = resolved.look_direction.replace("_", "-")
         framing_parts.append(f"looking {look_lbl}")
