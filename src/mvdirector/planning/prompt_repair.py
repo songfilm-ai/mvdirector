@@ -62,12 +62,15 @@ from mvdirector.planning.prompt_lint import (
     _BRACKET_META_TAG_RE,
     _CAMERA_DYNAMIC_RE,
     _CAMERA_STATIC_RE,
+    _CLAUSE_PREPOSITIONS,
+    _DANGLING_ARTICLE_RE,
     _FRAMING_ANY_RE,
     _MID_WORD_TRUNCATION_RE,
     _MOUTH_CLOSED_RE,
     _MOUTH_HIDING_VISIBILITY,
     _MOUTH_SINGING_RE,
     _ORPHAN_PREP_FRAGMENT_RE,
+    _PERIOD_LOWER_RE,
     _PROSE_LIGHTING_POLARITY_RE,
     _RAW_SNAKE_ENUM_RE,
     _SENTENCE_SPLIT_RE,
@@ -86,7 +89,10 @@ from mvdirector.planning.prop_continuity import (
     restore_held_prop_regressions,
     shot_held_prop_regressions,
 )
-from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE
+from mvdirector.planning.renderer import (
+    _CLOSEUP_LOWER_BODY_STAGING_RE,
+    is_safe_period_comma_abbrev,
+)
 from mvdirector.planning.telemetry import (
     PromptEventModality,
     PromptEventSink,
@@ -113,11 +119,24 @@ _FRAMING_ORDER: tuple[Framing, ...] = (
 _DOUBLED_HYPHEN_RE = re.compile(r"\b([a-z]+)-(in|out|up|back)-\2\b", re.IGNORECASE)
 _SPACE_PUNCT_RE = re.compile(r"\s+([,.;!?])")
 _MULTI_PUNCT_RE = re.compile(r"([,;!?])\s*[,;!?]+|(?<!\.)\.\.(?!\.)")
-_DANGLING_ARTICLE_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:a|an|the|with|of|An|The|With|Of)\s*([.,;])",
-)
-_PERIOD_LOWER_RE = re.compile(r"(?<![A-Za-z]\.)(\.\s+)([a-z])")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+
+# Syntactic helper tuples for span-aware framing-trespass stripping (no domain word lists).
+_FRAMING_HEAD_NOUNS_STRICT: tuple[str, ...] = ("shot", "framing")
+_FRAMING_HEAD_NOUNS_CONTEXTUAL: tuple[str, ...] = ("view", "frame", "portrait", "crop")
+_FRAMING_ARTICLES: tuple[str, ...] = ("a", "an", "the")
+_FRAMING_POSSESSIVES: tuple[str, ...] = ("his", "her", "their", "my", "our", "your")
+_FRAMING_INTRO_PARTICIPLES: tuple[str, ...] = ("framed", "captured", "composed")
+_FRAMING_CONJUNCTIONS: tuple[str, ...] = (
+    "and",
+    "or",
+    "but",
+    "while",
+    "as",
+    "when",
+    "where",
+    "then",
+)
 _VOCAL_EMPTY_CONNECTOR_CLAUSE_RE = re.compile(
     r",\s*(?:(?:while|as|when|and|or|but)\s*)?,",
     re.IGNORECASE,
@@ -229,7 +248,14 @@ def _clean_grammar(text: str) -> str:
     cleaned = _SPACE_PUNCT_RE.sub(r"\1", cleaned)
     cleaned = _MULTI_PUNCT_RE.sub(lambda m: m.group(1) or ".", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip(" ,;:")
-    cleaned = _PERIOD_LOWER_RE.sub(lambda m: f"{m.group(1)}{m.group(2).upper()}", cleaned)
+    cleaned = _PERIOD_LOWER_RE.sub(
+        lambda m: (
+            m.group(0)
+            if is_safe_period_comma_abbrev(cleaned, m.start())
+            else f"{m.group(1)}{m.group(2).upper()}"
+        ),
+        cleaned,
+    )
 
     # Deduplicate repeated sentences (order-preserving, case-insensitive).
     deduped: list[str] = []
@@ -287,11 +313,272 @@ def _trim_to_sentence_budget(
     return _clean_grammar(result)
 
 
+def _skip_spaces(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
+def _scan_tokens(text: str, start: int, end: int) -> list[tuple[int, int, str]]:
+    """Return ``(start, end, token)`` spans for whitespace-delimited tokens."""
+    tokens: list[tuple[int, int, str]] = []
+    i = start
+    while i < end:
+        while i < end and text[i].isspace():
+            i += 1
+        if i >= end:
+            break
+        tok_start = i
+        while i < end and not text[i].isspace():
+            i += 1
+        tokens.append((tok_start, i, text[tok_start:i]))
+    return tokens
+
+
+def _next_word(text: str, pos: int) -> tuple[int, int, str] | None:
+    """Return ``(start, end, word)`` for the next alphabetic word after horizontal spaces."""
+    n = len(text)
+    i = _skip_spaces(text, pos)
+    if i >= n or not text[i].isalpha():
+        return None
+    w_start = i
+    while i < n and (text[i].isalpha() or text[i] in "-'\u2019"):
+        i += 1
+    return (w_start, i, text[w_start:i])
+
+
+def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
+    """Remove one ``_FRAMING_ANY_RE`` match together with its grammatical wrapper."""
+    m_start, m_end = match.span()
+    r_end = m_end
+    matched_lower = match.group(0).lower()
+    n = len(text)
+
+    # 1. Absorb an immediately following framing head noun (e.g. "Tight close-up shot").
+    if not matched_lower.endswith("shot"):
+        nxt = _next_word(text, r_end)
+        if nxt is not None:
+            _, nxt_end, nxt_word = nxt
+            nxt_low = nxt_word.lower()
+            if nxt_low == "establishing":
+                nxt2 = _next_word(text, nxt_end)
+                if nxt2 is not None and nxt2[2].lower() in (
+                    *_FRAMING_HEAD_NOUNS_STRICT,
+                    *_FRAMING_HEAD_NOUNS_CONTEXTUAL,
+                ):
+                    r_end = nxt2[1]
+            elif nxt_low in _FRAMING_HEAD_NOUNS_STRICT:
+                r_end = nxt_end
+            elif nxt_low in _FRAMING_HEAD_NOUNS_CONTEXTUAL:
+                peek = _skip_spaces(text, nxt_end)
+                peek_word = _next_word(text, nxt_end)
+                if (
+                    peek >= n
+                    or text[peek] in ".,;:!?\u2014\u2013-"
+                    or (peek_word is not None and peek_word[2].lower() == "of")
+                ):
+                    r_end = nxt_end
+
+    # 2. Inspect what follows the framing NP ("of <subject>", delimiter, or clause end).
+    after_r = _skip_spaces(text, r_end)
+    has_of = False
+    after_of = r_end
+    word_after = _next_word(text, r_end)
+    if word_after is not None and word_after[2].lower() == "of":
+        cand = _skip_spaces(text, word_after[1])
+        if cand < n and (text[cand].isalnum() or text[cand] in "\"'\u2018\u201c("):
+            has_of = True
+            after_of = cand
+
+    has_delim = False
+    after_delim = r_end
+    if not has_of and after_r < n:
+        ch = text[after_r]
+        if ch in ",:;\u2014\u2013" or (
+            ch == "-" and after_r + 1 < n and text[after_r + 1].isspace()
+        ):
+            has_delim = True
+            after_delim = _skip_spaces(text, after_r + 1)
+
+    at_end = after_r >= n or text[after_r] in ".!?)"
+
+    # 3. Walk backward within the current clause to find any leading framing modifiers/article.
+    clause_start = 0
+    for idx in range(m_start - 1, -1, -1):
+        if text[idx] in ".!?;:":
+            clause_start = _skip_spaces(text, idx + 1)
+            break
+    tokens = _scan_tokens(text, clause_start, m_start)
+
+    del_start = m_start
+    consume_of = False
+
+    if not tokens:
+        del_start = clause_start
+        consume_of = has_of
+    else:
+        anchor_idx: int | None = None
+        anchor_kind = ""
+        mod_count = 0
+        stop_after_idx = -1
+        paren_token_idx: int | None = None
+
+        for idx in range(len(tokens) - 1, -1, -1):
+            _, _, raw_tok = tokens[idx]
+            if raw_tok in (",", ";", ":", "("):
+                stop_after_idx = idx
+                anchor_kind = "boundary"
+                break
+            core = raw_tok.strip(",;:()\"'\u2018\u2019\u201c\u201d").lower()
+            if not core:
+                stop_after_idx = idx
+                anchor_kind = "boundary"
+                break
+            if raw_tok.endswith(","):
+                if idx == 1 and tokens[0][2].lower() in _FRAMING_ARTICLES and mod_count < 3:
+                    mod_count += 1
+                    continue
+                stop_after_idx = idx
+                anchor_kind = "boundary"
+                break
+            if raw_tok.startswith("("):
+                if core in _FRAMING_ARTICLES:
+                    anchor_idx = idx
+                    anchor_kind = "article"
+                elif mod_count < 3:
+                    paren_token_idx = idx
+                    anchor_kind = "boundary"
+                else:
+                    anchor_kind = "overflow"
+                break
+            if core in _FRAMING_ARTICLES:
+                anchor_idx = idx
+                anchor_kind = "article"
+                break
+            if core in _CLAUSE_PREPOSITIONS:
+                anchor_idx = idx
+                anchor_kind = "prep"
+                break
+            if (
+                core in _FRAMING_CONJUNCTIONS
+                or core in _FRAMING_POSSESSIVES
+                or core.endswith(("'s", "\u2019s"))
+            ):
+                stop_after_idx = idx
+                anchor_kind = "boundary"
+                break
+            mod_count += 1
+            if mod_count > 3:
+                anchor_kind = "overflow"
+                break
+
+        if anchor_kind == "article" and anchor_idx is not None:
+            in_open_paren = tokens[anchor_idx][2].startswith("(")
+            del_start = tokens[anchor_idx][0] + (1 if in_open_paren else 0)
+            consume_of = has_of
+            prev_idx = anchor_idx - 1
+            if not in_open_paren and prev_idx >= 0 and not tokens[prev_idx][2].endswith(","):
+                prev_core = tokens[prev_idx][2].strip(",;:()\"'\u2018\u2019\u201c\u201d").lower()
+                if prev_core in _CLAUSE_PREPOSITIONS:
+                    prev2_is_intro = (
+                        prev_idx >= 1
+                        and tokens[prev_idx - 1][2].strip(",;:").lower()
+                        in _FRAMING_INTRO_PARTICIPLES
+                    )
+                    if has_of:
+                        if prev2_is_intro:
+                            del_start = tokens[prev_idx - 1][0]
+                    else:
+                        del_start = (
+                            tokens[prev_idx - 1][0] if prev2_is_intro else tokens[prev_idx][0]
+                        )
+        elif anchor_kind == "prep" and anchor_idx is not None:
+            prev_is_intro = (
+                anchor_idx >= 1
+                and tokens[anchor_idx - 1][2].strip(",;:").lower() in _FRAMING_INTRO_PARTICIPLES
+            )
+            if has_of:
+                if prev_is_intro:
+                    del_start = tokens[anchor_idx - 1][0]
+                else:
+                    del_start = (
+                        tokens[anchor_idx + 1][0] if anchor_idx + 1 < len(tokens) else m_start
+                    )
+                consume_of = True
+            elif at_end or has_delim:
+                del_start = tokens[anchor_idx - 1][0] if prev_is_intro else tokens[anchor_idx][0]
+        elif anchor_kind in ("", "boundary") and (has_of or has_delim or at_end):
+            if paren_token_idx is not None:
+                del_start = tokens[paren_token_idx][0] + 1
+            else:
+                first_mod_idx = stop_after_idx + 1
+                if first_mod_idx < len(tokens):
+                    del_start = tokens[first_mod_idx][0]
+            consume_of = has_of
+
+    # 4. Splice cleanly, repairing punctuation seams and sentence-initial capitalization.
+    if consume_of:
+        del_end = after_of
+    elif has_delim and del_start == clause_start:
+        del_end = after_delim
+    else:
+        del_end = r_end
+
+    was_capitalized = del_start == clause_start and text[del_start : del_start + 1].isupper()
+    before = text[:del_start]
+    after = text[del_end:]
+
+    # Drop empty parentheses left behind by parenthetical framing notes like "(medium shot)".
+    before_r = before.rstrip(" \t")
+    after_l = after.lstrip(" \t")
+    if before_r.endswith("(") and after_l.startswith(")"):
+        before = before_r[:-1]
+        after = after_l[1:]
+        before_r = before.rstrip(" \t")
+        after_l = after.lstrip(" \t")
+
+    if after_l and after_l[0] in ".,;:!?" and before_r and before_r[-1] in ",;:":
+        before = before_r.rstrip(" ,;:")
+        after = after_l
+    elif del_start == clause_start:
+        after = after.lstrip(" ,;:\u2014\u2013-")
+        if not before.strip() and after.strip() in ("", ".", "!", "?"):
+            return ""
+        if was_capitalized and after and after[0].islower():
+            after = after[0].upper() + after[1:]
+    elif (
+        before
+        and not before[-1].isspace()
+        and before[-1] not in "([\"'\u2018\u201c"
+        and after
+        and not after[0].isspace()
+        and after[0] not in ".,;:!?)"
+    ):
+        after = " " + after
+
+    return before + after
+
+
+def _strip_framing_trespass(text: str) -> str:
+    """Strip prose framing terms without leaving orphaned modifiers or dangling ``of`` seams."""
+    updated = text
+    for _ in range(32):
+        match = _FRAMING_ANY_RE.search(updated)
+        if match is None:
+            break
+        next_text = _strip_one_framing_match(updated, match)
+        if next_text == updated:
+            break
+        updated = next_text
+    return updated
+
+
 def _strip_still_trespass(text: str, *, is_closeup_singer: bool) -> str:
     """Remove framing, lighting-polarity, and close-up lower-body trespass from ``still_scene``."""
     if not text:
         return ""
-    updated = _FRAMING_ANY_RE.sub("", text)
+    updated = _strip_framing_trespass(text)
     updated = _PROSE_LIGHTING_POLARITY_RE.sub("", updated)
     if is_closeup_singer:
         updated = _CLOSEUP_LOWER_BODY_STAGING_RE.sub("", updated)

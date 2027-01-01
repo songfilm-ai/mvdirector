@@ -240,23 +240,25 @@ _BRACKET_META_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DANGLING_ARTICLE_RE = re.compile(
+    r"(?<![A-Za-z0-9-.])(?:a|an|the|with|of|An|The|With|Of)\s*([,;]|(?:\.(?![A-Za-z])))",
+)
+_PERIOD_LOWER_RE = re.compile(r"(?<!\.)(?<!\.[A-Za-z])(\.\s+)([a-z])")
+
 _BROKEN_GRAMMAR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("doubled_hyphen_suffix", re.compile(r"\b[a-z]+-(?:in-in|out-out|up-up|back-back)\b", re.I)),
     ("double_period", re.compile(r"(?<!\.)\.\.(?!\.)")),
-    (
-        "dangling_article",
-        re.compile(r"(?<![A-Za-z0-9-])(?:a|an|the|with|of|An|The|With|Of)\s*[.,;]"),
-    ),
-    ("period_lowercase_join", re.compile(r"(?<![A-Za-z]\.)\.\s+[a-z]{2,}\b")),
+    ("dangling_article", _DANGLING_ARTICLE_RE),
     ("orphan_punctuation", re.compile(r"(?:^|\s)[,;:]\s|\s+[,;.]")),
     ("wearing_accessories_label", re.compile(r"\bwearing\s+accessories\s*:", re.I)),
     ("camera_on_center_side", re.compile(r"\bcamera\s+on\s+center\s+side\b", re.I)),
 )
 
 _ORPHAN_PREP_FRAGMENT_RE = re.compile(
-    r"(?:,\s*(?:in|on|at|with|from|into|onto|under|beneath|beside|across|through)\s*[.,;]"
+    r"(?:,\s*(?:in|on|at|with|from|into|onto|under|beneath|beside|across|through)\s*"
+    r"(?:[,;]|\.(?![A-Za-z]))"
     r"|\b(?:in|on|at|with|from|into|onto|under|beneath|beside|across|through)\s+"
-    r"(?:a|an|the|his|her|their)\s*[.,;])",
+    r"(?:a|an|the|his|her|their)\s*(?:[,;]|\.(?![A-Za-z])))",
     re.IGNORECASE,
 )
 _MID_WORD_TRUNCATION_RE = re.compile(r"(?:[A-Za-z]{2,}-\s*\Z)")
@@ -495,6 +497,22 @@ def _check_common_hygiene(
                     snippet=_excerpt(text, m),
                 )
             )
+    for m in _PERIOD_LOWER_RE.finditer(text):
+        if is_safe_period_comma_abbrev(text, m.start()):
+            continue
+        tail = text[m.start(2) :]
+        if len(tail) >= 2 and tail[1].islower():
+            issues.append(
+                LintIssue(
+                    rule="broken_scrubber_grammar",
+                    severity="error",
+                    shot_id=shot_id,
+                    modality=modality,
+                    message=f"Broken prompt grammar (period_lowercase_join): {m.group(0)!r}",
+                    snippet=_excerpt(text, m),
+                )
+            )
+            break
     for m in _PERIOD_COMMA_JOIN_RE.finditer(text):
         if not is_safe_period_comma_abbrev(text, m.start()):
             issues.append(
