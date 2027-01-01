@@ -44,6 +44,12 @@ def test_template_config_matches_defaults(monkeypatch):
         template = load_config(path)
     expected = ProjectConfig(title="My Song")
     expected.comfy.base_url = "http://127.0.0.1:8188"
+    # The one intentional divergence (SF-178): new projects opt in to Visual Acts via the
+    # template, while the schema default stays per_track so legacy project.yaml files that
+    # omit the key keep per-track assembly.
+    assert ProjectConfig(title="My Song").mix.visual_pacing == "per_track"
+    assert template.mix.visual_pacing == "visual_acts"
+    expected.mix.visual_pacing = "visual_acts"
     assert template == expected
 
 

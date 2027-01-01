@@ -68,12 +68,13 @@ def test_mix_themes_system_forbids_cross_chapter_location_leaks_and_guides_per_c
     None
 ):
     system = prompts.MIX_THEMES_SYSTEM
-    low = system.lower()
+    low = " ".join(system.lower().split())
 
     # Old phrasing that invited LLMs to mention prior chapters' physical locations is gone.
     assert "flows naturally from the preceding chapter" not in low
     # Explicit anti-leak rule & per-clip direction guidance present.
     assert "never reference prior or next chapters' physical locations" in low
+    assert "visual pacing mode" in low
     assert "clip_motion_prompts" in system
     assert "clip_camera_moves" in system
     assert "in English" in system
@@ -360,3 +361,67 @@ def test_mix_variant_motion_cues_stay_clean_of_camera_and_text_trespass() -> Non
     for cue in _VARIANT_MOTION_CUES:
         low = cue.lower()
         assert [w for w in banned if w in low] == [], cue
+
+
+def test_sf171_features_work_cleanly_across_all_visual_pacing_modes() -> None:
+    """SF-171 per-clip motion/CameraMove & lighting/palette stay harmonized with SF-178 pacing."""
+    chapters = [
+        AnalyzedChapter(
+            id=f"ch{i + 1:02d}",
+            index=i,
+            start=float(i * 30),
+            end=float((i + 1) * 30),
+            title=f"Track {i + 1}",
+            bpm=116.0 + (i % 3) * 8.0,
+            energy=0.35 + 0.08 * i,
+        )
+        for i in range(6)
+    ]
+    analysis = _make_analysis(chapters)
+
+    # 1. living_scene: strictly STATIC camera even if LLM sends kinetic clip_camera_moves,
+    # scrubs camera travel from clip_motion_prompts, and populates SetDesign/VisualBible lighting.
+    llm_living = _RecordingMixLLM(
+        [
+            {
+                "style": "Quiet glass architecture",
+                "chapters": [
+                    {
+                        "id": ch.id,
+                        "environment": "Still sunken glass courtyard",
+                        "palette": f"slate blue and tone {ch.index}",
+                        "lighting": f"soft overcast skylight {ch.index}",
+                        "clip_prompts": ["Wide balanced view across sunken glass courtyard"],
+                        "clip_motion_prompts": ["Camera glides forward across wet stone"],
+                        "clip_camera_moves": ["track_lateral"],
+                    }
+                    for ch in chapters
+                ],
+            }
+        ]
+    )
+    cfg_living = _make_config(clips_per_segment=3)
+    cfg_living.mix.visual_pacing = "living_scene"
+    m_living = build_mix_manifest(cfg_living, analysis, "Quiet glass", llm_living)  # type: ignore[arg-type]
+    assert len(m_living.shots) == 6
+    assert all(
+        s.spec is not None and s.spec.camera_move is CameraMove.STATIC for s in m_living.shots
+    )
+    assert all("glides forward" not in s.motion_prompt.lower() for s in m_living.shots)
+    assert m_living.visual_bible.palette and m_living.visual_bible.lighting
+    assert all(sd.lighting for sd in m_living.visual_bible.settings)
+
+    # 2. visual_acts & unified_pool: distinct per-clip motion & CameraMove + populated bible/sets.
+    for pacing in ("visual_acts", "unified_pool", "per_track"):
+        cfg = _make_config(clips_per_segment=3)
+        cfg.mix.visual_pacing = pacing  # type: ignore[assignment]
+        manifest = build_mix_manifest(cfg, analysis, "", llm=None)
+        assert manifest.visual_bible.palette
+        assert manifest.visual_bible.lighting
+        assert all(sd.lighting for sd in manifest.visual_bible.settings)
+        for ch in manifest.chapters:
+            ch_shots = [s for s in manifest.shots if s.chapter_id == ch.id]
+            assert len({s.motion_prompt for s in ch_shots}) == 3
+            moves = [s.spec.camera_move for s in ch_shots if s.spec is not None]
+            assert len(set(moves)) >= 2
+        assert lint_manifest_prompts(manifest, include_bible=True).issues == []

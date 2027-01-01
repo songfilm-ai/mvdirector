@@ -11,13 +11,14 @@ mixes require only a small pool of reusable loop clips (or hero stills) per trac
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mvdirector.audio.cues import format_cues_summary
 from mvdirector.audio.tracklist import resolve_chapters
-from mvdirector.config import ProjectConfig
+from mvdirector.config import MixVisualPacing, ProjectConfig
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.models import (
@@ -236,7 +237,65 @@ def quantize_loop_clip_seconds(
     return round(min(upper, max(lower, target_clip_seconds)), 3)
 
 
-def _motion_for_energy(energy: float, custom: str = "") -> str:
+_LIVING_SCENE_ANGLE = "Balanced wide architectural establishing composition in open space"
+
+_ACT_VANTAGES: tuple[str, ...] = (
+    "from the main central gallery",
+    "along a cantilevered side overlook",
+    "from a recessed lower terrace",
+    "across an outer reflective colonnade",
+    "from an upper perimeter walkway",
+)
+
+_LIVING_SCENE_CAMERA_TRAVEL_RE = re.compile(
+    r"\b(?:forward\s+drift|camera\s+(?:drift|travel|move|motion|glides?|sweeps?)|"
+    r"push(?:ing|es)?\s+in|pull(?:ing|s)?\s+back|pan(?:ning|s)?|tilt(?:ing|s)?|"
+    r"dolly(?:ing)?|orbit(?:ing|s)?|tracking\s+shot|crane\s+(?:rise|drop|sweep|up|down)|"
+    r"fly[- ]?through|glid(?:ing|es?)\s+(?:forward|through)|handheld)\b",
+    re.IGNORECASE,
+)
+
+_DEFAULT_LIVING_SCENE_MOTION = (
+    "Subtle continuous environmental motion: rippling reflections, drifting light, "
+    "and gentle atmospheric particles across the uninhabited space."
+)
+
+
+def compute_visual_act_groups(num_chapters: int) -> list[list[int]]:
+    """Partition ``num_chapters`` into balanced contiguous visual acts.
+
+    Mixes with ``<= 5`` tracks keep 1 chapter per act so short sets retain exact per-track
+    isolation. Longer sets (``>= 6`` tracks) group into contiguous acts of roughly 3-5 tracks
+    (e.g. 17 tracks -> 4 acts of ``[4, 4, 4, 5]`` = 12-15 clips per act at 3 clips/track).
+    """
+    if num_chapters <= 0:
+        return []
+    if num_chapters <= 5:
+        return [[i] for i in range(num_chapters)]
+    act_count = max(2, round(num_chapters / 4))
+    base, rem = divmod(num_chapters, act_count)
+    groups: list[list[int]] = []
+    cursor = 0
+    for act_idx in range(act_count):
+        # Put slightly larger remainder acts at the end so opening acts stay crisp.
+        size = base + (1 if act_idx >= act_count - rem else 0)
+        groups.append(list(range(cursor, cursor + size)))
+        cursor += size
+    return groups
+
+
+def _motion_for_energy(
+    energy: float, custom: str = "", *, visual_pacing: MixVisualPacing = "per_track"
+) -> str:
+    if visual_pacing == "living_scene":
+        raw = custom.strip().rstrip(".")
+        if raw:
+            from mvdirector.planning.prompt_repair import _strip_motion_trespass
+
+            cleaned = _strip_motion_trespass(raw).strip(" ,;.")
+            if cleaned and not _LIVING_SCENE_CAMERA_TRAVEL_RE.search(cleaned):
+                return f"{cleaned}. Seamless continuous ambient motion, uninhabited space."
+        return _DEFAULT_LIVING_SCENE_MOTION
     if custom.strip():
         base = custom.strip().rstrip(".")
         return f"{base}. Smooth continuous ambient motion, uninhabited space."
@@ -323,25 +382,49 @@ def _summarize_chapter_field(
 def _fallback_theme(
     chapter: AnalyzedChapter,
     clips_per_segment: int,
+    *,
+    visual_pacing: MixVisualPacing = "per_track",
+    act_index: int | None = None,
+    act_member_pos: int = 0,
 ) -> _ChapterThemeReply:
-    arch_env, arch_palette, arch_light = _THEME_ARCHETYPES[chapter.index % len(_THEME_ARCHETYPES)]
+    archetype_idx = act_index if act_index is not None else chapter.index
+    arch_env, arch_palette, arch_light = _THEME_ARCHETYPES[archetype_idx % len(_THEME_ARCHETYPES)]
     tags = [*chapter.mood_tags, *chapter.genre_tags]
     tag_clause = f" ({', '.join(tags[:4])} atmosphere)" if tags else ""
     env = (chapter.theme_prompt or f"{arch_env}{tag_clause}").strip()
-    motion = _motion_for_energy(chapter.energy)
+    motion = _motion_for_energy(chapter.energy, visual_pacing=visual_pacing)
 
+    vantage = (
+        f" {_ACT_VANTAGES[act_member_pos % len(_ACT_VANTAGES)]}"
+        if act_index is not None and not chapter.theme_prompt
+        else ""
+    )
+    angle_offset = act_member_pos * clips_per_segment if act_index is not None else 0
     variants: list[str] = list(chapter.clip_prompts[:clips_per_segment])
     while len(variants) < clips_per_segment:
         v_idx = len(variants)
-        angle = _VARIANT_ANGLES[v_idx % len(_VARIANT_ANGLES)]
-        variants.append(f"{angle} of {env.rstrip('.')}. Completely uninhabited space.")
-    clip_motions = [_clip_motion_for_slot(i, chapter.energy) for i in range(clips_per_segment)]
-    clip_moves: list[CameraMove | None] = [
-        _default_camera_move_for_slot(
-            i, _VARIANT_FRAMINGS[i % len(_VARIANT_FRAMINGS)], chapter.energy
+        angle = (
+            _LIVING_SCENE_ANGLE
+            if visual_pacing == "living_scene"
+            else _VARIANT_ANGLES[(angle_offset + v_idx) % len(_VARIANT_ANGLES)]
         )
-        for i in range(clips_per_segment)
-    ]
+        variants.append(f"{angle} of {env.rstrip('.')}{vantage}. Completely uninhabited space.")
+    if visual_pacing == "living_scene":
+        clip_motions = [motion for _ in range(clips_per_segment)]
+        clip_moves: list[CameraMove | None] = [CameraMove.STATIC for _ in range(clips_per_segment)]
+    else:
+        clip_motions = [
+            _clip_motion_for_slot(angle_offset + i, chapter.energy)
+            for i in range(clips_per_segment)
+        ]
+        clip_moves = [
+            _default_camera_move_for_slot(
+                angle_offset + i,
+                _VARIANT_FRAMINGS[(angle_offset + i) % len(_VARIANT_FRAMINGS)],
+                chapter.energy,
+            )
+            for i in range(clips_per_segment)
+        ]
     return _ChapterThemeReply(
         id=chapter.id,
         environment=env,
@@ -404,20 +487,47 @@ def _request_llm_themes(
     llm: LLMClient,
     *,
     exclusions: Sequence[str] = (),
+    visual_pacing: MixVisualPacing = "per_track",
+    act_groups: Sequence[Sequence[int]] = (),
 ) -> tuple[str, str, dict[str, _ChapterThemeReply]]:
     by_id: dict[str, _ChapterThemeReply] = {}
     chosen_style = ""
     chosen_neg = ""
     brief = style_text.strip() or _DEFAULT_STYLE
+    multi_track_acts = visual_pacing == "visual_acts" and 0 < len(act_groups) < len(chapters)
+    act_by_chapter_idx: dict[int, int] = {}
+    act_by_chapter_id: dict[str, int] = {}
+    if multi_track_acts:
+        for act_idx, members in enumerate(act_groups):
+            for ch_idx in members:
+                act_by_chapter_idx[ch_idx] = act_idx
+                act_by_chapter_id[chapters[ch_idx].id] = act_idx
 
     for offset in range(0, len(chapters), batch_size):
         batch = chapters[offset : offset + batch_size]
         prev_notes = [
-            f"- {cid}: palette={reply.palette!r}, env={reply.environment[:80]!r}"
+            f"- {cid}"
+            + (
+                f" (Act {act_by_chapter_id[cid] + 1}/{len(act_groups)})"
+                if cid in act_by_chapter_id
+                else ""
+            )
+            + f": palette={reply.palette!r}, env={reply.environment[:80]!r}"
             for cid, reply in list(by_id.items())[-3:]
         ]
+        if multi_track_acts and offset in act_by_chapter_idx:
+            first_act = act_by_chapter_idx[offset]
+            continuing = [
+                f"- {cid} (Act {first_act + 1}/{len(act_groups)}): "
+                f"palette={reply.palette!r}, env={reply.environment[:80]!r}"
+                for cid, reply in by_id.items()
+                if act_by_chapter_id.get(cid) == first_act
+            ]
+            if continuing and continuing[0] not in prev_notes:
+                prev_notes = [continuing[0], *prev_notes]
         chapter_lines: list[str] = []
-        for ch in batch:
+        for idx_in_batch, ch in enumerate(batch):
+            global_idx = offset + idx_in_batch
             tags = ", ".join([*ch.genre_tags, *ch.mood_tags]) or "electronic / ambient"
             key_note = f" | key={ch.key}" if ch.key else ""
             cue_summary = format_cues_summary(ch.cues)
@@ -425,10 +535,15 @@ def _request_llm_themes(
             hint = f" | user_theme_hint={ch.theme_prompt!r}" if ch.theme_prompt else ""
             excerpt = _format_lyric_excerpt(ch.lyrics)
             lyric_note = f" | lyrics_excerpt={excerpt!r}" if excerpt else ""
+            act_note = (
+                f" | act=Act {act_by_chapter_idx[global_idx] + 1}/{len(act_groups)}"
+                if global_idx in act_by_chapter_idx
+                else ""
+            )
             chapter_lines.append(
-                f"- id={ch.id} | time={ch.start:.0f}-{ch.end:.0f}s | title={ch.title!r} | "
-                f"bpm={ch.bpm:.0f}{key_note} | energy={ch.energy:.2f} | tags={tags}"
-                f"{cue_note}{hint}{lyric_note}"
+                f"- id={ch.id}{act_note} | time={ch.start:.0f}-{ch.end:.0f}s | "
+                f"title={ch.title!r} | bpm={ch.bpm:.0f}{key_note} | "
+                f"energy={ch.energy:.2f} | tags={tags}{cue_note}{hint}{lyric_note}"
             )
         slot_framings = ", ".join(
             f"clip {i + 1}={_VARIANT_FRAMINGS[i % len(_VARIANT_FRAMINGS)].value}"
@@ -437,16 +552,52 @@ def _request_llm_themes(
         prompt_parts = [
             f"GLOBAL STYLE BRIEF:\n{brief}",
             f"CLIPS PER CHAPTER: {clips_per_segment} ({slot_framings})",
+            f"VISUAL PACING MODE: {visual_pacing}",
         ]
+        if visual_pacing == "living_scene":
+            prompt_parts.append(
+                "PACING DIRECTIVE (LIVING SCENE): Generate 1 seamlessly loopable ambient scene "
+                "per chapter with a strictly locked-off stationary camera (no pan, tilt, dolly, "
+                "or forward camera travel). Use continuous cyclical environmental motion only "
+                "(water ripples, drifting light beams, gentle haze/particles, pulsing practicals) "
+                "so tail-over-head crossfade looping is invisible with zero mid-song cuts."
+            )
+        elif multi_track_acts:
+            prompt_parts.append(
+                f"PACING DIRECTIVE (VISUAL ACTS — {len(act_groups)} ACTS): Clips from all "
+                "chapters sharing the same Act are pooled together into one ~1.5-2 min cycle. "
+                "Give chapters in the same Act one cohesive overarching world, time-of-day, and "
+                "lighting/color family while varying camera angles and scenic sub-locations so "
+                "pooled clips cut together seamlessly; shift the world cleanly between Acts."
+            )
+        elif visual_pacing == "unified_pool":
+            prompt_parts.append(
+                "PACING DIRECTIVE (UNIFIED MIX POOL): Clips from all chapters are shuffled into "
+                "one shared mix-wide visual pool. Keep every chapter visually harmonious under "
+                "one overarching aesthetic and lighting family while varying subjects and angles."
+            )
         if exclusions:
             prompt_parts.append(
                 "GLOBAL EXCLUSIONS (NEVER SHOW):\n" + "\n".join(f"- {item}" for item in exclusions)
             )
         if prev_notes:
-            prompt_parts.append(
-                "PREVIOUS CHAPTER LOOKS (differentiation reference only — NEVER mention these "
-                "prior settings or objects in motion prompts):\n" + "\n".join(prev_notes)
+            prev_header = (
+                "PREVIOUS CHAPTER LOOKS (continue the active Act's world/palette and vary angles; "
+                "shift worlds cleanly between Acts — NEVER mention prior settings or objects in "
+                "motion prompts):"
+                if multi_track_acts
+                else (
+                    "PREVIOUS CHAPTER LOOKS (stay harmonious under the unified aesthetic while "
+                    "varying compositions — NEVER mention prior settings or objects in motion "
+                    "prompts):"
+                    if visual_pacing == "unified_pool"
+                    else (
+                        "PREVIOUS CHAPTER LOOKS (differentiation reference only — NEVER mention "
+                        "these prior settings or objects in motion prompts):"
+                    )
+                )
             )
+            prompt_parts.append(prev_header + "\n" + "\n".join(prev_notes))
         prompt_parts.append("CHAPTERS TO DIRECT:\n" + "\n".join(chapter_lines))
 
         try:
@@ -550,7 +701,18 @@ def build_mix_manifest(
 ) -> Manifest:
     """Create a ``ProjectMode.MIX`` manifest with 1 theme + ``clips_per_segment`` shots/chapter."""
     chapters_in = _ensure_analyzed_chapters(config, analysis)
-    clips_per_seg = config.mix.clips_per_segment
+    visual_pacing = config.mix.visual_pacing
+    clips_per_seg = 1 if visual_pacing == "living_scene" else config.mix.clips_per_segment
+    act_groups = (
+        compute_visual_act_groups(len(chapters_in)) if visual_pacing == "visual_acts" else []
+    )
+    act_by_chapter_idx: dict[int, int] = {}
+    act_member_pos_by_idx: dict[int, int] = {}
+    if visual_pacing == "visual_acts" and 0 < len(act_groups) < len(chapters_in):
+        for act_idx, members in enumerate(act_groups):
+            for member_pos, ch_idx in enumerate(members):
+                act_by_chapter_idx[ch_idx] = act_idx
+                act_member_pos_by_idx[ch_idx] = member_pos
     clean_style = " ".join(style_text.split()) or _DEFAULT_STYLE
     merged_exclusions = normalize_exclusions(
         [
@@ -571,6 +733,8 @@ def build_mix_manifest(
             max(1, config.llm.shots_per_request),
             llm,
             exclusions=merged_exclusions,
+            visual_pacing=visual_pacing,
+            act_groups=act_groups,
         )
     else:
         log.info("LLM disabled: generating deterministic per-chapter themes for mix mode.")
@@ -579,8 +743,16 @@ def build_mix_manifest(
     mix_chapters: list[MixChapter] = []
     shots: list[Shot] = []
 
-    for ch_in in chapters_in:
-        fallback = _fallback_theme(ch_in, clips_per_seg)
+    for ch_pos, ch_in in enumerate(chapters_in):
+        ch_act_idx = act_by_chapter_idx.get(ch_pos)
+        act_member_pos = act_member_pos_by_idx.get(ch_pos, 0)
+        fallback = _fallback_theme(
+            ch_in,
+            clips_per_seg,
+            visual_pacing=visual_pacing,
+            act_index=ch_act_idx,
+            act_member_pos=act_member_pos,
+        )
         item = directed.get(ch_in.id)
 
         environment = (
@@ -598,7 +770,11 @@ def build_mix_manifest(
         first_clip_motion = (
             next((m.strip() for m in item.clip_motion_prompts if m.strip()), "") if item else ""
         )
-        motion_style = _motion_for_energy(ch_in.energy, raw_chapter_motion or first_clip_motion)
+        motion_style = _motion_for_energy(
+            ch_in.energy,
+            raw_chapter_motion or first_clip_motion,
+            visual_pacing=visual_pacing,
+        )
 
         # User-provided clip_prompts win first, then LLM variants, then deterministic angles.
         raw_variants: list[str] = list(ch_in.clip_prompts[:clips_per_seg])
@@ -631,34 +807,46 @@ def build_mix_manifest(
             shot_id = f"{ch_in.id}_c{v_idx + 1:02d}"
             chapter_shot_ids.append(shot_id)
             sample_end = round(min(analysis.duration, sample_start + clip_dur), 3)
-            framing = _VARIANT_FRAMINGS[v_idx % len(_VARIANT_FRAMINGS)]
+            framing_idx = (
+                act_member_pos * clips_per_seg + v_idx if ch_act_idx is not None else v_idx
+            )
+            framing = _VARIANT_FRAMINGS[framing_idx % len(_VARIANT_FRAMINGS)]
 
             raw_clip_motion = (
                 item.clip_motion_prompts[v_idx].strip()
                 if item and v_idx < len(item.clip_motion_prompts)
                 else ""
             )
-            if raw_clip_motion:
-                norm_motion = _normalize_clip_motion(raw_clip_motion)
-                clip_motion = (
-                    _clip_motion_for_slot(v_idx, ch_in.energy, norm_motion)
-                    if norm_motion.casefold() in used_clip_motions
-                    else norm_motion
+            if visual_pacing == "living_scene":
+                clip_motion = _motion_for_energy(
+                    ch_in.energy,
+                    raw_clip_motion or raw_chapter_motion,
+                    visual_pacing="living_scene",
                 )
+                camera_move = CameraMove.STATIC
             else:
-                clip_motion = _clip_motion_for_slot(v_idx, ch_in.energy, raw_chapter_motion)
+                if raw_clip_motion:
+                    norm_motion = _normalize_clip_motion(raw_clip_motion)
+                    clip_motion = (
+                        _clip_motion_for_slot(framing_idx, ch_in.energy, norm_motion)
+                        if norm_motion.casefold() in used_clip_motions
+                        else norm_motion
+                    )
+                else:
+                    clip_motion = _clip_motion_for_slot(
+                        framing_idx, ch_in.energy, raw_chapter_motion
+                    )
+                llm_move = (
+                    item.clip_camera_moves[v_idx]
+                    if item and v_idx < len(item.clip_camera_moves)
+                    else None
+                )
+                camera_move = (
+                    llm_move
+                    if llm_move is not None
+                    else _default_camera_move_for_slot(framing_idx, framing, ch_in.energy)
+                )
             used_clip_motions.add(clip_motion.casefold())
-
-            llm_move = (
-                item.clip_camera_moves[v_idx]
-                if item and v_idx < len(item.clip_camera_moves)
-                else None
-            )
-            camera_move = (
-                llm_move
-                if llm_move is not None
-                else _default_camera_move_for_slot(v_idx, framing, ch_in.energy)
-            )
 
             shots.append(
                 Shot(
