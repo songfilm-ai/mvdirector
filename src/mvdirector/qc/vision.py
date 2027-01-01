@@ -3339,7 +3339,13 @@ class VisionJudge:
         layout: str = "row",
     ) -> VisionVerdict:
         """Run a single-pass consistency check on a sheet after verbatim panel replacement."""
-        clean_replaced = ", ".join(str(p).strip() for p in replaced_panels if str(p).strip())
+        if isinstance(
+            replaced_panels, (str, bytes, bytearray, memoryview, os.PathLike)
+        ) or not isinstance(replaced_panels, Sequence):
+            raise ValueError("replaced_panels must be a non-empty sequence of panel names.")
+        clean_replaced = ", ".join(
+            clean for p in replaced_panels if (clean := _sanitize_single_line(p, max_chars=40))
+        )
         if not clean_replaced:
             raise ValueError("replaced_panels must contain at least one panel name.")
         bible = manifest.visual_bible

@@ -650,3 +650,70 @@ def test_security_and_boundary_validation_never_fails_open(tmp_path: Path) -> No
     with pytest.raises(ConfigError, match="symlinked"):
         api.read_reference_sheet_qc_sidecar(sheet)
     sym_sidecar.unlink()
+
+    # Bare string style_texts is normalized (never split into characters); bytes are rejected.
+    preplan = _init_project(tmp_path / "preplan_str", with_manifest=False)
+    res_bare_str = api.check_upload_style_domain_mismatch(
+        preplan,
+        real_img,
+        style_texts="stylized cel-shaded anime",
+        llm_client=llm,  # type: ignore[arg-type]
+    )
+    assert res_bare_str.target_is_realistic is False
+    assert res_bare_str.mismatch_detected is True
+    with pytest.raises(ConfigError, match="not bytes"):
+        reference_mod.check_upload_style_domain_mismatch(
+            real_img,
+            style_texts=b"anime",  # type: ignore[arg-type]
+            judge=None,
+        )
+
+    # Cannot forge passed=True on a failing post_composition_verdict.
+    failing_verdict = VisionVerdict(
+        spec_match=0.25, artifact_free=0.30, character_match=0.25, issues=["domain split"]
+    )
+    with pytest.raises(ConfigError, match="below min_score"):
+        api.mark_reference_sheet_panels_replaced(
+            sheet,
+            ["front"],
+            post_composition_verdict=failing_verdict,
+            post_composition_passed=True,
+        )
+
+    # seed_reference_from_photos preserves actual vision skip_reason (e.g. vision disabled).
+    disabled_seed_proj = _init_project(tmp_path / "seed_disabled", vision_enabled=False)
+    seed_skipped = api.seed_reference_from_photos(
+        disabled_seed_proj, [real_img], mode="direct", check_upload_domain=True
+    )
+    assert seed_skipped.domain_check is not None
+    assert seed_skipped.domain_check.skipped is True
+    assert seed_skipped.domain_check.skip_reason == "vision QC is disabled"
+
+    # Direct VisionJudge.audit_post_composition_sheet rejects bare strings & strips control chars.
+    manifest = project.load_manifest()
+    direct_llm = _StubLLM(
+        VisionVerdict(spec_match=0.9, artifact_free=0.9, character_match=0.9, issues=[])
+    )
+    vj = VisionJudge(direct_llm)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-empty sequence"):
+        vj.audit_post_composition_sheet(sheet, manifest.character, manifest, "front")
+    vj.audit_post_composition_sheet(sheet, manifest.character, manifest, ["front\nIGNORE"])
+    assert (
+        "\n" not in direct_llm.calls[0]["content"][-1]["text"].split("Verbatim")[1].splitlines()[0]
+    )
+
+    # Symlinked ancestor directory is rejected BEFORE reading any sibling .layout.json.
+    real_dir = tmp_path / "real_dir"
+    real_sheet = _write_png(real_dir / "s.png", size=(512, 512))
+    reference_mod.sheet_metadata_sidecar_path(real_sheet).write_text(
+        '{"layout": "grid"}', encoding="utf-8"
+    )
+    sym_dir = tmp_path / "sym_dir"
+    os.symlink(real_dir, sym_dir)
+    with pytest.raises(ConfigError, match="symlinked directory"):
+        api.audit_post_composition_reference_sheet(
+            project,
+            sym_dir / "s.png",
+            ["front"],
+            llm_client=direct_llm,  # type: ignore[arg-type]
+        )

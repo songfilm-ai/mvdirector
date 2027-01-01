@@ -1908,13 +1908,18 @@ def _resolve_target_is_realistic(
     style_texts: Sequence[str | None] | None = None,
     is_realistic_style: bool | None = None,
 ) -> bool:
+    if isinstance(style_texts, (bytes, bytearray, memoryview)):
+        raise ConfigError("style_texts must be a sequence of strings, not bytes.")
+    normalized_texts: Sequence[str | None] = (
+        (style_texts,) if isinstance(style_texts, str) else (style_texts or ())
+    )
     if is_realistic_style is not None:
         return bool(is_realistic_style)
     if manifest is not None:
         if manifest.visual_bible.is_realistic_style is not None:
             return bool(manifest.visual_bible.is_realistic_style)
-        return is_realistic_visual_style(manifest.visual_bible.style, *(style_texts or ()))
-    return is_realistic_visual_style(*(style_texts or ()))
+        return is_realistic_visual_style(manifest.visual_bible.style, *normalized_texts)
+    return is_realistic_visual_style(*normalized_texts)
 
 
 def _reference_verdict_avg_score(verdict: VisionVerdict) -> float:
@@ -2150,14 +2155,20 @@ def mark_reference_sheet_panels_replaced(
         }
     else:
         v = post_composition_verdict
-        computed_passed = (
-            (
-                v.spec_match >= threshold
-                and v.artifact_free >= threshold
-                and (v.character_match is None or v.character_match >= threshold)
+        verdict_passed = (
+            v.spec_match >= threshold
+            and v.artifact_free >= threshold
+            and (v.character_match is None or v.character_match >= threshold)
+        )
+        if post_composition_passed is True and not verdict_passed:
+            raise ConfigError(
+                "Cannot mark post-composition audit as passed when verdict scores are below "
+                "min_score."
             )
+        computed_passed = (
+            verdict_passed
             if post_composition_passed is None
-            else bool(post_composition_passed)
+            else (verdict_passed and bool(post_composition_passed))
         )
         status = post_composition_status or ("passed" if computed_passed else "warning")
         if status == "passed" and not computed_passed:
@@ -2352,6 +2363,7 @@ def seed_from_photos(
     templates: dict[str, WorkflowTemplate] | None = None,
     check_upload_domain: bool = False,
     vision_judge: VisionJudge | None = None,
+    vision_skip_reason: str | None = None,
     cancel_event: threading.Event | None = None,
     budget: RunBudget | None = None,
 ) -> SeedReferenceResult:
@@ -2380,6 +2392,7 @@ def seed_from_photos(
             list(photos)[:MAX_AUDIT_SOURCE_PHOTOS],
             manifest=manifest,
             judge=vision_judge,
+            skip_reason=vision_skip_reason,
         )
         if domain_check.mismatch_detected and domain_check.warning:
             log.warning("Seeded reference %s: %s", prefix, domain_check.warning)

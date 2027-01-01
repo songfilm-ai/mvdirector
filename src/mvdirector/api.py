@@ -1605,12 +1605,14 @@ def audit_post_composition_reference_sheet(
     """Run a single-pass, non-retrying consistency check after verbatim panel replacement."""
     project = open_project(project_dir)
     manifest = project.load_manifest()
-    sheet_layout = (
-        reference_mod.recorded_sheet_layout(Path(image)) or project.config.reference.layout
-    )
+    target = Path(image)
+    reference_mod.reject_symlink_ancestors(target, "reference sheet")
+    if target.is_symlink():
+        raise ConfigError(f"Refusing to audit symlinked reference sheet: {target}")
+    sheet_layout = reference_mod.recorded_sheet_layout(target) or project.config.reference.layout
     with _optional_qc_judge(project, llm_client) as (judge, skip_reason):
         return reference_mod.audit_post_composition_reference_sheet(
-            image,
+            target,
             manifest,
             replaced_panels,
             judge=judge,
@@ -1663,7 +1665,7 @@ def seed_reference_from_photos(
         else nullcontext((None, None))
     )
     if mode == "direct":
-        with judge_ctx as (judge, _), project.edit_manifest() as manifest:
+        with judge_ctx as (judge, skip_reason), project.edit_manifest() as manifest:
             return reference_mod.seed_from_photos(
                 project,
                 manifest,
@@ -1678,6 +1680,7 @@ def seed_reference_from_photos(
                 lock=lock,
                 check_upload_domain=check_upload_domain,
                 vision_judge=judge,
+                vision_skip_reason=skip_reason,
             )
 
     manifest = project.load_manifest()
@@ -1690,7 +1693,11 @@ def seed_reference_from_photos(
     budget = _build_run_budget(
         project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
     )
-    with judge_ctx as (judge, _), project.run_lock(), _lease(project, comfy_provider) as comfy:
+    with (
+        judge_ctx as (judge, skip_reason),
+        project.run_lock(),
+        _lease(project, comfy_provider) as comfy,
+    ):
         manifest = project.load_manifest()
         result = reference_mod.seed_from_photos(
             project,
@@ -1708,6 +1715,7 @@ def seed_reference_from_photos(
             templates=templates,
             check_upload_domain=check_upload_domain,
             vision_judge=judge,
+            vision_skip_reason=skip_reason,
             cancel_event=cancel_event,
             budget=budget,
         )
