@@ -3174,7 +3174,11 @@ def plate_prompt(manifest: Manifest, set_name: str) -> str:
     )
     lighting = _plate_lighting_for(manifest, set_name).strip().rstrip(".")
     style_text = filter_style_particulates(bible.style, f"{set_name} {desc}").strip().rstrip(".")
-    palette = bible.palette.strip().rstrip(".")
+    # Mix sets are named after their chapter: prefer that chapter's own palette over the
+    # mix-wide VisualBible summary so one chapter's plate never inherits other chapters' colors.
+    chapter = manifest.find_chapter(set_name)
+    palette = chapter.palette if chapter is not None and chapter.palette.strip() else bible.palette
+    palette = palette.strip().rstrip(".")
     has_vehicle = set_mentions_vehicle(
         set_name,
         desc,

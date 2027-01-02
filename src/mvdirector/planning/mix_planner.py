@@ -497,11 +497,21 @@ def _request_llm_themes(
     multi_track_acts = visual_pacing == "visual_acts" and 0 < len(act_groups) < len(chapters)
     act_by_chapter_idx: dict[int, int] = {}
     act_by_chapter_id: dict[str, int] = {}
+    act_member_pos_by_idx: dict[int, int] = {}
     if multi_track_acts:
         for act_idx, members in enumerate(act_groups):
-            for ch_idx in members:
+            for member_pos, ch_idx in enumerate(members):
                 act_by_chapter_idx[ch_idx] = act_idx
                 act_by_chapter_id[chapters[ch_idx].id] = act_idx
+                act_member_pos_by_idx[ch_idx] = member_pos
+
+    def _slot_framings(framing_offset: int) -> str:
+        return ", ".join(
+            f"clip {i + 1}={_VARIANT_FRAMINGS[(framing_offset + i) % len(_VARIANT_FRAMINGS)].value}"
+            for i in range(clips_per_segment)
+        )
+
+    slot_framings = _slot_framings(0)
 
     for offset in range(0, len(chapters), batch_size):
         batch = chapters[offset : offset + batch_size]
@@ -540,18 +550,23 @@ def _request_llm_themes(
                 if global_idx in act_by_chapter_idx
                 else ""
             )
+            # Act members after the first shift their framing cycle (build_mix_manifest uses
+            # act_member_pos * clips_per_segment + v_idx), so tell the LLM the real slot framings.
+            ch_framings = _slot_framings(
+                act_member_pos_by_idx.get(global_idx, 0) * clips_per_segment
+            )
+            framing_note = (
+                f" | clip_framings=({ch_framings})" if ch_framings != slot_framings else ""
+            )
             chapter_lines.append(
                 f"- id={ch.id}{act_note} | time={ch.start:.0f}-{ch.end:.0f}s | "
                 f"title={ch.title!r} | bpm={ch.bpm:.0f}{key_note} | "
-                f"energy={ch.energy:.2f} | tags={tags}{cue_note}{hint}{lyric_note}"
+                f"energy={ch.energy:.2f} | tags={tags}{cue_note}{hint}{lyric_note}{framing_note}"
             )
-        slot_framings = ", ".join(
-            f"clip {i + 1}={_VARIANT_FRAMINGS[i % len(_VARIANT_FRAMINGS)].value}"
-            for i in range(clips_per_segment)
-        )
         prompt_parts = [
             f"GLOBAL STYLE BRIEF:\n{brief}",
-            f"CLIPS PER CHAPTER: {clips_per_segment} ({slot_framings})",
+            f"CLIPS PER CHAPTER: {clips_per_segment} ({slot_framings}; a chapter's "
+            "clip_framings overrides these slot framings)",
             f"VISUAL PACING MODE: {visual_pacing}",
         ]
         if visual_pacing == "living_scene":

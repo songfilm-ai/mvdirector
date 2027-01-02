@@ -425,3 +425,94 @@ def test_sf171_features_work_cleanly_across_all_visual_pacing_modes() -> None:
             moves = [s.spec.camera_move for s in ch_shots if s.spec is not None]
             assert len(set(moves)) >= 2
         assert lint_manifest_prompts(manifest, include_bible=True).issues == []
+
+
+class _EchoMixLLM:
+    """Replies with one empty-bodied chapter per requested id and records each user prompt."""
+
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    def complete_json(self, *, system: str, content, schema):  # noqa: ANN001
+        text = "\n\n".join(
+            block["text"] if isinstance(block, dict) and "text" in block else str(block)
+            for block in content
+        )
+        self.prompts.append(text)
+        ids = [
+            line.split("id=", 1)[1].split(" ", 1)[0]
+            for line in text.split("CHAPTERS TO DIRECT:\n", 1)[1].splitlines()
+        ]
+        return schema.model_validate(
+            {
+                "chapters": [
+                    {
+                        "id": cid,
+                        "environment": f"Quiet glass atrium {cid}",
+                        "palette": f"pale teal {cid}",
+                        "lighting": f"soft overcast glow {cid}",
+                        "motion_style": "",
+                    }
+                    for cid in ids
+                ]
+            }
+        )
+
+
+def test_visual_acts_prompt_reports_shifted_clip_framings_for_later_act_members() -> None:
+    """Act members after the first use a shifted framing cycle; the LLM must be told so."""
+    chapters = [
+        AnalyzedChapter(
+            id=f"ch{i + 1:02d}",
+            index=i,
+            start=i * 20.0,
+            end=(i + 1) * 20.0,
+            title=f"Track {i + 1}",
+            bpm=120.0,
+            energy=0.5,
+        )
+        for i in range(8)
+    ]
+    cfg = _make_config(clips_per_segment=2, shots_per_request=8)
+    cfg.mix.visual_pacing = "visual_acts"
+    llm = _EchoMixLLM()
+    manifest = build_mix_manifest(cfg, _make_analysis(chapters), "Ambient", llm)  # type: ignore[arg-type]
+
+    lines = {
+        line.split("id=", 1)[1].split(" ", 1)[0]: line
+        for line in llm.prompts[0].splitlines()
+        if line.startswith("- id=")
+    }
+    for ch in manifest.chapters:
+        shot_framings = [s.framing.value for s in manifest.shots if s.chapter_id == ch.id]
+        expected = ", ".join(f"clip {i + 1}={f}" for i, f in enumerate(shot_framings))
+        if shot_framings == ["wide", "medium"]:
+            assert "clip_framings=" not in lines[ch.id]
+        else:
+            assert f"clip_framings=({expected})" in lines[ch.id]
+    # The second member of Act 1 is planned medium_close/wide, never the default wide/medium.
+    assert "clip_framings=(clip 1=medium_close, clip 2=wide)" in lines["ch02"]
+
+
+def test_mix_plate_prompt_uses_own_chapter_palette_not_mix_wide_summary() -> None:
+    chapters = [
+        AnalyzedChapter(
+            id=f"ch{i + 1:02d}",
+            index=i,
+            start=i * 20.0,
+            end=(i + 1) * 20.0,
+            title=f"Track {i + 1}",
+            bpm=120.0,
+            energy=0.5,
+        )
+        for i in range(4)
+    ]
+    manifest = build_mix_manifest(_make_config(), _make_analysis(chapters), "Ambient", None)
+    palettes = {ch.id: ch.palette for ch in manifest.chapters}
+    assert len(set(palettes.values())) > 1
+    for ch_id, own in palettes.items():
+        plate = prompts.plate_prompt(manifest, ch_id)
+        assert own.rstrip(".") in plate
+        for other_id, other in palettes.items():
+            if other != own:
+                assert other.rstrip(".") not in plate, (ch_id, other_id)
