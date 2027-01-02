@@ -669,3 +669,325 @@ def test_render_mix_chapter_segment_without_spectrum_hud_does_not_require_mix_au
     assert seg_path.is_file() and stamp_path.is_file()
     info = media.probe(seg_path)
     assert info.width == 320 and info.height == 180 and not info.has_audio
+
+
+def _setup_multi_chapter_mix(
+    tmp_path: Path,
+    *,
+    num_chapters: int,
+    clips_per_segment: int = 2,
+    chapter_seconds: float = 3.0,
+    visual_pacing: str = "visual_acts",
+) -> Project:
+    root = tmp_path / f"mix_{visual_pacing}_{num_chapters}"
+    (root / "inputs").mkdir(parents=True)
+    total_sec = num_chapters * chapter_seconds
+    sf.write(root / "inputs" / "mix.wav", click_track(seconds=total_sec, bpm=120.0), SR)
+    tracks = []
+    for i in range(num_chapters):
+        start_s = int(i * chapter_seconds)
+        tracks.append(
+            {
+                "start": f"{start_s // 60:02d}:{start_s % 60:02d}",
+                "title": f"Section {i + 1:02d}",
+                "bpm": 120.0 + (i % 3) * 4.0,
+            }
+        )
+    (root / "inputs" / "tracklist.json").write_text(
+        json.dumps({"title": "Multi-Act Set", "tracks": tracks}),
+        encoding="utf-8",
+    )
+    write_workflows(root / "workflows", {"t2i": ".png", "i2v": ".mp4"})
+
+    cfg = ProjectConfig(title="Multi-Act Set", mode=ProjectMode.MIX)
+    cfg.inputs.tracklist = "inputs/tracklist.json"
+    cfg.llm.enabled = False
+    cfg.review.mode = ReviewMode.STRICT
+    cfg.video.width = 320
+    cfg.video.height = 180
+    cfg.video.fps = 12
+    cfg.mix.visual_source = "clips"
+    cfg.mix.visual_pacing = visual_pacing  # type: ignore[assignment]
+    cfg.mix.clips_per_segment = clips_per_segment
+    cfg.mix.clip_seconds = 4.0
+    cfg.mix.xfade_seconds = 0.5
+    cfg.mix.chapter_fade_seconds = 0.0
+    cfg.mix.beat_pulse = 0.0
+    cfg.mix.hud.enabled = False
+    cfg.comfy.workflows = {"t2i": "t2i.bindings.json", "i2v": "i2v.bindings.json"}
+    (root / "project.yaml").write_text(yaml.safe_dump(cfg.model_dump(mode="json")))
+    return Project.open(root)
+
+
+@needs_ffmpeg
+def test_mix_assemble_visual_acts_pools_act_clips_and_switches_modes_without_regen(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Visual Acts pools clips within each Act, and switching pacing modes re-assembles cleanly."""
+    project = _setup_multi_chapter_mix(
+        tmp_path,
+        num_chapters=6,
+        clips_per_segment=2,
+        chapter_seconds=3.0,
+        visual_pacing="visual_acts",
+    )
+    api.analyze(project)
+    _, manifest = api.plan(project)
+    for shot in manifest.shots:
+        _mark_passed(project, shot, AssetKind.STILL, sample_png)
+        _mark_passed(project, shot, AssetKind.VIDEO, sample_mp4)
+    project.save_manifest(manifest)
+
+    # 6 chapters -> 2 acts: Act 1 = ch01..ch03 (6 clips), Act 2 = ch04..ch06 (6 clips).
+    plans_acts = mix_assemble.plan_mix_chapters(project, manifest, draft=True)
+    assert len(plans_acts) == 6
+    act1_expected = {"ch01_c01", "ch01_c02", "ch02_c01", "ch02_c02", "ch03_c01", "ch03_c02"}
+    act2_expected = {"ch04_c01", "ch04_c02", "ch05_c01", "ch05_c02", "ch06_c01", "ch06_c02"}
+    for idx, plan in enumerate(plans_acts):
+        ids = [src.shot_id for src in plan.sources]
+        assert ids[0] == f"ch{idx + 1:02d}_c01"  # Own lead clip anchored first
+        assert set(ids) == (act1_expected if idx < 3 else act2_expected)
+        assert len(ids) == 6
+    # Order is deterministic across calls and varies across chapters within the same Act.
+    plans_acts_repeat = mix_assemble.plan_mix_chapters(project, manifest, draft=True)
+    assert [tuple(s.shot_id for s in p.sources) for p in plans_acts] == [
+        tuple(s.shot_id for s in p.sources) for p in plans_acts_repeat
+    ]
+    assert [s.shot_id for s in plans_acts[0].sources] != [s.shot_id for s in plans_acts[1].sources]
+
+    out_acts = api.assemble(project, draft=True)
+    info = media.probe(out_acts)
+    assert info.width == 160 and info.height == 90 and info.has_audio
+    assert abs(info.duration - 18.0) < 0.35
+    assert mix_assemble.cached_segment_count(project, manifest, draft=True) == 6
+
+    # Switch visual_pacing -> per_track on the exact same clips: cache invalidates cleanly!
+    project.config.mix.visual_pacing = "per_track"
+    assert mix_assemble.cached_segment_count(project, manifest, draft=True) == 0
+    plans_track = mix_assemble.plan_mix_chapters(project, manifest, draft=True)
+    for idx, plan in enumerate(plans_track):
+        assert [s.shot_id for s in plan.sources] == [f"ch{idx + 1:02d}_c01", f"ch{idx + 1:02d}_c02"]
+
+    # Switch visual_pacing -> living_scene: uses 1 clip/chapter + smoothstep circular blend, and
+    # an unfinished secondary shot (ch01_c02) must NOT block assembly!
+    project.config.mix.visual_pacing = "living_scene"
+    project.config.mix.loop_blend = "xfade"
+    manifest.shot("ch01_c02").video.status = AssetStatus.PENDING
+    project.save_manifest(manifest)
+
+    plans_living = mix_assemble.plan_mix_chapters(project, manifest, draft=True)
+    for idx, plan in enumerate(plans_living):
+        assert [s.shot_id for s in plan.sources] == [f"ch{idx + 1:02d}_c01"]
+        assert plan.stamp["loop_blend"] == "smoothstep"
+
+    ffmpeg_cmds: list[list[str]] = []
+    orig_run = media.run
+
+    def _spy(cmd: list[str], *args: object, **kwargs: object) -> object:
+        ffmpeg_cmds.append(list(cmd))
+        return orig_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(media, "run", _spy)
+    out_living = api.assemble(project, draft=True)
+    monkeypatch.undo()
+
+    loop_fgs = [
+        cmd[cmd.index("-filter_complex") + 1]
+        for cmd in ffmpeg_cmds
+        if "-filter_complex" in cmd and "[vloop]" in cmd[cmd.index("-filter_complex") + 1]
+    ]
+    assert len(loop_fgs) == 6
+    assert all("3*P*P-2*P*P*P" in fg for fg in loop_fgs)
+    info_living = media.probe(out_living)
+    assert info_living.has_audio and abs(info_living.duration - 18.0) < 0.35
+
+
+@needs_ffmpeg
+def test_mix_assemble_unified_pool_caps_at_15_applies_cooldown_and_renders_15_clip_loop(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """Unified pool caps each chapter loop at 15 clips with cooldown and renders cleanly."""
+    project = _setup_multi_chapter_mix(
+        tmp_path,
+        num_chapters=10,
+        clips_per_segment=3,
+        chapter_seconds=3.0,
+        visual_pacing="unified_pool",
+    )
+    api.analyze(project)
+    _, manifest = api.plan(project)
+    for shot in manifest.shots:
+        _mark_passed(project, shot, AssetKind.STILL, sample_png)
+        _mark_passed(project, shot, AssetKind.VIDEO, sample_mp4)
+    project.save_manifest(manifest)
+
+    plans = mix_assemble.plan_mix_chapters(project, manifest, draft=True)
+    assert len(plans) == 10
+    for idx, plan in enumerate(plans):
+        ids = [s.shot_id for s in plan.sources]
+        assert len(ids) == 15
+        assert len(set(ids)) == 15
+        assert ids[0] == f"ch{idx + 1:02d}_c01"
+        if idx > 0:
+            prev_ids = {s.shot_id for s in plans[idx - 1].sources}
+            # Non-anchor slots are completely disjoint from the previous chapter (30 clips exist).
+            non_anchor_overlap = set(ids[1:]) & prev_ids
+            assert len(non_anchor_overlap) == 0
+
+    # Render a full 15-clip pooled chapter segment through real FFmpeg to verify 15-stage xfade.
+    seg_path, stamp_path, rendered = mix_assemble.render_mix_chapter_segment(
+        project, manifest, "ch01", draft=True
+    )
+    assert rendered is True and seg_path.is_file() and stamp_path.is_file()
+    info = media.probe(seg_path)
+    assert info.width == 160 and info.height == 90
+    assert abs(info.duration - 3.0) < 0.25
+
+
+def test_mix_assemble_remote_worker_partial_workspace_matches_host_order_and_stamp(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """A worker staging only plan.source_rels produces the exact same clip order and stamp."""
+    import shutil
+
+    for pacing, num_chapters, clips_per_seg, target_ch in (
+        ("unified_pool", 17, 3, "ch09"),
+        ("visual_acts", 10, 4, "ch03"),
+    ):
+        host_proj = _setup_multi_chapter_mix(
+            tmp_path / f"host_{pacing}",
+            num_chapters=num_chapters,
+            clips_per_segment=clips_per_seg,
+            chapter_seconds=2.0,
+            visual_pacing=pacing,
+        )
+        api.analyze(host_proj)
+        _, manifest = api.plan(host_proj)
+        for shot in manifest.shots:
+            _mark_passed(host_proj, shot, AssetKind.STILL, sample_png)
+            _mark_passed(host_proj, shot, AssetKind.VIDEO, sample_mp4)
+        host_proj.save_manifest(manifest)
+
+        host_plans = mix_assemble.plan_mix_chapters(host_proj, manifest, draft=True)
+        host_plan = next(p for p in host_plans if p.chapter_id == target_ch)
+        assert len(host_plan.sources) == 15
+
+        # Stage an isolated remote worker directory with ONLY project.yaml, manifest.json, and
+        # the target chapter's plan.source_rels (simulating RunPod/remote CPU worker offload).
+        worker_root = tmp_path / f"worker_{pacing}"
+        worker_root.mkdir(parents=True)
+        shutil.copy2(host_proj.path("project.yaml"), worker_root / "project.yaml")
+        shutil.copy2(host_proj.path("manifest.json"), worker_root / "manifest.json")
+        for rel in host_plan.source_rels:
+            dst = worker_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(host_proj.path(rel), dst)
+
+        worker_proj = Project.open(worker_root)
+        worker_manifest = worker_proj.load_manifest()
+        worker_plans = mix_assemble.plan_mix_chapters(worker_proj, worker_manifest, draft=True)
+        worker_plan = next(p for p in worker_plans if p.chapter_id == target_ch)
+
+        assert [s.shot_id for s in worker_plan.sources] == [s.shot_id for s in host_plan.sources]
+        assert worker_plan.source_rels == host_plan.source_rels
+        assert worker_plan.stamp == host_plan.stamp
+
+
+def test_mix_assemble_living_scene_secondary_isolation_empty_shots_and_mid_pool_cooldown(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """Verify living_scene isolates lead shots and mid-size unified pools prioritize fresh clips."""
+    # 1. living_scene secondary-shot isolation + empty shot_ids safety
+    proj_ls = _setup_multi_chapter_mix(
+        tmp_path / "ls",
+        num_chapters=3,
+        clips_per_segment=2,
+        chapter_seconds=2.0,
+        visual_pacing="per_track",
+    )
+    api.analyze(proj_ls)
+    _, manifest_ls = api.plan(proj_ls)
+    # Only populate ch01_c02 (unverified secondary) and ch02_c01 (lead); make ch03 have no shots.
+    _mark_passed(proj_ls, manifest_ls.shot("ch01_c02"), AssetKind.VIDEO, sample_mp4)
+    _mark_passed(proj_ls, manifest_ls.shot("ch02_c01"), AssetKind.VIDEO, sample_mp4)
+    manifest_ls.chapters[2].shot_ids = []
+    # Also make ch02 reference a missing secondary shot ID — living_scene must ignore it!
+    manifest_ls.chapters[1].shot_ids.append("nonexistent_secondary")
+    proj_ls.config.mix.visual_pacing = "living_scene"
+    proj_ls.save_manifest(manifest_ls)
+
+    plans_ls = mix_assemble.plan_mix_chapters(proj_ls, manifest_ls, force=True, draft=True)
+    by_id = {p.chapter_id: p for p in plans_ls}
+    assert by_id["ch01"].sources == ()  # Missing lead shot must NOT substitute ch01_c02!
+    assert [s.shot_id for s in by_id["ch02"].sources] == ["ch02_c01"]
+    assert by_id["ch03"].sources == ()  # Empty shot_ids handled safely without IndexError
+
+    # 2. Small (4 clips) and mid-range (18 clips) unified_pool cooldown behavior
+    proj_small = _setup_multi_chapter_mix(
+        tmp_path / "small",
+        num_chapters=2,
+        clips_per_segment=2,
+        chapter_seconds=2.0,
+        visual_pacing="unified_pool",
+    )
+    api.analyze(proj_small)
+    _, m_small = api.plan(proj_small)
+    for shot in m_small.shots:
+        _mark_passed(proj_small, shot, AssetKind.VIDEO, sample_mp4)
+    proj_small.save_manifest(m_small)
+    plans_small = mix_assemble.plan_mix_chapters(proj_small, m_small, draft=True)
+    assert all(len(p.sources) == 4 for p in plans_small)
+
+    proj_mid = _setup_multi_chapter_mix(
+        tmp_path / "mid",
+        num_chapters=6,
+        clips_per_segment=3,
+        chapter_seconds=2.0,
+        visual_pacing="unified_pool",
+    )
+    api.analyze(proj_mid)
+    _, m_mid = api.plan(proj_mid)
+    for shot in m_mid.shots:
+        _mark_passed(proj_mid, shot, AssetKind.VIDEO, sample_mp4)
+    proj_mid.save_manifest(m_mid)
+    plans_mid = mix_assemble.plan_mix_chapters(proj_mid, m_mid, draft=True)
+    ch1_ids = {s.shot_id for s in plans_mid[0].sources}
+    ch2_list = [s.shot_id for s in plans_mid[1].sources]
+    assert len(ch2_list) == 15
+    # With 18 total clips, all 3 clips absent from ch1 appear in ch2 (prioritized ahead of cooled).
+    fresh_expected = {s.id for s in m_mid.shots} - ch1_ids
+    assert len(fresh_expected) == 3
+    assert fresh_expected.issubset(set(ch2_list))
+
+
+def test_legacy_project_yaml_without_visual_pacing_preserves_per_track_assembly(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """A pre-SF-178 project.yaml omitting visual_pacing re-opens and assembles as per_track."""
+    project = _setup_multi_chapter_mix(
+        tmp_path,
+        num_chapters=6,
+        clips_per_segment=2,
+        chapter_seconds=2.0,
+        visual_pacing="per_track",
+    )
+    api.analyze(project)
+    _, manifest = api.plan(project)
+    for shot in manifest.shots:
+        _mark_passed(project, shot, AssetKind.STILL, sample_png)
+        _mark_passed(project, shot, AssetKind.VIDEO, sample_mp4)
+    project.save_manifest(manifest)
+
+    # Strip visual_pacing from project.yaml to simulate a pre-SF-178 project on disk.
+    raw_cfg = yaml.safe_load(project.path("project.yaml").read_text(encoding="utf-8"))
+    raw_cfg["mix"].pop("visual_pacing", None)
+    project.path("project.yaml").write_text(yaml.safe_dump(raw_cfg), encoding="utf-8")
+
+    reopened = Project.open(project.root)
+    assert reopened.config.mix.visual_pacing == "per_track"
+    plans = mix_assemble.plan_mix_chapters(reopened, reopened.load_manifest(), draft=True)
+    for idx, plan in enumerate(plans):
+        assert [s.shot_id for s in plan.sources] == [
+            f"ch{idx + 1:02d}_c01",
+            f"ch{idx + 1:02d}_c02",
+        ]

@@ -265,10 +265,11 @@ delivery), a visual style summary, and character/setting notes in English matchi
 Return strictly valid JSON matching the requested schema."""
 
 MIX_THEMES_SYSTEM = """You are a creative director planning cohesive visual chapter themes for a
-multi-track continuous music mix. Assign each chapter a distinct palette (color words, never hex),
-lighting atmosphere, setting, and transition feel that flows naturally from the preceding chapter
-while fitting the chapter's musical genre and tempo. Keep environments clean and avoid signage
-or readable text overlays.
+multi-track continuous music mix. Follow the prompt's VISUAL PACING MODE directive: keep chapters
+within the same visual act (or unified pool) cohesive in world, palette (color words, never hex),
+and lighting while varying compositions and vantage points, and shift worlds cleanly between acts
+or isolated chapters so transitions flow naturally with each track's musical genre and tempo. Keep
+environments clean and avoid signage or readable text overlays.
 Return strictly valid JSON matching the requested schema."""
 
 INFER_FROM_LYRICS_SYSTEM = """You are a music video producer inferring clean structured project
