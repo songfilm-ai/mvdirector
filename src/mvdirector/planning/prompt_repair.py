@@ -121,22 +121,11 @@ _SPACE_PUNCT_RE = re.compile(r"\s+([,.;!?])")
 _MULTI_PUNCT_RE = re.compile(r"([,;!?])\s*[,;!?]+|(?<!\.)\.\.(?!\.)")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
-# Syntactic helper tuples for span-aware framing-trespass stripping (no domain word lists).
-_FRAMING_HEAD_NOUNS_STRICT: tuple[str, ...] = ("shot", "framing")
-_FRAMING_HEAD_NOUNS_CONTEXTUAL: tuple[str, ...] = ("view", "frame", "portrait", "crop")
+# Minimal helper tuples for span-aware framing-trespass stripping (head nouns, articles,
+# passive framing introducers).
+_FRAMING_HEAD_NOUNS: tuple[str, ...] = ("shot", "framing")
 _FRAMING_ARTICLES: tuple[str, ...] = ("a", "an", "the")
-_FRAMING_POSSESSIVES: tuple[str, ...] = ("his", "her", "their", "my", "our", "your")
-_FRAMING_INTRO_PARTICIPLES: tuple[str, ...] = ("framed", "captured", "composed")
-_FRAMING_CONJUNCTIONS: tuple[str, ...] = (
-    "and",
-    "or",
-    "but",
-    "while",
-    "as",
-    "when",
-    "where",
-    "then",
-)
+_FRAMING_INTRO_PARTICIPLES: tuple[str, ...] = ("framed", "captured")
 _VOCAL_EMPTY_CONNECTOR_CLAUSE_RE = re.compile(
     r",\s*(?:(?:while|as|when|and|or|but)\s*)?,",
     re.IGNORECASE,
@@ -348,8 +337,12 @@ def _next_word(text: str, pos: int) -> tuple[int, int, str] | None:
     return (w_start, i, text[w_start:i])
 
 
+def _tok_core(raw: str) -> str:
+    return raw.strip(",;:()\"'\u2018\u2019\u201c\u201d").lower()
+
+
 def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
-    """Remove one ``_FRAMING_ANY_RE`` match together with its grammatical wrapper."""
+    """Remove one ``_FRAMING_ANY_RE`` match conservatively without deleting subjects or verbs."""
     m_start, m_end = match.span()
     r_end = m_end
     matched_lower = match.group(0).lower()
@@ -363,24 +356,12 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
             nxt_low = nxt_word.lower()
             if nxt_low == "establishing":
                 nxt2 = _next_word(text, nxt_end)
-                if nxt2 is not None and nxt2[2].lower() in (
-                    *_FRAMING_HEAD_NOUNS_STRICT,
-                    *_FRAMING_HEAD_NOUNS_CONTEXTUAL,
-                ):
+                if nxt2 is not None and nxt2[2].lower() in _FRAMING_HEAD_NOUNS:
                     r_end = nxt2[1]
-            elif nxt_low in _FRAMING_HEAD_NOUNS_STRICT:
+            elif nxt_low in _FRAMING_HEAD_NOUNS:
                 r_end = nxt_end
-            elif nxt_low in _FRAMING_HEAD_NOUNS_CONTEXTUAL:
-                peek = _skip_spaces(text, nxt_end)
-                peek_word = _next_word(text, nxt_end)
-                if (
-                    peek >= n
-                    or text[peek] in ".,;:!?\u2014\u2013-"
-                    or (peek_word is not None and peek_word[2].lower() == "of")
-                ):
-                    r_end = nxt_end
 
-    # 2. Inspect what follows the framing NP ("of <subject>", delimiter, or clause end).
+    # 2. Inspect what follows the framing NP ("of <subject>", delimiter, or closing paren).
     after_r = _skip_spaces(text, r_end)
     has_of = False
     after_of = r_end
@@ -401,132 +382,103 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
             has_delim = True
             after_delim = _skip_spaces(text, after_r + 1)
 
-    at_end = after_r >= n or text[after_r] in ".!?)"
+    in_closing_paren = after_r < n and text[after_r] == ")"
 
-    # 3. Walk backward within the current clause to find any leading framing modifiers/article.
+    # 3. Locate nearest clause start (.!?;:) and segment start (.!?;:, or '(').
+    # Segment scanning NEVER crosses commas or parentheses, preventing prior-clause deletion.
     clause_start = 0
     for idx in range(m_start - 1, -1, -1):
         if text[idx] in ".!?;:":
             clause_start = _skip_spaces(text, idx + 1)
             break
-    tokens = _scan_tokens(text, clause_start, m_start)
 
+    seg_start = clause_start
+    after_open_paren = False
+    for idx in range(m_start - 1, clause_start - 1, -1):
+        if text[idx] in ",(":
+            after_open_paren = text[idx] == "("
+            seg_start = _skip_spaces(text, idx + 1)
+            break
+
+    seg_tokens = _scan_tokens(text, seg_start, m_start)
     del_start = m_start
     consume_of = False
+    mid_clause_of_comma = False
 
-    if not tokens:
-        del_start = clause_start
-        consume_of = has_of
-    else:
-        anchor_idx: int | None = None
-        anchor_kind = ""
-        mod_count = 0
-        stop_after_idx = -1
-        paren_token_idx: int | None = None
-
-        for idx in range(len(tokens) - 1, -1, -1):
-            _, _, raw_tok = tokens[idx]
-            if raw_tok in (",", ";", ":", "("):
-                stop_after_idx = idx
-                anchor_kind = "boundary"
-                break
-            core = raw_tok.strip(",;:()\"'\u2018\u2019\u201c\u201d").lower()
-            if not core:
-                stop_after_idx = idx
-                anchor_kind = "boundary"
-                break
-            if raw_tok.endswith(","):
-                if idx == 1 and tokens[0][2].lower() in _FRAMING_ARTICLES and mod_count < 3:
-                    mod_count += 1
-                    continue
-                stop_after_idx = idx
-                anchor_kind = "boundary"
-                break
-            if raw_tok.startswith("("):
-                if core in _FRAMING_ARTICLES:
-                    anchor_idx = idx
-                    anchor_kind = "article"
-                elif mod_count < 3:
-                    paren_token_idx = idx
-                    anchor_kind = "boundary"
-                else:
-                    anchor_kind = "overflow"
-                break
-            if core in _FRAMING_ARTICLES:
-                anchor_idx = idx
-                anchor_kind = "article"
-                break
-            if core in _CLAUSE_PREPOSITIONS:
-                anchor_idx = idx
-                anchor_kind = "prep"
-                break
-            if (
-                core in _FRAMING_CONJUNCTIONS
-                or core in _FRAMING_POSSESSIVES
-                or core.endswith(("'s", "\u2019s"))
-            ):
-                stop_after_idx = idx
-                anchor_kind = "boundary"
-                break
-            mod_count += 1
-            if mod_count > 3:
-                anchor_kind = "overflow"
-                break
-
-        def _tok_inner_start(tok: tuple[int, int, str]) -> int:
-            pos, _, raw = tok
-            return pos + (len(raw) - len(raw.lstrip("(")))
-
-        if anchor_kind == "article" and anchor_idx is not None:
-            in_open_paren = tokens[anchor_idx][2].startswith("(")
-            del_start = _tok_inner_start(tokens[anchor_idx])
-            consume_of = has_of
-            prev_idx = anchor_idx - 1
-            if not in_open_paren and prev_idx >= 0 and not tokens[prev_idx][2].endswith(","):
-                prev_core = tokens[prev_idx][2].strip(",;:()\"'\u2018\u2019\u201c\u201d").lower()
-                if prev_core in _CLAUSE_PREPOSITIONS:
-                    prev2_is_intro = (
-                        prev_idx >= 1
-                        and tokens[prev_idx - 1][2].strip(",;:(").lower()
-                        in _FRAMING_INTRO_PARTICIPLES
-                    )
-                    if has_of:
-                        if prev2_is_intro:
-                            del_start = _tok_inner_start(tokens[prev_idx - 1])
-                    else:
-                        del_start = _tok_inner_start(
-                            tokens[prev_idx - 1] if prev2_is_intro else tokens[prev_idx]
-                        )
-        elif anchor_kind == "prep" and anchor_idx is not None:
-            prev_is_intro = (
-                anchor_idx >= 1
-                and tokens[anchor_idx - 1][2].strip(",;:(").lower() in _FRAMING_INTRO_PARTICIPLES
+    # Rule A: prepositional framing wrapper ("in a [mod] <framing>", "from a low wide shot of",
+    # "framed/captured in a tight close-up") or mid-clause indefinite "<a/an> [mod] <framing> of".
+    rule_a_matched = False
+    for art_idx in (len(seg_tokens) - 1, len(seg_tokens) - 2):
+        if art_idx < 1:
+            continue
+        art_core = _tok_core(seg_tokens[art_idx][2])
+        if art_core not in _FRAMING_ARTICLES:
+            continue
+        prev_core = _tok_core(seg_tokens[art_idx - 1][2])
+        if prev_core in _CLAUSE_PREPOSITIONS or prev_core == "inside":
+            prep_idx = art_idx - 1
+            intro_idx = (
+                prep_idx - 1
+                if prep_idx >= 1
+                and _tok_core(seg_tokens[prep_idx - 1][2]) in _FRAMING_INTRO_PARTICIPLES
+                else None
             )
             if has_of:
-                if prev_is_intro:
-                    del_start = _tok_inner_start(tokens[anchor_idx - 1])
-                else:
-                    del_start = (
-                        tokens[anchor_idx + 1][0] if anchor_idx + 1 < len(tokens) else m_start
-                    )
-                consume_of = True
-            elif at_end or has_delim:
-                del_start = _tok_inner_start(
-                    tokens[anchor_idx - 1] if prev_is_intro else tokens[anchor_idx]
+                del_start = (
+                    seg_tokens[intro_idx][0] if intro_idx is not None else seg_tokens[art_idx][0]
                 )
-        elif anchor_kind in ("", "boundary") and (has_of or has_delim or at_end):
-            if paren_token_idx is not None:
-                del_start = _tok_inner_start(tokens[paren_token_idx])
+                consume_of = True
             else:
-                first_mod_idx = stop_after_idx + 1
-                if first_mod_idx < len(tokens):
-                    del_start = _tok_inner_start(tokens[first_mod_idx])
+                del_start = (
+                    seg_tokens[intro_idx][0] if intro_idx is not None else seg_tokens[prep_idx][0]
+                )
+            rule_a_matched = True
+            break
+        if has_of and art_core in ("a", "an"):
+            del_start = seg_tokens[art_idx][0]
+            consume_of = True
+            rule_a_matched = True
+            break
+
+    if not rule_a_matched:
+        if not seg_tokens:
+            # Rule B: framing sits directly at clause, comma, or parenthetical start.
+            del_start = m_start
             consume_of = has_of
+        elif (
+            after_open_paren and len(seg_tokens) <= 2 and (has_of or has_delim or in_closing_paren)
+        ):
+            # Rule C: standalone parenthetical framing note like "(dramatic medium shot)".
+            del_start = seg_tokens[0][0]
+            consume_of = has_of
+        elif has_of:
+            # Rule D: segment-initial leading modifier(s) before "<framing> of" (1 bare modifier,
+            # "a/an <mod>", or "<mod> angle"). Longer/subject prefixes are preserved intact.
+            is_short_lead = (
+                len(seg_tokens) == 1 and not _tok_core(seg_tokens[0][2]).endswith(("'s", "\u2019s"))
+            ) or (
+                len(seg_tokens) == 2
+                and (
+                    _tok_core(seg_tokens[0][2]) in ("a", "an")
+                    or _tok_core(seg_tokens[1][2]) == "angle"
+                )
+            )
+            if is_short_lead:
+                del_start = seg_tokens[0][0]
+                consume_of = True
+            else:
+                mid_clause_of_comma = True
+        # Rule E (implicit): preserve all preceding subjects, names, and verbs intact.
 
     # 4. Splice cleanly, repairing punctuation seams and sentence-initial capitalization.
+    if mid_clause_of_comma:
+        before = text[:del_start].rstrip(" \t")
+        after = text[after_of:]
+        return f"{before}, {after}"
+
     if consume_of:
         del_end = after_of
-    elif has_delim and (del_start == clause_start or text[:del_start].rstrip(" \t").endswith("(")):
+    elif has_delim and (del_start == clause_start or (after_open_paren and del_start == seg_start)):
         del_end = after_delim
     else:
         del_end = r_end
@@ -535,7 +487,7 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
     before = text[:del_start]
     after = text[del_end:]
 
-    # Drop empty parentheses left behind by parenthetical framing notes like "(medium shot)".
+    # Drop empty parentheses left behind by parenthetical framing notes like "((wide shot))".
     before_r = before.rstrip(" \t")
     after_l = after.lstrip(" \t")
     while before_r.endswith("(") and after_l.startswith(")"):

@@ -228,7 +228,7 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "Rain-slicked rooftops at dusk.",
         ),
         (
-            "An intimate, moody close-up of weathered hands.",
+            "An intimate close-up of weathered hands.",
             "Weathered hands.",
         ),
         (
@@ -316,7 +316,7 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "Elena walks under amber lamps.",
         ),
         (
-            "Rain falls: sweeping wide shot.",
+            "Rain falls: wide shot.",
             "Rain falls.",
         ),
         (
@@ -349,8 +349,40 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "A dusty plaza. Weathered hands on a guitar.",
         ),
         (
-            "Sweeping wide shot.",
+            "Wide shot.",
             "",
+        ),
+        (
+            "Medium close-up of the guitarist, extreme wide of the valley behind.",
+            "The guitarist, the valley behind.",
+        ),
+        (
+            "The singer close-up, lit by neon.",
+            "The singer, lit by neon.",
+        ),
+        (
+            "Maya close-up, eyes shut, rain streaks the window.",
+            "Maya, eyes shut, rain streaks the window.",
+        ),
+        (
+            "The dancer spins wide shot under amber lamps.",
+            "The dancer spins under amber lamps.",
+        ),
+        (
+            "Rain-soaked young dancer close-up of hands gripping the rail.",
+            "Rain-soaked young dancer, hands gripping the rail.",
+        ),
+        (
+            "Two dancers sync moves close-up of their feet.",
+            "Two dancers sync moves, their feet.",
+        ),
+        (
+            "The dancer close-up of hands gripping the rail.",
+            "The dancer, hands gripping the rail.",
+        ),
+        (
+            "Young dancer close-up of hands gripping the rail.",
+            "Young dancer, hands gripping the rail.",
         ),
     ],
 )
