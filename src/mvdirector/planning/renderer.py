@@ -49,6 +49,7 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "blocking",
     "ots_staging",
     "rear_crowd",
+    "inhabited_background",
     "mirror",
     "composited_surface",
     "refs",
@@ -1912,7 +1913,7 @@ def _render_character_clause_detailed(
         and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
     ):
         names_str = ", ".join(display_names) if display_names else ""
-        if _BACKGROUND_CROWD_RE.search(scene_text):
+        if resolved.inhabited_background or _BACKGROUND_CROWD_RE.search(scene_text):
             prefix = (
                 f"All {len(resolved.characters)} named foreground performers ({names_str}): "
                 if names_str
@@ -2276,6 +2277,7 @@ _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "mouth_state": "governed",
     "ots_staging": "governed",
     "rear_crowd": "governed",
+    "inhabited_background": "governed",
     "mirror": "governed",
     "composited_surface": "governed",
     "diegetic": "governed",
@@ -2300,6 +2302,24 @@ def _should_align_receding_rear_crowd(resolved: ResolvedShotIntent) -> bool:
         resolved.face_visibility,
         resolved.camera_angle,
         resolved.ots_shoulder,
+    )
+
+
+def inhabited_background_clause(resolved: ResolvedShotIntent) -> str:
+    """Affirmative shallow-DOF background-extras clause for communal narrative shots."""
+    if not resolved.inhabited_background or _should_align_receding_rear_crowd(resolved):
+        return ""
+    if resolved.characters:
+        subject_noun = (
+            "foreground subjects" if len(resolved.characters) > 1 else "foreground subject"
+        )
+        return (
+            "Soft-focus anonymous background figures inhabit the distant depth plane in varied "
+            f"everyday attire distinct from the sharply focused {subject_noun}."
+        )
+    return (
+        "Soft-focus anonymous background figures and distant silhouettes naturally inhabit the "
+        "depth plane of the space."
     )
 
 
@@ -2676,6 +2696,7 @@ def render_still_prompt_detailed(
     if (
         resolved.shot_type.shows_singer
         and has_character_ref
+        and not resolved.inhabited_background
         and _BACKGROUND_CROWD_RE.search(scene_text)
     ):
         anti_clone = (
@@ -2730,6 +2751,9 @@ def render_still_prompt_detailed(
         if _should_align_receding_rear_crowd(resolved)
         else ""
     )
+    inhabited_bg_clause = (
+        "" if "repair_source" in (bound_references or ()) else inhabited_background_clause(resolved)
+    )
     still_mouth_clause = (
         ""
         if cleaned_end_note
@@ -2771,6 +2795,7 @@ def render_still_prompt_detailed(
         "blocking": wide_perf_blocking_clause,
         "ots_staging": ots_anti_cloning_clause(resolved),
         "rear_crowd": rear_crowd_clause,
+        "inhabited_background": inhabited_bg_clause,
         "mirror": (
             ""
             if resolved.composited_surface == "mirror"
@@ -3625,6 +3650,9 @@ def render_semantic_qc_prompt(
         parts.append(_ensure_period(_polish_hygiene(resolved.raw_still_override)))
     elif resolved.still_scene:
         parts.append(_ensure_period(_polish_hygiene(resolved.still_scene)))
+    bg_note = inhabited_background_clause(resolved)
+    if bg_note and not resolved.raw_still_override:
+        parts.append(_ensure_period(bg_note))
     if kind is not AssetKind.STILL:
         if resolved.raw_motion_override:
             parts.append(_ensure_period(_polish_hygiene(resolved.raw_motion_override)))

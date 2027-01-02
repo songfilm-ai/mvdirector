@@ -390,6 +390,13 @@ class SetReply(_Reply):
     movement: str = ""
     parent_set: str | None = None
     is_exterior: bool | None = None
+    inhabited_background: bool | None = Field(
+        default=None,
+        description=(
+            "True for public/social/communal venues that naturally hold soft-focus background "
+            "figures unless a shot opts into solitude; false for private or deserted spaces."
+        ),
+    )
     lighting: str = Field(
         default="",
         description="ONE fixed lighting state and time of day (never mix day/dusk/night).",
@@ -420,6 +427,23 @@ class SetReply(_Reply):
     @classmethod
     def _coerce_set_weather(cls, value: object) -> object:
         return coerce_enum_value(SetWeather, value)
+
+    @field_validator("is_exterior", "inhabited_background", mode="before")
+    @classmethod
+    def _coerce_set_optional_bool(cls, value: object) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("", "null", "none"):
+                return None
+            if norm in ("true", "yes", "1"):
+                return True
+            if norm in ("false", "no", "0"):
+                return False
+        return None
 
     @field_validator("lighting", "scale_bounds", mode="before")
     @classmethod
@@ -920,6 +944,13 @@ class ShotCreative(_Reply):
         default=None,
         description="True when this shot stages a multi-performer band or ensemble performance.",
     )
+    inhabited_background: bool | None = Field(
+        default=None,
+        description=(
+            "Optional per-shot override: true for soft-focus background extras on non-close-up "
+            "narrative/establishing shots, false for solitary/deserted beats."
+        ),
+    )
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
     prop_states: dict[str, str] = Field(default_factory=dict)
@@ -1012,6 +1043,7 @@ class ShotCreative(_Reply):
         "expected_oscillation",
         "expected_extra_faces",
         "ensemble_stage",
+        "inhabited_background",
         mode="before",
     )
     @classmethod
@@ -11643,6 +11675,7 @@ def _apply_creative(
         "expected_oscillation": creative.expected_oscillation,
         "expected_extra_faces": creative.expected_extra_faces,
         "ensemble_stage": creative.ensemble_stage,
+        "inhabited_background": creative.inhabited_background,
         "background_crowd_receding": background_crowd_receding,
         "mirror_staging": effective_mirror_staging,
         "focal_objects": effective_focal_objects,

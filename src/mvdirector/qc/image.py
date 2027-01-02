@@ -607,7 +607,7 @@ class ImageQC:
                 )
                 if readiness is not None:
                     checks.append(readiness)
-        else:
+        elif not eff_compiled.inhabited_background:
             checks += self._broll_face_checks(rgb)
         return RemoteImageQCResult(checks=checks, deferred_faces=deferred_faces)
 
@@ -1168,7 +1168,11 @@ class ImageQC:
                         extra_faces_exempt = True
                     elif spec.expected_extra_faces is not None:
                         extra_faces_exempt = spec.expected_extra_faces
-                    elif spec.ensemble_stage is True or spec.background_crowd_receding:
+                    elif (
+                        spec.ensemble_stage is True
+                        or spec.background_crowd_receding
+                        or eff_compiled.inhabited_background
+                    ):
                         extra_faces_exempt = True
                 if extra_faces_exempt is None:
                     from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE

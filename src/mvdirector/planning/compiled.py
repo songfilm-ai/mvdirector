@@ -265,6 +265,7 @@ class CompiledAttempt(StrictModel):
     expected_oscillation: bool | None = None
     expected_extra_faces: bool | None = None
     ensemble_stage: bool | None = None
+    inhabited_background: bool = False
     video_role: VideoRole | None = None
     shot_intensity: float | None = None
     drop_plate: bool = False
@@ -1060,6 +1061,7 @@ def render_compiled_attempt(
         ),
         expected_extra_faces=spec.expected_extra_faces if (spec is not None and still_ok) else None,
         ensemble_stage=spec.ensemble_stage if (spec is not None and still_ok) else None,
+        inhabited_background=resolved.inhabited_background,
         video_role=shot.video_role,
         shot_intensity=resolved.shot_intensity,
         drop_plate=eff_drop_plate,
