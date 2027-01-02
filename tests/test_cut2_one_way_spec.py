@@ -6,10 +6,16 @@
 
 from __future__ import annotations
 
+import ast
+import importlib
+import inspect
 import json
+import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -709,10 +715,192 @@ def test_migrate_legacy_shot_handles_edge_cases() -> None:
     assert spec.is_tight_insert is True
 
 
+def _find_regex_redos_hazards(pattern: str | re.Pattern[str], flags: int = 0) -> list[str]:
+    """Deterministically inspect a compiled regex AST for ReDoS / superlinear structures."""
+    re_parser: Any = importlib.import_module("re._parser")
+    pat_str = pattern.pattern if isinstance(pattern, re.Pattern) else pattern
+    pat_flags = pattern.flags if isinstance(pattern, re.Pattern) else flags
+    parsed = re_parser.parse(pat_str, pat_flags)
+
+    disjoint_category_pairs = frozenset(
+        {
+            frozenset({re_parser.CATEGORY_SPACE, re_parser.CATEGORY_NOT_SPACE}),
+            frozenset({re_parser.CATEGORY_WORD, re_parser.CATEGORY_NOT_WORD}),
+            frozenset({re_parser.CATEGORY_DIGIT, re_parser.CATEGORY_NOT_DIGIT}),
+            frozenset({re_parser.CATEGORY_WORD, re_parser.CATEGORY_SPACE}),
+            frozenset({re_parser.CATEGORY_DIGIT, re_parser.CATEGORY_SPACE}),
+        }
+    )
+
+    def _single_category(node: tuple[Any, Any]) -> Any | None:
+        op, av = node
+        if op == re_parser.CATEGORY:
+            return av
+        if op == re_parser.IN and len(av) == 1 and av[0][0] == re_parser.CATEGORY:
+            return av[0][1]
+        return None
+
+    def _literal_matches_category(ch: str, cat: Any) -> bool:
+        if cat == re_parser.CATEGORY_SPACE:
+            return ch.isspace()
+        if cat == re_parser.CATEGORY_NOT_SPACE:
+            return not ch.isspace()
+        if cat == re_parser.CATEGORY_DIGIT:
+            return bool(re.match(r"\d", ch))
+        if cat == re_parser.CATEGORY_NOT_DIGIT:
+            return not bool(re.match(r"\d", ch))
+        if cat == re_parser.CATEGORY_WORD:
+            return bool(re.match(r"\w", ch))
+        if cat == re_parser.CATEGORY_NOT_WORD:
+            return not bool(re.match(r"\w", ch))
+        return True
+
+    def _literal_matches_in(codepoint: int, in_items: Any) -> bool:
+        negated = bool(in_items and in_items[0][0] == re_parser.NEGATE)
+        candidates = {chr(codepoint)}
+        if pat_flags & re.IGNORECASE:
+            candidates.add(chr(codepoint).lower())
+            candidates.add(chr(codepoint).upper())
+        matched = False
+        for item_op, item_av in in_items:
+            if item_op == re_parser.NEGATE:
+                continue
+            if item_op == re_parser.LITERAL:
+                if any(ord(c) == item_av for c in candidates):
+                    matched = True
+                    break
+            elif item_op == re_parser.RANGE:
+                lo, hi = item_av
+                if any(lo <= ord(c) <= hi for c in candidates):
+                    matched = True
+                    break
+            elif item_op == re_parser.CATEGORY:
+                if any(_literal_matches_category(c, item_av) for c in candidates):
+                    matched = True
+                    break
+            else:
+                return True
+        return (not matched) if negated else matched
+
+    def _can_match_same_char(node_a: tuple[Any, Any], node_b: tuple[Any, Any]) -> bool:
+        op_a, av_a = node_a
+        op_b, av_b = node_b
+        if op_a == re_parser.ANY or op_b == re_parser.ANY:
+            return True
+        cat_a = _single_category(node_a)
+        cat_b = _single_category(node_b)
+        if cat_a is not None and cat_b is not None:
+            return frozenset({cat_a, cat_b}) not in disjoint_category_pairs
+        if (op_a, av_a) == (op_b, av_b):
+            return True
+        if op_a == re_parser.LITERAL and cat_b is not None:
+            return _literal_matches_category(chr(av_a), cat_b)
+        if op_b == re_parser.LITERAL and cat_a is not None:
+            return _literal_matches_category(chr(av_b), cat_a)
+        if op_a == re_parser.LITERAL and op_b == re_parser.IN:
+            return _literal_matches_in(av_a, av_b)
+        if op_b == re_parser.LITERAL and op_a == re_parser.IN:
+            return _literal_matches_in(av_b, av_a)
+        return op_a in (re_parser.IN, re_parser.CATEGORY) and op_b in (
+            re_parser.IN,
+            re_parser.CATEGORY,
+        )
+
+    repeat_ops = (re_parser.MAX_REPEAT, re_parser.MIN_REPEAT, re_parser.POSSESSIVE_REPEAT)
+
+    def _unwrap_unbounded_sub(node: tuple[Any, Any]) -> list[Any] | None:
+        cur: tuple[Any, Any] = node
+        while cur[0] == re_parser.SUBPATTERN:
+            inner = list(cur[1][3])
+            if len(inner) != 1:
+                return None
+            cur = inner[0]
+        if cur[0] in repeat_ops and cur[1][1] == re_parser.MAXREPEAT:
+            return list(cur[1][2])
+        return None
+
+    hazards: list[str] = []
+
+    def _walk(nodes: Any, *, in_unbounded: bool = False, finite_product: int = 1) -> None:
+        items = list(nodes)
+        for idx, (op, av) in enumerate(items):
+            cur_unbounded = _unwrap_unbounded_sub((op, av))
+            if cur_unbounded is not None and idx + 1 < len(items):
+                nxt_unbounded = _unwrap_unbounded_sub(items[idx + 1])
+                if nxt_unbounded is not None:
+                    if len(cur_unbounded) == 1 and len(nxt_unbounded) == 1:
+                        if _can_match_same_char(cur_unbounded[0], nxt_unbounded[0]):
+                            hazards.append("adjacent overlapping unbounded quantifiers")
+                    else:
+                        hazards.append("adjacent compound unbounded quantifiers")
+            if op in repeat_ops:
+                _mn, mx, sub = av
+                if mx == re_parser.MAXREPEAT:
+                    if in_unbounded:
+                        hazards.append("nested unbounded quantifier")
+                    _walk(sub, in_unbounded=True, finite_product=finite_product)
+                else:
+                    if mx > 64:
+                        hazards.append(f"excessive finite quantifier bound ({mx})")
+                    next_prod = finite_product * max(1, mx)
+                    if finite_product > 1 and mx > 1 and next_prod > 16:
+                        hazards.append(f"excessive nested finite quantifier product ({next_prod})")
+                    if mx > 1:
+                        sub_items = list(sub)
+                        if len(sub_items) == 1 and _unwrap_unbounded_sub(sub_items[0]) is not None:
+                            hazards.append(
+                                "unbounded quantifier repeated finitely without separator"
+                            )
+                        elif len(sub_items) >= 2:
+                            first_u = _unwrap_unbounded_sub(sub_items[0])
+                            last_u = _unwrap_unbounded_sub(sub_items[-1])
+                            if (
+                                first_u is not None
+                                and last_u is not None
+                                and (
+                                    len(first_u) != 1
+                                    or len(last_u) != 1
+                                    or _can_match_same_char(first_u[0], last_u[0])
+                                )
+                            ):
+                                hazards.append(
+                                    "finitely repeated group with overlapping unbounded edges"
+                                )
+                    _walk(sub, in_unbounded=in_unbounded, finite_product=next_prod)
+            elif op == re_parser.BRANCH:
+                if in_unbounded:
+                    hazards.append("alternation inside unbounded quantifier")
+                for branch in av[1]:
+                    _walk(branch, in_unbounded=in_unbounded, finite_product=finite_product)
+            elif op == re_parser.ATOMIC_GROUP:
+                _walk(av, in_unbounded=in_unbounded, finite_product=finite_product)
+            elif op == re_parser.SUBPATTERN:
+                _walk(av[3], in_unbounded=in_unbounded, finite_product=finite_product)
+            elif op in (re_parser.ASSERT, re_parser.ASSERT_NOT):
+                _walk(av[1], in_unbounded=in_unbounded, finite_product=finite_product)
+            elif op == re_parser.GROUPREF and in_unbounded:
+                hazards.append("backreference inside unbounded quantifier")
+            elif op == re_parser.ANY and (in_unbounded or finite_product > 1):
+                hazards.append("wildcard ANY inside repeating group")
+
+    _walk(parsed)
+    # Unanchored leading unbounded run followed by more pattern: re.search/sub restart at every
+    # position inside the run and rescan it, so a long non-matching run costs O(n^2).
+    top = list(parsed)
+    sequences = (
+        [list(b) for b in top[0][1][1]]
+        if len(top) == 1 and top[0][0] == re_parser.BRANCH
+        else [top]
+    )
+    for seq in sequences:
+        if len(seq) > 1 and _unwrap_unbounded_sub(seq[0]) is not None:
+            hazards.append("unanchored leading unbounded quantifier (quadratic search restarts)")
+    return hazards
+
+
 def test_qa_cut2_split_unique_audio_slice_no_lipsync_stretch_long_id_and_redos() -> None:
     """QA Pass 1 regressions: unique audio slice, no LIPSYNC stretch, long IDs, ReDoS linearity."""
-    import time
-
+    from mvdirector.planning import renderer
     from mvdirector.planning.renderer import _scrub_prose_body_crops, _scrub_prose_framing
 
     # 1. HANDS_DETAIL boxed between two LIPSYNC shots must NOT stretch a LIPSYNC neighbor;
@@ -747,6 +935,7 @@ def test_qa_cut2_split_unique_audio_slice_no_lipsync_stretch_long_id_and_redos()
     assert lip_next.duration == pytest.approx(3.0)
     comp = manifest.shots[2]
     assert len(comp.id) <= 64
+    assert comp.coverage_group is not None
     assert len(comp.coverage_group) <= 64
     assert comp.audio_slice.path != hands.audio_slice.path
     assert comp.audio_slice.path.endswith(f"{comp.id}.wav")
@@ -777,28 +966,150 @@ def test_qa_cut2_split_unique_audio_slice_no_lipsync_stretch_long_id_and_redos()
     with pytest.raises(ValueError):
         update_shot_spec(solo, injected_field="evil")
 
-    # 4. Adversarial ReDoS inputs against the renderer scrubbing regexes scale linearly. Compare
-    # best-of-3 timings at 1x and 8x input size instead of one absolute wall-clock limit, which
-    # flaked on stalled CI runners: linear work grows ~8x, quadratic backtracking ~64x.
-    adversarial = [
-        ("from just above ", "soft-spun ", "collar", 1500),
-        ("", "wide ", "smile", 2000),
-        ("", "full-body ", "silhouette", 1500),
-        ("framed from the ", "upper ", "edge", 1500),
-        ("Elena's ", "head and shoulders ", "glow.", 500),
-    ]
+    # 4. Deterministic ReDoS structural AST audit (zero wall-clock ratio flakiness under CI load):
+    #    every compiled regex invoked by _scrub_prose_framing / _scrub_prose_body_crops must be
+    #    free of nested unbounded quantifiers, alternation/backref repeats, or overlapping runs.
+    scrub_regexes = (
+        ("_SCHEMA_ENUM_RE", renderer._SCHEMA_ENUM_RE),
+        ("_PROSE_FRAMING_SENTENCE_RE", renderer._PROSE_FRAMING_SENTENCE_RE),
+        ("_PROSE_FRAMING_LEAD_RE", renderer._PROSE_FRAMING_LEAD_RE),
+        ("_PROSE_FRAMING_INLINE_RE", renderer._PROSE_FRAMING_INLINE_RE),
+        ("_POSSESSIVE_PRE_RE", renderer._POSSESSIVE_PRE_RE),
+        ("_PROSE_BODY_CROP_RE", renderer._PROSE_BODY_CROP_RE),
+        ("_PROSE_COLLARBONE_CROP_RE", renderer._PROSE_COLLARBONE_CROP_RE),
+        ("_MULTI_SPACE_RE", renderer._MULTI_SPACE_RE),
+        ("_SENTENCE_CAP_RE", renderer._SENTENCE_CAP_RE),
+    )
+    for name, compiled in scrub_regexes:
+        hazards = _find_regex_redos_hazards(compiled)
+        assert not hazards, f"{name} contains ReDoS hazard(s): {hazards}"
 
-    def _best_of_3(text: str) -> float:
-        best = float("inf")
-        for _ in range(3):
-            t0 = time.perf_counter()
-            _ = _scrub_prose_framing(text)
-            _ = _scrub_prose_body_crops(text)
-            best = min(best, time.perf_counter() - t0)
-        return best
+    # Also audit any inline re.<op>("...", ...) calls inside the scrubbing functions themselves
+    # (e.g. re.sub(r"\s+([,.;!?])", ...) inside _scrub_prose_body_crops).
+    inline_patterns: list[tuple[str, str]] = []
+    for fn in (_scrub_prose_framing, _scrub_prose_body_crops):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "re"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                inline_patterns.append((fn.__name__, node.args[0].value))
+    assert inline_patterns, "Expected inline regex audit to discover _scrub_prose_body_crops call"
+    for fn_name, raw_pat in inline_patterns:
+        hazards = _find_regex_redos_hazards(raw_pat)
+        assert not hazards, f"Inline regex {raw_pat!r} in {fn_name} has ReDoS hazard(s): {hazards}"
 
-    for prefix, unit, suffix, reps in adversarial:
-        small = _best_of_3(prefix + unit * reps + suffix)
-        large = _best_of_3(prefix + unit * (reps * 8) + suffix)
-        assert small < 2.0, f"{unit!r}: {small:.3f}s at 1x"
-        assert large < 24 * small + 0.05, f"{unit!r}: {small:.4f}s -> {large:.4f}s (superlinear)"
+    # Non-vacuous self-test: structural AST checker MUST flag catastrophic & polynomial patterns
+    # while accepting bounded linear patterns.
+    catastrophic_patterns = (
+        r"(a+)+$",
+        r"(a+?)+$",
+        r"([a-z]+|[a-z]+)+$",
+        r"(?:a|ab)+$",
+        r"(a+){2,}$",
+        r"(a+){2,5}$",
+        r"(a+){5}$",
+        r"(a+)(a+)x",
+        r"[a-z]+a+x",
+        r"\w+a+x",
+        r"\s+ +x",
+        r"(?:\w+\s*)+x",
+        r"(?:a|aa)+$",
+        r"(?:wide\s+)+smile",
+        r"(\S+\s+)+collar",
+        r"(a)(?:\1)+$",
+        r"\s+\s+x",
+        r"\w+\w+x",
+        r"(?:.*a)+$",
+        r"(?:a{1,5}){1,5}$",
+        r"\s+([,.;!?])",
+        r"x|\s+y",
+        r"(?>(a+)+)$",
+        r"(?:(a+)+)++$",
+    )
+    for bad in catastrophic_patterns:
+        assert _find_regex_redos_hazards(bad), f"AST checker failed to reject ReDoS pattern {bad!r}"
+    linear_patterns = (
+        r"\bwide\s+(?:shot|view)\b",
+        r"(?:\S+\s+){1,5}collarbone",
+        r"[^.!?]{0,40}[.!?]",
+        r"(?<!\s)\s+([,.;!?])",
+        r"\s+",
+    )
+    for good in linear_patterns:
+        assert not _find_regex_redos_hazards(good), f"False positive on linear pattern {good!r}"
+
+    # 5. Functional execution on long adversarial inputs: preserve legitimate prose, strip true
+    #    framing/body-crop prefixes cleanly, and verify idempotence.
+    adversarial_cases = (
+        ("from just above ", "soft-spun ", "collar", 1500, "soft-spun collar"),
+        ("", "wide ", "smile", 2000, "wide smile"),
+        ("", "full-body ", "silhouette", 1500, "silhouette"),
+        ("framed from the ", "upper ", "edge", 1500, "upper edge"),
+        ("Performer's ", "head and shoulders ", "glow.", 500, "head and shoulders glow."),
+    )
+    for prefix, unit, suffix, reps, expected_tail in adversarial_cases:
+        text = prefix + unit * reps + suffix
+        scrubbed_framing = _scrub_prose_framing(text)
+        scrubbed_crops = _scrub_prose_body_crops(text)
+        assert scrubbed_framing.lower().endswith(expected_tail)
+        assert scrubbed_crops.lower().endswith(expected_tail)
+        # Idempotent under repeated scrubbing.
+        assert _scrub_prose_framing(scrubbed_framing) == scrubbed_framing
+        assert _scrub_prose_body_crops(scrubbed_crops) == scrubbed_crops
+
+    # Long whitespace runs (with and without trailing punctuation) keep exact outputs through the
+    # run-anchored inline space-before-punctuation scrub.
+    long_ws = " " * 5000
+    assert _scrub_prose_body_crops("a" + long_ws + "b") == "A b"
+    assert _scrub_prose_body_crops("a" + long_ws + ", b" + long_ws + "!") == "A, b!"
+    assert _scrub_prose_body_crops("a \t\n ; b .") == "A; b."
+    assert _scrub_prose_framing("Wide shot: rain" + long_ws + ". Close-up: eyes" + long_ws) == (
+        "Rain. Eyes"
+    )
+    # Repeated framing-lead sentences exercise the O(1) possessive guard path cleanly.
+    repeated_leads = "Wide shot: neon rain falls. " * 250
+    cleaned_leads = _scrub_prose_framing(repeated_leads)
+    assert cleaned_leads.startswith("Neon rain falls.")
+    assert "wide shot" not in cleaned_leads.lower()
+    assert cleaned_leads.count("Neon rain falls.") == 250
+    # Possessive anatomical phrasing & long/Unicode/multi-space names remain intact while
+    # empty/whitespace/Unicode prose is handled cleanly.
+    assert _scrub_prose_framing("") == ""
+    assert _scrub_prose_framing("   \t\n  ") == ""
+    for preserved in (
+        "Performer's head and shoulders glow.",
+        "Alexandrina's head and shoulders glow.",
+        "Alexandrina\u2019s head and shoulders glow.",
+        "Christopher's wide smile.",
+        "Christopher-Bartholomew's head and shoulders silhouette.",
+    ):
+        assert _scrub_prose_framing(preserved) == preserved
+    assert (
+        _scrub_prose_framing("Wide shot: Alexandrina's head and shoulders glow.")
+        == "Alexandrina's head and shoulders glow."
+    )
+    assert (
+        _scrub_prose_framing("Wide shot: caf\u00e9 lights shimmer.") == "Caf\u00e9 lights shimmer."
+    )
+    # Verify exact equivalence of the bounded lookback guard against full-prefix matching across
+    # long whitespace runs and word-boundary edge cases ("this" vs "his", "xtheir" vs "their").
+    for sample in (
+        "their" + " " * 24,
+        "this" + " " * 24,
+        "xtheir" + " " * 24,
+        "Alexandrina's" + " " * 24,
+        "Alexandrina\u2019s\t\n ",
+    ):
+        ws = len(sample)
+        while ws > 0 and sample[ws - 1].isspace():
+            ws -= 1
+        bounded = bool(renderer._POSSESSIVE_PRE_RE.search(sample[max(0, ws - 16) : ws] + " "))
+        full = bool(renderer._POSSESSIVE_PRE_RE.search(sample))
+        assert bounded is full, f"Bounded possessive guard diverged on {sample!r}"
