@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.21.0] - 2027-01-02
+
+Minor release: two new typed motion facts, `MotionFacts.actor_contact` and `MotionFacts.state_change`, so hosts can lint physical contact and mid-shot state changes from typed manifest fields instead of prose word lists (SF-222). The shot-writing and rewrite prompts ask for them, and glitch-guard rewrites now stamp facts against the cleaned prose.
+
+### Added
+
+- **`MotionFacts.actor_contact` and `MotionFacts.state_change`** (#347, SF-222): optional booleans on `ShotSpec.motion_facts`. `actor_contact` means two or more characters make physical contact in one take (hugging, grabbing, handoffs, spilling onto another person). `state_change` means a visible mid-shot physical change such as a spill, a shatter, or a garment put on or taken off. The tolerant LLM reply model (`MotionFactsReply`) accepts them the same way as the other facts, and they are stamped with `prose_hash` and ignored once the prose changes. No mvdirector guard reads them yet; they exist for host-side shot lint.
+- **Prompt instructions for the new facts** (#347, SF-222): `SHOTS_SYSTEM` hard rule 8 asks for truthful `motion_facts` including `actor_contact` and `state_change` (576 → 579 words; `BIBLE_SYSTEM` is unchanged at 593), and so does the closing instruction of `VISUAL_SHOTS_SYSTEM` (233 → 236 words). The retry rewrite and clean-slate rewrite prompts and the glitch-guard rewrite prompt list both fields. The glitch-guard prompt also now lists `liquid_or_multi_stage`, `static_prop_moves`, `doorway_parallax` and `mood_mismatch`, which it previously left out.
+
+### Fixed
+
+- **Glitch-guard fact stamping order** (#347, SF-222): `rewrite_flagged_shots` applied the rewritten prose with `update_shot_spec` only after stamping the reported `motion_facts` against the raw reply text. When validation cleaned or bounded that prose, the stamp no longer matched and the facts were treated as stale. It now updates the spec first and stamps the facts against the stored `still_scene` / `motion_action`.
+- **Prose fingerprint with lone surrogates** (#347, SF-222): `shot_prose_fingerprint` encodes with `errors="replace"`, so prose holding an unpaired UTF-16 surrogate gets a fingerprint instead of raising `UnicodeEncodeError`.
+
+### Compatibility
+
+- `MotionFacts` forbids unknown keys, so mvdirector 2.20.1 and older reject a manifest in which `actor_contact` or `state_change` is set (`extra_forbidden`). Unset values are left out of the saved manifest, so manifests without them still load on older versions. Upgrade every reader before a writer on 2.21.0 records the new facts.
+- `schemas/manifest.schema.json` is regenerated with both fields. `MANIFEST_SCHEMA_VERSION` stays 2.
+
 ## [2.20.1] - 2027-01-02
 
 Patch release: a deterministic ReDoS linearity check replaces a flaky wall-clock timing test, and two quadratic-time prose scrubs in the prompt renderer become linear (SF-214). There are no API, configuration or manifest changes, and compiled prompts are unchanged.
