@@ -21,7 +21,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from importlib import resources
 from pathlib import Path
@@ -94,7 +94,15 @@ from mvdirector.generation.preflight import (
     check_solo_lipsync_listener_bleed_risk,
     lint_reference_coverage,
 )
-from mvdirector.generation.reference import SeedReferenceResult
+from mvdirector.generation.reference import (
+    PostCompositionAuditStatus,
+    ReferenceSheetPostCompositionResult,
+    SeedReferenceResult,
+    UploadDomainRecommendation,
+    UploadStyleDomainCheckResult,
+    mark_reference_sheet_panels_replaced,
+    read_reference_sheet_qc_sidecar,
+)
 from mvdirector.generation.runner import (
     RunBudget,
     RunEvent,
@@ -157,7 +165,12 @@ from mvdirector.qc.cross_shot import (
 )
 from mvdirector.qc.factory import build_quality_gates
 from mvdirector.qc.tiebreaker import TieBreakerHook
-from mvdirector.qc.vision import VisionJudge, VisionVerdict
+from mvdirector.qc.vision import (
+    PortraitMedium,
+    SourcePortraitMediumVerdict,
+    VisionJudge,
+    VisionVerdict,
+)
 from mvdirector.report import AttemptBucketStats, AttemptStatsSummary
 from mvdirector.retry import RetryPolicy
 from mvdirector.review import policy as review_policy
@@ -200,15 +213,21 @@ __all__ = [
     "Observer",
     "PlateEditResult",
     "PlateTurnaroundResult",
+    "PortraitMedium",
+    "PostCompositionAuditStatus",
     "PrepareResult",
     "ProjectRef",
+    "ReferenceSheetPostCompositionResult",
     "SeedReferenceResult",
     "SetupOptions",
     "ShotMergeError",
     "ShotMergeResult",
     "SongChapter",
+    "SourcePortraitMediumVerdict",
     "BundledProfileInfo",
     "TuneResult",
+    "UploadDomainRecommendation",
+    "UploadStyleDomainCheckResult",
     "ValidationCheck",
     # stages
     "analyze",
@@ -218,12 +237,15 @@ __all__ = [
     "attempt_stats",
     "audio_qc",
     "audit_cross_shot_stills",
+    "audit_post_composition_reference_sheet",
     "audit_reference_sheet",
     "brief",
     "calibrate",
     "check_comfy_wiring",
     "check_llm",
     "check_solo_lipsync_listener_bleed_risk",
+    "check_upload_style_domain_mismatch",
+    "classify_source_portrait_medium",
     "clean",
     "export_captions",
     "export_schemas",
@@ -255,6 +277,7 @@ __all__ = [
     "lock_prop",
     "lock_reference",
     "lock_reference_video",
+    "mark_reference_sheet_panels_replaced",
     "merge_or_delete_shot",
     "open_project",
     "plan",
@@ -263,6 +286,7 @@ __all__ = [
     "post_assemble",
     "prepare",
     "qc_report",
+    "read_reference_sheet_qc_sidecar",
     "refine_previz",
     "regenerate_still",
     "reject",
@@ -319,6 +343,31 @@ def _open_qc_llm(project: Project, primary_llm: LLMClient | None) -> Iterator[LL
         return
     with _close_llm(_build_project_llm(project, qc_cfg)) as qc_llm:
         yield qc_llm
+
+
+@contextmanager
+def _optional_qc_judge(
+    project: Project, llm_client: LLMClient | None = None
+) -> Iterator[tuple[VisionJudge | None, str | None]]:
+    """Yield ``(VisionJudge | None, skip_reason | None)``, failing open if LLM setup fails."""
+    rules = project.config.planning.learned_rules
+    if llm_client is not None:
+        yield VisionJudge(llm_client, extra_learned_rules=rules), None
+        return
+    if not project.config.qc.vision_enabled:
+        yield None, "vision QC is disabled"
+        return
+    try:
+        qc_llm = _build_project_llm(project, project.config.qc.llm or project.config.llm)
+    except (ConfigError, LLMError) as exc:
+        log.warning("Optional vision QC unavailable: %s", exc)
+        yield None, str(exc)
+        return
+    with _close_llm(qc_llm) as client:
+        if client is None:
+            yield None, "no vision-capable LLM configured"
+            return
+        yield VisionJudge(client, extra_learned_rules=rules), None
 
 
 @contextmanager
@@ -1499,6 +1548,96 @@ def audit_reference_sheet(
         )
 
 
+def classify_source_portrait_medium(
+    project_dir: ProjectRef,
+    photos: Path | Sequence[Path],
+    *,
+    llm_client: LLMClient | None = None,
+) -> SourcePortraitMediumVerdict | None:
+    """Classify uploaded character portrait(s) as photorealistic vs. stylized (fails open)."""
+    project = open_project(project_dir)
+    with _optional_qc_judge(project, llm_client) as (judge, _):
+        return reference_mod.classify_source_portrait_medium(photos, judge=judge)
+
+
+def check_upload_style_domain_mismatch(
+    project_dir: ProjectRef,
+    photos: Path | Sequence[Path],
+    *,
+    style_texts: Sequence[str | None] | None = None,
+    is_realistic_style: bool | None = None,
+    min_confidence: float = reference_mod.DEFAULT_UPLOAD_MEDIUM_MIN_CONFIDENCE,
+    llm_client: LLMClient | None = None,
+) -> UploadStyleDomainCheckResult:
+    """Compare uploaded portrait medium against the project's realism target (fails open)."""
+    project = open_project(project_dir)
+    manifest = project.load_manifest() if project.state.has_manifest() else None
+    with _optional_qc_judge(project, llm_client) as (judge, skip_reason):
+        return reference_mod.check_upload_style_domain_mismatch(
+            photos,
+            manifest=manifest,
+            style_texts=style_texts,
+            is_realistic_style=is_realistic_style,
+            judge=judge,
+            min_confidence=min_confidence,
+            skip_reason=skip_reason,
+        )
+
+
+def audit_post_composition_reference_sheet(
+    project_dir: ProjectRef,
+    image: Path,
+    replaced_panels: Sequence[str],
+    *,
+    state: str | None = None,
+    character: str | None = None,
+    min_score: float = 0.70,
+    source_sidecar_path: Path | None = None,
+    write_sidecar: bool = True,
+    llm_client: LLMClient | None = None,
+) -> ReferenceSheetPostCompositionResult:
+    """Run a single-pass, non-retrying consistency check after verbatim panel replacement."""
+    project = open_project(project_dir)
+    manifest = project.load_manifest()
+    target = Path(image)
+    reference_mod.reject_symlink_ancestors(target, "reference sheet")
+    if target.is_symlink():
+        raise ConfigError(f"Refusing to audit symlinked reference sheet: {target}")
+    sheet_layout = reference_mod.recorded_sheet_layout(target) or project.config.reference.layout
+    with _optional_qc_judge(project, llm_client) as (judge, skip_reason):
+        return reference_mod.audit_post_composition_reference_sheet(
+            target,
+            manifest,
+            replaced_panels,
+            judge=judge,
+            character_id=character,
+            state_id=state,
+            layout=sheet_layout,
+            min_score=min_score,
+            source_sidecar_path=source_sidecar_path,
+            write_sidecar=write_sidecar,
+            skip_reason=skip_reason,
+        )
+
+
+def _run_seed_domain_check(
+    project: Project,
+    manifest: Manifest,
+    photos: Sequence[Path],
+    llm_client: LLMClient | None,
+) -> UploadStyleDomainCheckResult:
+    with _optional_qc_judge(project, llm_client) as (judge, skip_reason):
+        check = reference_mod.check_upload_style_domain_mismatch(
+            list(photos)[: reference_mod.MAX_AUDIT_SOURCE_PHOTOS],
+            manifest=manifest,
+            judge=judge,
+            skip_reason=skip_reason,
+        )
+    if check.mismatch_detected and check.warning:
+        log.warning("Seeded reference domain warning: %s", check.warning)
+    return check
+
+
 def seed_reference_from_photos(
     project_dir: ProjectRef,
     photos: Sequence[Path],
@@ -1512,6 +1651,8 @@ def seed_reference_from_photos(
     count: int = 1,
     lock: bool = True,
     comfy_provider: ComfyEndpointProvider | None = None,
+    check_upload_domain: bool = False,
+    llm_client: LLMClient | None = None,
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
@@ -1530,9 +1671,14 @@ def seed_reference_from_photos(
         load_rgb_candidate(Path(photo), f"Seed photo #{idx + 1}")
 
     project = open_project(project_dir)
+    domain_check: UploadStyleDomainCheckResult | None = None
     if mode == "direct":
+        if check_upload_domain:
+            snapshot = project.load_manifest()
+            reference_mod.target_state(snapshot, state, character)
+            domain_check = _run_seed_domain_check(project, snapshot, photos, llm_client)
         with project.edit_manifest() as manifest:
-            return reference_mod.seed_from_photos(
+            result = reference_mod.seed_from_photos(
                 project,
                 manifest,
                 photos,
@@ -1545,6 +1691,7 @@ def seed_reference_from_photos(
                 count=count,
                 lock=lock,
             )
+        return replace(result, domain_check=domain_check) if domain_check is not None else result
 
     manifest = project.load_manifest()
     reference_mod.target_state(manifest, state, character)
@@ -1553,6 +1700,8 @@ def seed_reference_from_photos(
         raise ConfigError(
             f"Workflow '{templates['still'].name}' must bind 'reference_image' to seed from photos."
         )
+    if check_upload_domain:
+        domain_check = _run_seed_domain_check(project, manifest, photos, llm_client)
     budget = _build_run_budget(
         project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
     )
@@ -1575,6 +1724,8 @@ def seed_reference_from_photos(
             cancel_event=cancel_event,
             budget=budget,
         )
+        if domain_check is not None:
+            result = replace(result, domain_check=domain_check)
         if lock:
             project.save_manifest(manifest)
             return result

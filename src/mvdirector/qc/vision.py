@@ -3357,3 +3357,182 @@ class VisionJudge:
         )
         self.record_success()
         return verdict
+
+    def classify_source_portrait_medium(
+        self, photos: Path | Sequence[Path]
+    ) -> SourcePortraitMediumVerdict:
+        """Classify uploaded character portrait(s) as photorealistic, stylized, or unknown."""
+        validated = normalize_portrait_photos(photos)
+        total = len(validated)
+        content: list[dict[str, Any]] = []
+        for idx, photo in enumerate(validated, start=1):
+            label = (
+                "UPLOADED CHARACTER PORTRAIT:"
+                if total == 1
+                else f"UPLOADED CHARACTER PORTRAIT ({idx} of {total}):"
+            )
+            content += [text_block(label, cacheable=True), image_block(photo, cacheable=True)]
+        content.append(
+            text_block(
+                "Classify the uploaded portrait(s) as 'photorealistic', 'stylized', or 'unknown'."
+            )
+        )
+        verdict = call_complete_json(
+            self._llm,
+            system=_SOURCE_PORTRAIT_MEDIUM_SYSTEM,
+            content=content,
+            schema=SourcePortraitMediumVerdict,
+            cache_system=True,
+            max_tokens=512,
+            reasoning_effort="low",
+        )
+        self.record_success()
+        return verdict
+
+    def audit_post_composition_sheet(
+        self,
+        sheet_path: Path,
+        character: Character,
+        manifest: Manifest,
+        replaced_panels: Sequence[str],
+        *,
+        state_id: str | None = None,
+        layout: str = "row",
+    ) -> VisionVerdict:
+        """Run a single-pass consistency check on a sheet after verbatim panel replacement."""
+        if isinstance(
+            replaced_panels, (str, bytes, bytearray, memoryview, os.PathLike)
+        ) or not isinstance(replaced_panels, Sequence):
+            raise ValueError("replaced_panels must be a non-empty sequence of panel names.")
+        clean_replaced = ", ".join(
+            clean for p in replaced_panels if (clean := _sanitize_single_line(p, max_chars=40))
+        )
+        if not clean_replaced:
+            raise ValueError("replaced_panels must contain at least one panel name.")
+        st = resolve_character_state(character, state_id)
+        wardrobe_desc = (
+            merge_active_accessories_into_description(st.description, st.accessories) if st else ""
+        )
+        clean_style = " ".join((manifest.visual_bible.style or "").split())
+        mode_line = (
+            "Target style mode: realistic live-action"
+            if is_manifest_realistic_style(manifest)
+            else "Target style mode: stylized"
+        )
+        spec_lines = [
+            "POST-COMPOSITION CHARACTER TURNAROUND SHEET CHECK",
+            f"Character: {character.name or 'lead'} | Layout: {layout}",
+            f"Verbatim user-uploaded panels pasted after candidate audit: {clean_replaced}",
+            *([f"Appearance: {character.appearance}"] if character.appearance else []),
+            *([f"Wardrobe: {wardrobe_desc}"] if wardrobe_desc else []),
+            *([f"Target Look: {clean_style}"] if clean_style else []),
+            mode_line,
+        ]
+        verdict = call_complete_json(
+            self._llm,
+            system=_POST_COMPOSITION_SHEET_SYSTEM,
+            content=[
+                text_block("RECOMPOSED character reference turnaround sheet (post-paste):"),
+                image_block(sheet_path),
+                text_block("\n".join(spec_lines)),
+            ],
+            schema=VisionVerdict,
+            cache_system=True,
+            max_tokens=2048,
+            reasoning_effort="low",
+        )
+        self.record_success()
+        return verdict
+
+
+PortraitMedium = Literal["photorealistic", "stylized", "unknown"]
+_VALID_PORTRAIT_MEDIUMS: frozenset[str] = frozenset({"photorealistic", "stylized", "unknown"})
+
+_SOURCE_PORTRAIT_MEDIUM_SYSTEM = """Classify the rendering medium of the uploaded portrait(s) \
+into one 'medium' value:
+- 'photorealistic': genuine camera photos or live-action portraits (natural skin pores, optical
+  lens cues, real lighting). Studio/stage lighting, shallow bokeh, color grading, film grain, or
+  makeup are STILL 'photorealistic' — never misclassify a real camera photo as stylized.
+- 'stylized': clearly non-photographic art — 3D CG renders, glossy synthetic 3D art, anime/manga/
+  cel-shaded art, 2D illustrations, digital/oil/watercolor/ink paintings, vector/cartoon/comic art,
+  stop-motion/clay/puppet figures, or pixel art. If multiple portraits mix a photo with clearly
+  stylized art, return 'stylized' and note the mixed uploads in 'reason'.
+- 'unknown': ONLY when too blurry, occluded, or genuinely ambiguous to classify.
+Return 'medium', 'confidence' in [0.0, 1.0], brief 'style_summary', and brief visual 'reason'."""
+
+_POST_COMPOSITION_SHEET_SYSTEM = (
+    """SINGLE-PASS, NON-RETRYING consistency check on a recomposed character turnaround sheet where
+one or more panels were replaced verbatim with immutable user-uploaded portrait(s) AFTER initial
+candidate synthesis. Score 0 to 1:
+- spec_match: uniform rendering medium, surface finish, lighting, and framing across BOTH pasted
+  original panel(s) and synthesized panel(s). Fail (<= 0.4) and name offending panels in 'issues'
+  on any cross-panel domain split (e.g. glossy 3D CG/illustrated/anime pasted panel beside
+  photorealistic synthesized panels, or photographic pasted panel beside stylized panels).
+- artifact_free: no broken dividers, awkward crops, duplicate figures, or glaring paste seams.
+- character_match: consistent identity, hair, proportions, wardrobe, and finish across all panels.
+
+"""
+    + _SCORING_CALIBRATION
+    + """
+
+List concrete cross-panel splits in 'issues' (empty if coherent). In 'fix', give a user-level
+recommendation (e.g. restyle all angles into the project style instead of verbatim paste)."""
+)
+
+
+def _sanitize_single_line(value: Any, *, max_chars: int) -> str:
+    if value is None:
+        return ""
+    cleaned = " ".join(
+        "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in str(value)).split()
+    )
+    return cleaned if len(cleaned) <= max_chars else cleaned[: max_chars - 3].rstrip() + "..."
+
+
+class SourcePortraitMediumVerdict(BaseModel):
+    """Structured classification of an uploaded character portrait's rendering domain."""
+
+    model_config = ConfigDict(extra="ignore")
+    medium: PortraitMedium = "unknown"
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    style_summary: str = ""
+    reason: str = ""
+
+    @field_validator("medium", mode="before")
+    @classmethod
+    def _normalize_medium(cls, value: Any) -> PortraitMedium:
+        if isinstance(value, str):
+            norm = value.strip().lower().replace("-", "_").replace(" ", "_")
+            if norm in _VALID_PORTRAIT_MEDIUMS:
+                return norm  # type: ignore[return-value]
+        return "unknown"
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _normalize_confidence(cls, value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0.0
+        val = float(value)
+        return max(0.0, min(1.0, val)) if math.isfinite(val) else 0.0
+
+    @field_validator("style_summary", mode="before")
+    @classmethod
+    def _sanitize_summary(cls, value: Any) -> str:
+        return _sanitize_single_line(value, max_chars=180)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _sanitize_reason(cls, value: Any) -> str:
+        return _sanitize_single_line(value, max_chars=240)
+
+
+def normalize_portrait_photos(photos: Path | Sequence[Path]) -> list[Path]:
+    """Validate 1 to ``MAX_AUDIT_SOURCE_PHOTOS`` portrait image paths safely."""
+    if isinstance(photos, (bytes, bytearray, memoryview)) or photos is None:
+        raise ConfigError("Provide at least one source portrait image path.")
+    validated = validate_audit_source_photos(
+        [photos] if isinstance(photos, (Path, str, os.PathLike)) else photos  # type: ignore[list-item]
+    )
+    if not validated:
+        raise ConfigError("Provide at least one source portrait image path.")
+    return validated
