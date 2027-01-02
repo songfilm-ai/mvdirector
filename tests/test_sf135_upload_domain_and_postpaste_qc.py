@@ -420,13 +420,14 @@ def test_post_paste_provenance_invalidates_stale_passed_badge(tmp_path: Path) ->
     # and preserved under pre_replacement_scores so UIs never show pre-paste scores as current.
     for stale_key in ("score", "spec_match", "artifact_free", "character_match", "fix"):
         assert stale_key not in persisted
-    assert persisted["pre_replacement_score"] == 0.94
-    assert persisted["pre_replacement_scores"] == {
+    expected_scores = {
         "score": 0.94,
         "spec_match": 0.95,
         "artifact_free": 0.93,
         "character_match": 0.94,
     }
+    assert persisted["pre_replacement_score"] == 0.94
+    assert persisted["pre_replacement_scores"] == expected_scores
 
     # 2. Idempotent re-marking preserves original pre_replacement_passed & pre_replacement_scores.
     second = api.mark_reference_sheet_panels_replaced(recomposed_sheet, ["front", "face"])
@@ -436,26 +437,23 @@ def test_post_paste_provenance_invalidates_stale_passed_badge(tmp_path: Path) ->
     assert persisted_second is not None
     assert "score" not in persisted_second
     assert persisted_second["pre_replacement_score"] == 0.94
-    assert persisted_second["pre_replacement_scores"] == {
-        "score": 0.94,
-        "spec_match": 0.95,
-        "artifact_free": 0.93,
-        "character_match": 0.94,
-    }
+    assert persisted_second["pre_replacement_scores"] == expected_scores
+
+    # 2b. No-prior-sidecar sheet stays pre_replacement_passed=None & never fabricates pre_scores.
+    fresh = _write_png(tmp_path / "fresh_sheet.png", size=(640, 160))
+    ok = VisionVerdict(spec_match=0.9, artifact_free=0.9, character_match=0.9, issues=[])
+    r0 = api.mark_reference_sheet_panels_replaced(fresh, ["front"], post_composition_verdict=ok)
+    assert r0.pre_replacement_passed is None and r0.passed is True
+    for panels in (["front", "profile"], ["front", "profile"]):
+        again = api.mark_reference_sheet_panels_replaced(fresh, panels)
+        saved = api.read_reference_sheet_qc_sidecar(fresh)
+        assert again.pre_replacement_passed is None and again.passed is False
+        assert saved is not None and "score" not in saved and "pre_replacement_scores" not in saved
 
     # 3. Cannot forge passed=True without a post_composition_verdict.
-    with pytest.raises(ConfigError, match="without a post_composition_verdict"):
-        api.mark_reference_sheet_panels_replaced(
-            recomposed_sheet,
-            ["front"],
-            post_composition_passed=True,
-        )
-    with pytest.raises(ConfigError, match="without a post_composition_verdict"):
-        api.mark_reference_sheet_panels_replaced(
-            recomposed_sheet,
-            ["front"],
-            post_composition_status="passed",
-        )
+    for bad_kw in ({"post_composition_passed": True}, {"post_composition_status": "passed"}):
+        with pytest.raises(ConfigError, match="without a post_composition_verdict"):
+            api.mark_reference_sheet_panels_replaced(recomposed_sheet, ["front"], **bad_kw)  # type: ignore[arg-type]
 
 
 def test_non_retrying_post_composition_audit_warning_pass_and_fail_open(tmp_path: Path) -> None:

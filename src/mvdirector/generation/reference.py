@@ -2164,17 +2164,18 @@ def mark_reference_sheet_panels_replaced(
     else:
         existing = dict(_read_qc_sidecar_pair(target, strict=True)[1] or {})
 
+    base: dict[str, Any] = {} if existing.get("panels_replaced_post_audit") is True else existing
     pre_passed = (
         existing["pre_replacement_passed"]
         if isinstance(existing.get("pre_replacement_passed"), bool)
-        else (existing["passed"] if isinstance(existing.get("passed"), bool) else None)
+        else (base["passed"] if isinstance(base.get("passed"), bool) else None)
     )
     raw_pre = existing.get("pre_replacement_scores")
-    score_src = raw_pre if isinstance(raw_pre, dict) else existing
+    score_src = raw_pre if isinstance(raw_pre, dict) else base
     pre_scores = {
         k: round(float(score_src[k]), 4)
-        for k in (_QC_SCORE_KEYS if score_src is existing else score_src)
-        if isinstance(k, str) and _is_finite_number(score_src.get(k))
+        for k in _QC_SCORE_KEYS
+        if _is_finite_number(score_src.get(k))
     }
     raw_pre_score = existing.get("pre_replacement_score", pre_scores.get("score"))
     pre_score = float(raw_pre_score) if _is_finite_number(raw_pre_score) else None
