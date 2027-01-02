@@ -1467,6 +1467,27 @@ def _contains_token_seq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> b
     return any(haystack[i : i + n] == needle for i in range(len(haystack) - n + 1))
 
 
+def _raw_alnum_tokens(text: str) -> tuple[str, ...]:
+    """Like ``_plain_alnum_tokens`` but keeps letter case, so proper names can be told apart."""
+    folded = ascii_fold(text.replace("'s", " ").replace("\u2019s", " "))
+    return tuple("".join(ch if ch.isalnum() else " " for ch in folded).split())
+
+
+def _contains_name_seq(raw: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    """Match a casefolded name ``needle`` only where the source spells it capitalized.
+
+    A declared character name that is also an ordinary word ("Will", "Rose", "Hope") must not
+    strip a clause that uses the lowercase word ("eyes that will not look away", "rose petals").
+    """
+    n = len(needle)
+    if n == 0 or n > len(raw):
+        return False
+    folded = tuple(t.casefold() for t in raw)
+    return any(
+        folded[i : i + n] == needle and raw[i][:1].isupper() for i in range(len(raw) - n + 1)
+    )
+
+
 def _strip_uncast_close_up_characters(
     still_text: str,
     manifest: Manifest,
@@ -1532,23 +1553,30 @@ def _strip_uncast_close_up_characters(
             active_phrases.append(toks)
             active_tokens.update(toks)
 
-    uncast_phrases: list[tuple[str, ...]] = []
+    # Names match case-sensitively on their first token; role aliases are descriptors
+    # ("the drummer") and match case-insensitively.
+    uncast_name_phrases: list[tuple[str, ...]] = []
+    uncast_alias_phrases: list[tuple[str, ...]] = []
     for name_toks, alias_toks_list in uncast_entries:
         if name_toks and not all(t in active_tokens for t in name_toks):
-            uncast_phrases.append(name_toks)
+            uncast_name_phrases.append(name_toks)
             if len(name_toks) >= 2 and len(name_toks[0]) >= 3 and name_toks[0] not in active_tokens:
-                uncast_phrases.append((name_toks[0],))
+                uncast_name_phrases.append((name_toks[0],))
         for alias_toks in alias_toks_list:
             if not all(t in active_tokens for t in alias_toks):
-                uncast_phrases.append(alias_toks)
-    if not uncast_phrases:
+                uncast_alias_phrases.append(alias_toks)
+    if not uncast_name_phrases and not uncast_alias_phrases:
         return still_text
 
     def _has_uncast_only(fragment: str) -> bool:
         toks = _plain_alnum_tokens(fragment)
         if not toks:
             return False
-        if not any(_contains_token_seq(toks, p) for p in uncast_phrases):
+        raw = _raw_alnum_tokens(fragment)
+        if not (
+            any(_contains_name_seq(raw, p) for p in uncast_name_phrases)
+            or any(_contains_token_seq(toks, p) for p in uncast_alias_phrases)
+        ):
             return False
         return not any(_contains_token_seq(toks, p) for p in active_phrases)
 

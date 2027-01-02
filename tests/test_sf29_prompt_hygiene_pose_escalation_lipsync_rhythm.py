@@ -825,3 +825,34 @@ def test_planner_persists_tempo_bpm_and_steers_upbeat_batches_and_retries() -> N
     assert gesture_findings
     assert "composed stillness" not in gesture_findings[0].rewrite_guidance.lower()
     assert "grounded, open-eyed upper-body rhythm" in gesture_findings[0].rewrite_guidance.lower()
+
+
+def test_solo_closeup_strip_ignores_lowercase_words_that_match_uncast_names() -> None:
+    """Names that are also ordinary words only strip when the prose spells them as a name."""
+    shot = _make_shot(
+        "s001",
+        framing=Framing.CLOSE_UP,
+        characters=["lead"],
+        still_scene=(
+            "Maya Park tilts her chin, eyes that will not look away, rose petals drifting past. "
+            "Will watches from the doorway. Rose waits beside the amp."
+        ),
+    )
+    manifest = _make_manifest([shot], multi_cast=True)
+    manifest.characters["will"] = Character(name="Will Harper", appearance="Drummer in denim.")
+    manifest.characters["rose"] = Character(name="Rose", appearance="Bassist in a velvet coat.")
+    still = resolve_shot_intent(manifest, shot, kind=AssetKind.STILL).still_scene
+    assert "eyes that will not look away" in still
+    assert "rose petals drifting past" in still
+    assert "Will watches" not in still
+    assert "Rose waits" not in still
+    # Role aliases stay case-insensitive descriptors.
+    aliased = _make_shot(
+        "s002",
+        framing=Framing.CLOSE_UP,
+        characters=["lead"],
+        still_scene="Maya Park sings, The Guitarist tuning in the corner.",
+    )
+    assert "Guitarist" not in (
+        resolve_shot_intent(_make_manifest([aliased]), aliased, kind=AssetKind.STILL).still_scene
+    )
