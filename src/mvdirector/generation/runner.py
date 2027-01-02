@@ -151,9 +151,11 @@ from mvdirector.retry import (
     classify_video_lipsync_failure,
     detect_model_limit,
     evaluate_flf2v_static_pin,
+    has_consecutive_pose_mismatch,
     is_advisory_check,
     is_camera_or_framing_drift_failure,
     is_complex_timing_or_prop_motion,
+    is_content_refusal_error,
     is_escalation_chain_exhausted,
     is_hero_shot,
     is_vision_unretryable_failure,
@@ -7006,7 +7008,10 @@ class ShotRunner:
                         min_failures=1,
                     )
                 ]
-        if not rules:
+        pose_gravity = kind is AssetKind.STILL and has_consecutive_pose_mismatch(
+            shot.asset(kind), after_fallback=after_fallback
+        )
+        if not rules and not pose_gravity:
             return None
         req_audio = router.effective_requires_audio(shot, kind)
         state = shot.asset(kind)
@@ -7030,18 +7035,51 @@ class ShotRunner:
                     return False
             return True
 
-        return select_escalation_profile(
-            state,
-            rules,
-            current_profile.profile_id,
-            router.profiles.keys(),
-            after_fallback=after_fallback,
-            policy_allows=router.allows,
-            capability_check=_escalation_eligible,
-            is_hero=is_hero_shot(
-                shot, opening_seconds=self._project.config.planning.opening_seconds
-            ),
+        selected = (
+            select_escalation_profile(
+                state,
+                rules,
+                current_profile.profile_id,
+                router.profiles.keys(),
+                after_fallback=after_fallback,
+                policy_allows=router.allows,
+                capability_check=_escalation_eligible,
+                is_hero=is_hero_shot(
+                    shot, opening_seconds=self._project.config.planning.opening_seconds
+                ),
+            )
+            if rules
+            else None
         )
+        if selected is not None or not pose_gravity:
+            return selected
+
+        # Consecutive POSE_MISMATCH stills (neutral turnaround pose gravity): escalate to an
+        # alternate eligible image profile when no explicit escalation rule matched.
+        prior_cycle = [
+            a
+            for a in state.pass_attempts(after_fallback=after_fallback)
+            if a.number > state.strategy_reset_through
+        ]
+        visited = {
+            a.profile_id
+            for a in prior_cycle
+            if a.profile_id is not None and (a.error is None or is_content_refusal_error(a.error))
+        }
+        visited.add(current_profile.profile_id)
+        multi_cast = shot.type.shows_singer and len(self._manifest.visible_characters(shot)) >= 2
+        for pid, prof in router.profiles.items():
+            if pid in visited or prof.capabilities.modality != "image":
+                continue
+            if pid.startswith(("draft", "skin_fix", "upscale", "plates")):
+                continue
+            if shot.type.shows_singer and not prof.template.accepts("reference_image"):
+                continue
+            if multi_cast and not prof.template.accepts("reference_image_2"):
+                continue
+            if router.allows(pid) and _escalation_eligible(pid):
+                return pid
+        return None
 
     def _escalation_chain_exhausted(
         self,

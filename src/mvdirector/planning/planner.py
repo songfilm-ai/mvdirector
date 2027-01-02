@@ -9963,6 +9963,7 @@ def _ask_for_batch(
         else None
     )
     has_fast_lipsync = False
+    has_upbeat_lipsync = False
     has_section_set_constraints = False
     batch_absent_stems: set[StemAutopsyStem] = set()
     for s in batch:
@@ -9971,6 +9972,12 @@ def _ask_for_batch(
             f" (was {last_pace})" if last_pace is not None and pace != last_pace else ""
         )
         last_pace = pace
+        if s.type is ShotType.LIPSYNC and (
+            (shot_tempo is not None and shot_tempo >= 105.0 and s.intensity >= 0.45)
+            or (shot_tempo is not None and shot_tempo >= 118.0 and s.intensity >= 0.35)
+            or s.intensity >= 0.60
+        ):
+            has_upbeat_lipsync = True
         density_hint = ""
         if s.type is ShotType.LIPSYNC and (s.lyrics or "").strip():
             syl_rate = tuning_mod.shot_syllable_rate(s.lyrics, s.duration)
@@ -10079,15 +10086,24 @@ def _ask_for_batch(
             "shoulders with hands relaxed at the sides out of frame rather than stiff spoken "
             "recitation)."
         )
+    if has_upbeat_lipsync:
+        tempo_note = f"tempo={shot_tempo:.0f} BPM, " if shot_tempo is not None else ""
+        lines.append(
+            f"UPBEAT / RHYTHMIC LIP-SYNC GUIDANCE ({tempo_note}elevated energy): "
+            "On active lipsync shots, keep the performer's eyes open and engaged with grounded, "
+            "beat-locked upper-body rhythm (natural head nods, subtle torso sway, responsive "
+            "brows, and breath phrasing); avoid rigid frozen holds or closed-eye trance postures."
+        )
     if stationary_lipsync:
         lines.append(
             "STATIONARY LIP-SYNC PROFILE GUIDANCE: For lipsync shots routed to a stationary "
             "camera profile (supports_camera_motion=false), stage still_prompt in a poised, "
             "planted upper-torso stance (never 'mid-stride' walking toward the lens on chest-up "
             "portraits) and keep motion_prompt anchored to a held frame with natural singing, "
-            "expressive eyes/brows matching the section's emotion, subtle breathing, and grounded "
-            "head/shoulder poise—avoid walking, striding, or active camera travel (pan, dolly, "
-            "crane, tracking, retreating, or orbit). Reserve walking, striding, and "
+            "open engaged eyes, expressive brows matching the section's emotion, subtle breathing, "
+            "and grounded upper-body rhythm/head poise matching the song's tempo and energy "
+            "(never a rigid frozen hold)—avoid walking, striding, or active camera travel (pan, "
+            "dolly, crane, tracking, retreating, or orbit). Reserve walking, striding, and "
             "retreating-camera tracking shots for 'performance' shots instead. Compensate for "
             "the held camera across consecutive stationary lipsync shots by deliberately varying "
             "framing (close_up vs. medium_close), camera angle (>=30 degrees), off-center "
@@ -13432,6 +13448,12 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
         else:
             regime = "normal"
         effort_tier = _compute_vocal_effort_tier(shot, analysis, regime, clamped_intensity)
+        raw_bpm = analysis.tempo_bpm if analysis is not None else 0.0
+        persisted_bpm = (
+            round(float(raw_bpm), 2)
+            if (not isinstance(raw_bpm, bool) and math.isfinite(raw_bpm) and raw_bpm > 0.0)
+            else None
+        )
         vocal_dynamics = VocalDynamics(
             delivery_regime=regime,
             effort_tier=effort_tier,
@@ -13441,6 +13463,7 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
             intensity=clamped_intensity,
             pre_onset_silence_seconds=pre_onset_silence,
             sustained_vowel=has_sustained_vowel,
+            tempo_bpm=persisted_bpm,
         )
 
     return _ShotCueBundle(

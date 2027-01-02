@@ -51,6 +51,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     current_motion_facts,
+    effective_vocal_effort_tier,
     sanitize_prompt_text,
     update_shot_spec,
     validate_retry_override_for_kind,
@@ -1128,6 +1129,44 @@ def _is_unactionable_score_only_failure(failed_checks: Sequence[CheckResult]) ->
     )
 
 
+POSE_GRAVITY_REPAIR_INSTRUCTION = (
+    "Restage the subject into the requested dynamic physical pose with active torso angle, "
+    "natural weight shift, and expressive limb placement while preserving character identity, "
+    "wardrobe, lighting, and set layout."
+)
+
+
+def has_pose_mismatch_failure(qc: QCReport | None) -> bool:
+    """True when ``qc`` failed with structured ``DefectTag.POSE_MISMATCH`` (never prose parsing)."""
+    if qc is None or qc.passed:
+        return False
+    return any(
+        (c.hard or c.weight > 0.0)
+        and not is_vision_unverified_check(c)
+        and DefectTag.POSE_MISMATCH in c.defect_tags
+        for c in qc.failed_checks
+    )
+
+
+def has_consecutive_pose_mismatch(
+    state: AssetState,
+    *,
+    after_fallback: bool = False,
+    min_streak: int = 2,
+) -> bool:
+    """True when the latest ``min_streak`` evaluated attempts all failed on ``POSE_MISMATCH``."""
+    if min_streak < 1:
+        return False
+    evaluated = [
+        a
+        for a in state.pass_attempts(after_fallback=after_fallback)
+        if a.number > state.strategy_reset_through and a.error is None and a.qc is not None
+    ]
+    if len(evaluated) < min_streak:
+        return False
+    return all(has_pose_mismatch_failure(a.qc) for a in evaluated[-min_streak:])
+
+
 def _has_structural_still_failure(failed_checks: Sequence[CheckResult]) -> bool:
     """True when a failed still needs fresh framing/angle/lighting/pose rather than an edit."""
     for check in failed_checks:
@@ -1307,6 +1346,48 @@ class RetryPolicy:
                 seed=self.seed_for(shot, kind, number),
                 target_profile_id=available_escalation,
             )
+        if (
+            kind is AssetKind.STILL
+            and not has_note
+            and has_consecutive_pose_mismatch(state, after_fallback=after_fallback)
+        ):
+            prior_repairs = any(
+                a.error is None and a.strategy is RetryStrategy.REPAIR_STILL for a in cycle_prior
+            )
+            if (
+                can_repair
+                and self._config.in_place_repair
+                and last_non_error is not None
+                and last_non_error.path is not None
+                and not prior_repairs
+            ):
+                log.info(
+                    "%s still: escalating after consecutive POSE_MISMATCH failures to "
+                    "pose-restaging repair pass (no alternate still profile available)",
+                    shot.id,
+                )
+                return AttemptPlan(
+                    number=number,
+                    strategy=RetryStrategy.REPAIR_STILL,
+                    seed=self.seed_for(shot, kind, number),
+                    repair_instruction=POSE_GRAVITY_REPAIR_INSTRUCTION,
+                )
+            if (
+                not user_owned
+                and RetryStrategy.REWRITE_PROMPT in self._config.strategies
+                and prior_rewrites < 2
+            ):
+                log.info(
+                    "%s still: escalating after consecutive POSE_MISMATCH failures to "
+                    "structural pose rewrite",
+                    shot.id,
+                )
+                return AttemptPlan(
+                    number=number,
+                    strategy=RetryStrategy.REWRITE_PROMPT,
+                    seed=self.seed_for(shot, kind, number),
+                    structural_simplify=True,
+                )
         if conditioning_preempt:
             return AttemptPlan(
                 number=number,
@@ -1955,11 +2036,32 @@ class RetryPolicy:
                     "- Keep the character staged as a dark/rim-lit silhouette (do not brighten "
                     "the front face)."
                 )
+            if kind is AssetKind.STILL and has_pose_mismatch_failure(last_report):
+                invariants.append(
+                    "- POSE_MISMATCH recovery: rewrite still_scene in purely affirmative visual "
+                    "phrasing with concrete dynamic physical pose verbs (weight shift, torso "
+                    "angle, active limb placement) to break neutral turnaround pose gravity; "
+                    "never write 'no <object>' negative-noun phrases."
+                )
             if shot.type is ShotType.LIPSYNC:
                 invariants.append(
                     "- Active LIPSYNC shot: preserve unobstructed frontal/3/4 singing mouth; "
                     "never write 'lips closed' or 'mouth closed'."
                 )
+                if kind is AssetKind.VIDEO:
+                    vd = shot.vocal_dynamics
+                    bpm = vd.tempo_bpm if vd is not None else None
+                    effort_tier = effective_vocal_effort_tier(vd, shot.intensity)
+                    if effort_tier != "intimate" and (
+                        (bpm is not None and bpm >= 105.0 and shot.intensity >= 0.45)
+                        or (bpm is not None and bpm >= 118.0 and shot.intensity >= 0.35)
+                        or shot.intensity >= 0.60
+                    ):
+                        invariants.append(
+                            "- Upbeat/rhythmic LIPSYNC shot: direct open-eyed, grounded "
+                            "upper-body rhythm and natural head phrasing matching the tempo "
+                            "and energy; never write rigid frozen holds or closed-eye stillness."
+                        )
             if staging.is_hands_detail:
                 invariants.append(
                     "- Hands-only detail insert: keep camera_move=static and never pull back, "

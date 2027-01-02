@@ -263,7 +263,7 @@ def test_minimal_identity_anchor_carries_appearance_wardrobe_and_exact_cast_coun
     assert "charcoal denim jacket" in prompt
     # Exact cast count prevents strangers or duplicated singers (#4 / #5)
     assert "Exactly 3 performers" in prompt
-    assert "no duplicates/extras" in prompt
+    assert "sole figures in frame" in prompt
 
     # Negative boundary: crowd prompt uses foreground-distinct phrasing instead of forbidding extras
     crowd_shot = shot.model_copy(deep=True)
@@ -279,7 +279,7 @@ def test_minimal_identity_anchor_carries_appearance_wardrobe_and_exact_cast_coun
     )
     crowd_prompt = render_still_prompt(crowd_resolved, dialect=dialect)
     assert "All 3 named foreground performers" in crowd_prompt
-    assert "no duplicates/extras" not in crowd_prompt
+    assert "sole figures in frame" not in crowd_prompt
 
 
 def test_autogrow_slot_alignment_matches_graph_order_and_balances_multi_char_refs(
