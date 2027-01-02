@@ -341,6 +341,14 @@ def _tok_core(raw: str) -> str:
     return raw.strip(",;:()\"'\u2018\u2019\u201c\u201d").lower()
 
 
+def _is_possessive_token(raw: str) -> bool:
+    """Return True for singular (``'s``/``’s``) or plural (``s'``/``s’``) possessive tokens."""
+    cleaned = raw.strip(',;:()"\u201c\u201d').lower()
+    if cleaned.startswith(("'", "\u2018")):
+        return False
+    return cleaned.endswith(("'s", "\u2019s", "s'", "s\u2019"))
+
+
 def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
     """Remove one ``_FRAMING_ANY_RE`` match conservatively without deleting subjects or verbs."""
     m_start, m_end = match.span()
@@ -461,7 +469,7 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
             is_short_lead = (
                 len(seg_tokens) == 1
                 and not mid_clause_proper_noun
-                and not first_core.endswith(("'s", "\u2019s"))
+                and not _is_possessive_token(first_raw)
             ) or (
                 len(seg_tokens) == 2
                 and (first_core in ("a", "an") or _tok_core(seg_tokens[1][2]) == "angle")
@@ -477,9 +485,10 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
                 if is_short_lead:
                     del_start = seg_tokens[0][0]
                     consume_of = True
-                elif _tok_core(seg_tokens[-1][2]).endswith(("'s", "\u2019s")):
-                    # Possessive before "<framing> of" ("Maya's close-up of the guitar"): strip
-                    # only the framing term without injecting a stray comma.
+                elif _is_possessive_token(seg_tokens[-1][2]):
+                    # Possessive before "<framing> of" ("Maya's close-up of the guitar",
+                    # "The dancers' wide shot of the stage"): strip only the framing term
+                    # without injecting a stray comma.
                     del_start = m_start
                     consume_of = False
                 else:
@@ -490,6 +499,8 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
     if mid_clause_of_comma:
         before = text[:del_start].rstrip(" \t")
         after = text[after_of:]
+        if not before or before[-1] in ",;:\u2014\u2013-":
+            return f"{before} {after}" if before else after
         return f"{before}, {after}"
 
     if consume_of:

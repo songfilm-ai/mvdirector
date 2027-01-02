@@ -462,6 +462,35 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "Maya\u2019s close-up of the guitar glows.",
             "Maya\u2019s of the guitar glows.",
         ),
+        (
+            "The dancers' wide shot of the stage fades.",
+            "The dancers' of the stage fades.",
+        ),
+        (
+            "The dancers\u2019 wide shot of the stage fades.",
+            "The dancers\u2019 of the stage fades.",
+        ),
+        (
+            "Dancers' wide shot of the stage fades.",
+            "Dancers' of the stage fades.",
+        ),
+        # in/inside/framed + of wrappers and dash-preceded seams.
+        (
+            "Inside an extreme close-up of the ring, sparks fly.",
+            "The ring, sparks fly.",
+        ),
+        (
+            "Framed in a tight close-up of his eyes, tears fall.",
+            "His eyes, tears fall.",
+        ),
+        (
+            "Maya whispers (in a close-up of her lips) softly.",
+            "Maya whispers (her lips) softly.",
+        ),
+        (
+            "Elena pauses \u2014 in a close-up of her hands.",
+            "Elena pauses \u2014 her hands.",
+        ),
         # Non-in/inside prepositions with direct article + framing + of keep the preposition.
         (
             "Under an extreme close-up of her lips, the words form.",
