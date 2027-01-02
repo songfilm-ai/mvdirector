@@ -41,6 +41,8 @@ You can expect an acknowledgment within 72 hours and a coordinated fix before pu
    Optional `<project>/.env` files created by `mvd setup` are written atomically with owner-only `0600` permissions, automatically added to `<project>/.gitignore`, read with `O_NOFOLLOW` symlink rejection, `O_NONBLOCK` (so a FIFO is rejected instead of blocking `mvd setup`) and a 64 KiB cap, never mutate `os.environ` (preventing cross-project secret leaks in multi-project hosts like `mvd mcp`), always yield to explicit shell environment variables, and only permit standard LLM key names (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), `COMFY_*`, and safe `MVD_*` names (explicitly rejecting `MVD_ALLOWED_ENV_VARS`, `MVD_MCP_TOKEN`, `MVD_BIND_ADDR`, `MVD_MEDIAPIPE_CACHE_DIR`, `MVD_SYNCNET_CACHE_DIR`, `PATH`, `AWS_*`, etc.).
 8. **Review UI Rendering (`mvdirector.review.app`):**
    Lyrics, chapter titles/artists/tags/themes and the project title come from user files, transcription or an LLM, so `mvd review` escapes every Markdown-significant character (plus Streamlit `:directive[...]` and `$` LaTeX markers) before rendering. Untrusted text cannot inject remote images (browser beacons), links or formatting into the reviewer's page.
+9. **Reference Layout Sidecars (`mvdirector.generation.reference`, since v2.19.0):**
+   `<image>.layout.json` sheet metadata sidecars are opened with `O_NOFOLLOW` and `O_NONBLOCK`, must be regular files (symlinks, FIFOs and other non-files are refused, and `fstat` is re-checked after opening), and are capped at 16 KiB. Only allowlisted layouts and panel names are accepted; an invalid sidecar is ignored or rejected rather than trusted.
 
 ---
 
