@@ -2,9 +2,9 @@
 
 How the lip-synced music video pipeline works, how its code is organized, and how to change it.
 
-Version 2.19.0 (Stable Release, Manifest Schema v2). Updated January 2027\.
+Version 2.20.0 (Stable Release, Manifest Schema v2). Updated January 2027\.
 
-> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, [Pipeline, Assets, Quality Checks & Review](docs/pipeline-and-qc.md) for full v2.19.0 feature coverage, and [Architecture, System Internals & Development](docs/architecture.md) for the layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
+> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, [Pipeline, Assets, Quality Checks & Review](docs/pipeline-and-qc.md) for full v2.20.0 feature coverage, and [Architecture, System Internals & Development](docs/architecture.md) for the layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
 
 # **Summary**
 
@@ -22,7 +22,7 @@ Four design decisions shape the rest of the system:
 
 ## **Verification status**
 
-`mvdirector` `v2.19.0` is a **stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
+`mvdirector` `v2.20.0` is a **stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
 
 In addition, the repository includes an extensive automated test suite (`pytest`, `ruff`, `mypy`, JSON Schema checks, and security/QA regressions) covering full-pipeline execution against a fake ComfyUI server with real `ffmpeg`, socket-level tests against a fake multi-protocol LLM server (OpenAI, Ollama, Gemini), MCP server transport and security boundaries, and ComfyUI version-agnostic HTTP/workflow parsing. Default QC thresholds remain starting points that should be calibrated on your own labeled clips (`mvd calibrate`), and singing lip-sync quality depends on the ComfyUI video/lip-sync model you choose (for tight singing mouth sync, pair your workflow with a dedicated audio-conditioned lip-sync model).
 
@@ -367,7 +367,7 @@ flowchart LR
 
 4. Classify each shot. It starts as `lipsync` when at least `video.lipsync_min_vocal_fraction` (default `0.25`) overlaps a vocal window (otherwise `performance`), before polyphonic solo routing (`planning.suppress_polyphonic_lipsync`), sustained-note cutaway splitting (`planning.cap_sustained_lipsync`), and `planning.max_lipsync_share` (default `0.35`) thin excess sung shots into cutaways (protecting choruses, hooks, and the final sung shot).
 
-5. Attach lyrics (a line belongs to the shot that contains its midpoint), the mean bar intensity, `Shot.vocal_dynamics`, and the song section in progress at the shot's midpoint.
+5. Attach lyrics (a line belongs to the shot that contains its midpoint), the mean bar intensity, `Shot.vocal_dynamics` (including the track's `tempo_bpm` since v2.20.0, which drives the upbeat lip-sync rhythm cue), and the song section in progress at the shot's midpoint.
 
 6. Compute the audio slice, which is the shot plus `video.handle_seconds` on each side (plus any `AudioSlice.mute_spans`), and the frame count: the smallest `multiple * n + offset` (defaults `8n + 1`, or the routed workflow profile's `temporal.quantizer`) that covers the slice at the project frame rate.
 
@@ -399,6 +399,10 @@ The model's reply is advice that code constrains, so a poor reply cannot break t
 * A shot's wardrobe state is what is worn in its first frame. A costume change can play out inside a clip, and the next shot then uses the new state.
 
 * Shots the model leaves out (or a batch that fails direction) get rule-based direction, so the manifest is always complete.
+
+* Background extras follow the typed `SetDesign.inhabited_background` / `ShotSpec.inhabited_background` flags (v2.20.0), never prose: code suppresses them in Mix Mode and on lip-sync, close-up, tight-insert, hands-only, uninhabited B-roll, over-the-shoulder and receding-crowd shots, and on `expected_extra_faces: false`.
+
+* On solo singer close-ups, still-prompt clauses that name only another declared character are dropped (v2.20.0), so an uncast co-star cannot appear in the frame.
 
 ## **How generation prompts are built (Prompt Pipeline v2.0)**
 
@@ -488,6 +492,7 @@ flowchart TD
 | Attempt 2 (default ladder) | `new_seed` | Same prompt, new seed. |
 | Attempt 3 | `rewrite_prompt` | The LLM rewrites the prompt from the last failure's issues and fix hints. Without an LLM, the hints are appended to the prompt. |
 | Attempt 4 and later | `adjust_params` | Applies `retry.adjust_params` (default: 40 steps) as parameter overrides. The last strategy in the ladder repeats. |
+| Two consecutive still failures tagged `POSE_MISMATCH` (v2.20.0) | `escalate_profile`, else `repair_still`, else `rewrite_prompt` | Switches to an untried, policy-allowed image profile that accepts the character references, even without a `retry.profile_escalations` rule. Without one, a single pose-restaging in-place repair per cycle, or a structural rewrite with concrete pose verbs. |
 
 Seeds are derived from the project seed, shot id, asset kind and attempt number, so any attempt can be reproduced from the manifest. When attempts run out, the best attempt is kept as the selected one: attempts without a hard failure rank first, then the highest score. The ladder is configurable through `retry.strategies`.
 
@@ -586,7 +591,7 @@ flowchart LR
 | `sharpness` | No | Variance of the Laplacian of a 512 px grayscale copy. 40 scores 0 and 150 scores 1\. | Never. |
 | `face_present` | Yes | At least one face is found (singer shots). | No face analyzer, silhouette/overhead/hands-only insert, stylized non-human ref, or distant/obscured performance shot. |
 | `face_framing` | Lip-sync or oversized: Yes | Face height within `[min_face_fraction, max_face_fraction]` for the framing (min: close-up 30%, medium close 18%, medium 9%, wide 3%; max: 90%, 45%, 25%, 10%). | No face analyzer (or skipped with `face_present`). |
-| `no_people` | Yes | Rejects unexpected faces (`>= broll_max_face_fraction`, default 4%) in uninhabited `broll` cutaways. | Non-broll shot or no face analyzer. |
+| `no_people` | Yes | Rejects unexpected faces (`>= broll_max_face_fraction`, default 4%) in uninhabited `broll` cutaways. | Non-broll shot, no face analyzer, or a resolved `inhabited_background` shot (v2.20.0). |
 | `identity` | Yes | Face-embedding cosine similarity to the reference sheet (`qc.face_backend: insightface`: hard `< 0.30`, full at `0.55`) or Vision LLM face-crop matching under default `mediapipe` when `qc.vision_identity: true` (hard `< 0.50`, full at `0.80`). | `mediapipe` with `vision_identity: false` or vision off, no reference/face, or b-roll. |
 | `lipsync_still_readiness` | Opt-in (`lipsync_still_readiness_hard`) | Deterministic mouth-openness (`<= 0.05`) and yaw (`<= 28 deg`) check before pre-onset silence (`>= 0.15 s`) on `lipsync` stills. | Non-lipsync shot, short pre-onset silence, or no landmarker. |
 | `hand_anatomy_crop` | Opt-in (`hand_crop_check` + `hand_crop_hard`) | Batched native-resolution hand-crop VLM anatomy trace on MediaPipe-detected hands (weight 0). | Disabled or no hand detected. |
@@ -595,6 +600,8 @@ flowchart LR
 | `vision_artifacts` | Yes | Vision LLM (`vision_hard_min`: `0.50` stills): hands, limbs, faces, proportions, prop fusion, text/watermarks. | Same as `vision_spec`. |
 | `vision_character` | Yes | Vision LLM (`vision_character_hard_min`: `0.40` stills), shown the reference sheet: same person, correct wardrobe/accessories, asymmetric marks. | Same as `vision_spec`, or b-roll. |
 | `vision_trademark` | Opt-in (`trademark_bleed_hard`) | Advisory (weight 0) unrequested brand/network logos or watermarks from the same Vision LLM call. | Same as `vision_spec`. |
+
+Since v2.20.0, `vision_spec` on solo singer shots also applies a cast-parity rule: an unrequested blurred foreground head, extra shoulder or cloned copy of the performer hard-fails with `defect_tags: ['subject_count']` (frames 2..N only on approved-Frame-1 video). Shots with a resolved `inhabited_background` accept soft-focus background figures and fail only a cloned hero or an intruding foreground figure.
 
 ## **Video checks**
 
@@ -732,6 +739,8 @@ flowchart LR
 4. Concatenate the clips (`-an`, stream copy when post-concat passes are off; single re-encode when global `color_grade`, `halation_strength`, `film_grain`, `paper_grain_strength`, `same_set_color_match`, or `color_drift_correction` is enabled; using relative filenames in `clips.txt` without `-safe 0`), run the advisory duplicate-clip guard (`qc/dedup.py`), then mux the original mix as AAC at 320 kbps with `-shortest -t <video_duration>`, `+faststart`, optional `sfx_path` ducking, and `audio_true_peak_guard` (-1.0 dBTP). Generated video audio is never used, and `mvd assemble` never modifies `manifest.json`. Optional flags emit `timeline.json` (`video.emit_timeline`, consumed by `mvd post`) and `.srt`/`.vtt`/`.chapters.txt` sidecars (`video.emit_captions`, `video.emit_chapters`). In `mode: mix`, `mix_assemble.py` builds circular loop segments per chapter cached under `assets/segments/`.
 
 The default output is `output/<title>.mp4`. A forced or `--draft` build adds a `_draft` suffix.
+
+In Mix Mode, `mix_assemble.py` stream-copies the cached chapter segments instead. Since v2.20.0 it checks free disk space before the final mux: `+faststart` with at least 2.5× the estimated output free, the optional `reclaim_disk` hook and then a single-pass MP4 between 1.15× and 2.5×, and a `MediaToolError` before `ffmpeg` runs below 1.15×. A mid-mux ENOSPC is retried once in single-pass mode, and `prune_segments_after_mux=True` deletes the run's chapter segments after a successful mux.
 
 # **Configuration reference**
 

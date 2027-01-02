@@ -43,6 +43,8 @@ You can expect an acknowledgment within 72 hours and a coordinated fix before pu
    Lyrics, chapter titles/artists/tags/themes and the project title come from user files, transcription or an LLM, so `mvd review` escapes every Markdown-significant character (plus Streamlit `:directive[...]` and `$` LaTeX markers) before rendering. Untrusted text cannot inject remote images (browser beacons), links or formatting into the reviewer's page.
 9. **Reference Layout Sidecars (`mvdirector.generation.reference`, since v2.19.0):**
    `<image>.layout.json` sheet metadata sidecars are opened with `O_NOFOLLOW` and `O_NONBLOCK`, must be regular files (symlinks, FIFOs and other non-files are refused, and `fstat` is re-checked after opening), and are capped at 16 KiB. Only allowlisted layouts and panel names are accepted; an invalid sidecar is ignored or rejected rather than trusted.
+10. **Reference QC Sidecars & Mix Segment Pruning (since v2.20.0):**
+    Reference-sheet `<image>.qc.json` sidecars (and legacy `<stem>.qc.json`) are read only as bounded regular files and written or removed only after refusing symlinked sidecars, symlinked ancestors and non-regular files; a post-composition `passed` badge cannot be recorded without a Vision verdict. Uploaded portraits passed to the style-domain check get the same validation as source-photo audits (regular, non-symlinked, decodable images) before any model call. Mix Mode's `prune_segments_after_mux` deletes only non-symlinked chapter segments and stamps that resolve inside `assets/segments/`, and stale `.part.mp4` cleanup skips symlinks and files owned by a live process.
 
 ---
 

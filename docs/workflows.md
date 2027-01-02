@@ -232,3 +232,10 @@ retry:
       on_failed_checks: [lipsync, silence_mouth_closure]
       to_profiles: [lipsync_b]
 ```
+
+Implicit still escalation (since v2.20.0): when two consecutive QC-evaluated still attempts fail with the
+typed `POSE_MISMATCH` defect tag and no `profile_escalations` rule matches, the runner tries another
+`image` profile that has not been used in the current retry cycle, is allowed by `policy`, is not a
+`draft*`, `skin_fix*`, `upscale*` or `plates*` profile, binds `reference_image` on singer shots and
+also `reference_image_2` on multi-character singer stills. If none qualifies, the retry ladder repairs or
+rewrites the still instead.
