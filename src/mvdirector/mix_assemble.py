@@ -11,14 +11,19 @@ single track splices into a 60-to-90+ minute video in seconds without re-encodin
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import math
 import os
 import random
+import shutil
+import stat
 import tempfile
-from collections.abc import Collection, Sequence
+import threading
+import time
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,7 +38,7 @@ from mvdirector.audio.tracklist import (
     format_youtube_chapters,
 )
 from mvdirector.config import MixConfig, MixHudConfig
-from mvdirector.errors import ConfigError, MVDError
+from mvdirector.errors import ConfigError, MediaToolError, MVDError
 from mvdirector.models import Manifest, MixChapter
 from mvdirector.planning.mix_planner import (
     compute_visual_act_groups,
@@ -52,6 +57,318 @@ _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
 )
+
+# 320 kbps AAC = 40,000 bytes/sec; ~2% MP4 container/index overhead.
+_MIX_AUDIO_BYTES_PER_SECOND = 320_000 // 8
+_MUX_CONTAINER_OVERHEAD_RATIO = 1.02
+# -movflags +faststart writes a full pass and shifts/rewrites the file during finalization
+# (~2x output footprint on CoW/overlayfs/tmp-rewrite mounts); 2.5x gives safe headroom.
+_FASTSTART_HEADROOM_MULTIPLIER = 2.5
+# Single-pass MP4 (trailing moov) writes the file once; 1.15x covers container/AAC variance.
+_SINGLE_PASS_HEADROOM_MULTIPLIER = 1.15
+
+# A part file owned by another process (or a legacy unowned one) is only treated as orphaned once
+# nothing has written to it for this long: PID liveness is host- and PID-namespace-local, so a
+# live mux in another container sharing the volume looks dead from here. An active mux keeps
+# bumping the mtime, including during the +faststart rewrite.
+_FOREIGN_PART_MIN_IDLE_SECONDS = 10 * 60
+
+_ACTIVE_MUX_PARTS_LOCK = threading.Lock()
+_ACTIVE_MUX_PARTS: set[Path] = set()
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True when ``pid`` refers to a live process on this host."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class MixDiskSpacePlan:
+    """Pre-flight free-disk assessment for final Mix Mode MP4 muxing."""
+
+    free_bytes: int
+    estimated_output_bytes: int
+    faststart_required_bytes: int
+    single_pass_required_bytes: int
+    use_faststart: bool
+    sufficient: bool
+
+
+def _format_bytes(num_bytes: int) -> str:
+    """Format a byte count in human-readable IEC units (B, KiB, MiB, GiB, TiB)."""
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _is_enospc_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` (or a chained cause) indicates an ENOSPC failure."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and cur.errno == errno.ENOSPC:
+            return True
+        msg = str(cur).lower()
+        if "no space left on device" in msg or "error code: -28" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def estimate_mix_output_bytes(
+    segment_paths: Sequence[Path],
+    video_seconds: float,
+) -> int:
+    """Estimate final muxed MP4 bytes from stream-copied chapter segments + 320 kbps AAC audio."""
+    segments_bytes = 0
+    for seg_path in segment_paths:
+        try:
+            st = seg_path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+            segments_bytes += st.st_size
+    safe_seconds = (
+        float(video_seconds)
+        if (
+            isinstance(video_seconds, (int, float))
+            and not isinstance(video_seconds, bool)
+            and math.isfinite(video_seconds)
+            and video_seconds > 0.0
+        )
+        else 0.0
+    )
+    audio_bytes = math.ceil(safe_seconds * _MIX_AUDIO_BYTES_PER_SECOND)
+    raw_total = segments_bytes + audio_bytes
+    if raw_total <= 0:
+        return 0
+    return math.ceil(raw_total * _MUX_CONTAINER_OVERHEAD_RATIO)
+
+
+def check_mix_mux_disk_space(
+    output_dir: Path,
+    estimated_output_bytes: int,
+    *,
+    faststart_multiplier: float = _FASTSTART_HEADROOM_MULTIPLIER,
+    single_pass_multiplier: float = _SINGLE_PASS_HEADROOM_MULTIPLIER,
+) -> MixDiskSpacePlan:
+    """Check free space on ``output_dir``'s mount and choose ``+faststart`` vs. single-pass mux."""
+    if (
+        isinstance(estimated_output_bytes, bool)
+        or not isinstance(estimated_output_bytes, int)
+        or estimated_output_bytes < 0
+    ):
+        raise ValueError(
+            f"estimated_output_bytes must be a non-negative integer, got {estimated_output_bytes!r}"
+        )
+    for name, mult in (
+        ("faststart_multiplier", faststart_multiplier),
+        ("single_pass_multiplier", single_pass_multiplier),
+    ):
+        if (
+            isinstance(mult, bool)
+            or not isinstance(mult, (int, float))
+            or not math.isfinite(mult)
+            or mult <= 0.0
+        ):
+            raise ValueError(f"{name} must be a positive finite number, got {mult!r}")
+    if faststart_multiplier < single_pass_multiplier:
+        raise ValueError(
+            f"faststart_multiplier ({faststart_multiplier}) must be >= "
+            f"single_pass_multiplier ({single_pass_multiplier})"
+        )
+
+    usage = shutil.disk_usage(output_dir)
+    free_bytes = max(0, int(usage.free))
+    faststart_req = math.ceil(estimated_output_bytes * faststart_multiplier)
+    single_pass_req = math.ceil(estimated_output_bytes * single_pass_multiplier)
+    if free_bytes <= 0:
+        return MixDiskSpacePlan(
+            free_bytes=0,
+            estimated_output_bytes=estimated_output_bytes,
+            faststart_required_bytes=faststart_req,
+            single_pass_required_bytes=single_pass_req,
+            use_faststart=False,
+            sufficient=False,
+        )
+    if free_bytes >= faststart_req:
+        return MixDiskSpacePlan(
+            free_bytes=free_bytes,
+            estimated_output_bytes=estimated_output_bytes,
+            faststart_required_bytes=faststart_req,
+            single_pass_required_bytes=single_pass_req,
+            use_faststart=True,
+            sufficient=True,
+        )
+    if free_bytes >= single_pass_req:
+        return MixDiskSpacePlan(
+            free_bytes=free_bytes,
+            estimated_output_bytes=estimated_output_bytes,
+            faststart_required_bytes=faststart_req,
+            single_pass_required_bytes=single_pass_req,
+            use_faststart=False,
+            sufficient=True,
+        )
+    return MixDiskSpacePlan(
+        free_bytes=free_bytes,
+        estimated_output_bytes=estimated_output_bytes,
+        faststart_required_bytes=faststart_req,
+        single_pass_required_bytes=single_pass_req,
+        use_faststart=False,
+        sufficient=False,
+    )
+
+
+def _cleanup_orphan_mux_parts(output: Path) -> int:
+    """Remove stale ``.mvd_<stem>...part.mp4`` files left in ``output.parent`` by crashed muxes.
+
+    Protects concurrent runs on sibling stems (e.g. ``MyMix.mp4`` vs ``MyMix_draft.mp4``), active
+    in-process threads, live cross-process PIDs, directories, and symlinks. Parts owned by another
+    PID (or legacy unowned parts) are only removed after ``_FOREIGN_PART_MIN_IDLE_SECONDS`` without
+    a write, since PID liveness cannot see processes in other containers sharing the volume.
+    """
+    pid_prefix = f".mvd_{output.stem}..p"
+    legacy_prefix = f".mvd_{output.stem}_"
+    suffix = ".part.mp4"
+    my_pid = os.getpid()
+    removed = 0
+    try:
+        entries = list(output.parent.iterdir())
+    except OSError:
+        return 0
+    with _ACTIVE_MUX_PARTS_LOCK:
+        active_snapshot = set(_ACTIVE_MUX_PARTS)
+    now = time.time()
+    for entry in entries:
+        name = entry.name
+        if not name.endswith(suffix):
+            continue
+        foreign = True
+        if name.startswith(pid_prefix):
+            rest = name[len(pid_prefix) : -len(suffix)]
+            pid_str, sep, _rand = rest.partition("_")
+            if not sep or not pid_str.isdigit():
+                continue
+            owner_pid = int(pid_str)
+            if owner_pid != my_pid and _is_pid_alive(owner_pid):
+                continue
+            foreign = owner_pid != my_pid
+        elif name.startswith(legacy_prefix):
+            rem = name[len(legacy_prefix) : -len(suffix)]
+            # Legacy mkstemp tokens are 8 chars; longer tokens with "_" belong to sibling stems
+            # such as "<stem>_draft_<rand8>.part.mp4".
+            if not rem or ("_" in rem and len(rem) > 8):
+                continue
+        else:
+            continue
+        if entry.is_symlink():
+            continue
+        try:
+            if entry.resolve() in active_snapshot:
+                continue
+            if foreign and now - entry.stat().st_mtime < _FOREIGN_PART_MIN_IDLE_SECONDS:
+                continue
+            if entry.is_file():
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _prune_rendered_segments(plans: Sequence[MixChapterPlan], segments_dir: Path) -> int:
+    """Remove rendered chapter segment MP4s and stamps safely after a successful mux."""
+    try:
+        segments_root = segments_dir.resolve()
+    except OSError:
+        return 0
+    removed = 0
+    for plan in plans:
+        for target in (plan.seg_path, plan.stamp_path):
+            if target.is_symlink():
+                continue
+            try:
+                if not target.resolve().is_relative_to(segments_root):
+                    continue
+                if target.is_file():
+                    target.unlink(missing_ok=True)
+                    removed += 1
+            except OSError as exc:
+                log.warning("Could not prune segment cache file %s: %s", target.name, exc)
+    return removed
+
+
+def _build_mix_mux_cmd(
+    concat_path: Path,
+    mix_path: Path,
+    meta_path: Path,
+    out_part: Path,
+    *,
+    video_seconds: float,
+    use_faststart: bool,
+) -> list[str]:
+    """Build the final FFmpeg stream-copy concat + AAC audio mux command."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "concat",
+        "-i",
+        str(concat_path.resolve()),
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        str(mix_path.resolve()),
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "ffmetadata",
+        "-i",
+        str(meta_path.resolve()),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-map_metadata",
+        "2",
+        "-map_chapters",
+        "2",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "320k",
+        # -shortest alone is not reliable with stream-copied video on FFmpeg 7/8; the
+        # exact video length caps the output deterministically.
+        "-shortest",
+        "-t",
+        f"{video_seconds:.6f}",
+    ]
+    if use_faststart:
+        cmd.extend(["-movflags", "+faststart"])
+    cmd.append(str(out_part.resolve()))
+    return cmd
 
 
 @dataclass(frozen=True)
@@ -1267,8 +1584,19 @@ def assemble_mix(
     height: int | None = None,
     chapters: Collection[str] | None = None,
     rebuild_cache: bool = False,
+    reclaim_disk: Callable[[int], Any] | None = None,
+    prune_segments_after_mux: bool = False,
 ) -> Path:
-    """Render dirty chapter segments into ``assets/segments/`` and stream-copy mux the mix."""
+    """Render dirty chapter segments into ``assets/segments/`` and stream-copy mux the mix.
+
+    Before final muxing, checks available disk space via ``shutil.disk_usage``:
+    - Ample headroom (>= 2.5x estimated output): muxes with ``-movflags +faststart``.
+    - Tight disk space (1.15x .. 2.5x): invokes optional ``reclaim_disk(needed_bytes)``, and if
+      still tight, muxes a single-pass MP4 without ``+faststart`` to avoid 2x rewrite
+      amplification.
+    - Critically insufficient (< 1.15x even after reclamation): raises ``MediaToolError`` before
+      launching ``ffmpeg`` without leaving partial temp files behind.
+    """
     plans = plan_mix_chapters(
         project,
         manifest,
@@ -1321,78 +1649,166 @@ def assemble_mix(
     if not concat_entries:
         raise MVDError("No chapters with frames to assemble.")
 
-    fd_c, concat_tmp = tempfile.mkstemp(
-        prefix=".mvd_concat_", suffix=".txt", dir=project.segments_dir
-    )
-    os.close(fd_c)
-    concat_path = Path(concat_tmp)
+    pruned_orphans = _cleanup_orphan_mux_parts(output)
+    if pruned_orphans:
+        log.info(
+            "Cleaned up %d stale partial mux file(s) in %s before final assembly.",
+            pruned_orphans,
+            output.parent,
+        )
 
-    fd_m, meta_tmp = tempfile.mkstemp(prefix=".mvd_ffmeta_", suffix=".txt", dir=output.parent)
-    os.close(fd_m)
-    meta_path = Path(meta_tmp)
+    segment_paths = [plan.seg_path for plan in plans]
+    estimated_output_bytes = estimate_mix_output_bytes(segment_paths, video_seconds)
+    reclaimed_phases: set[str] = set()
 
-    fd_o, out_tmp = tempfile.mkstemp(
-        prefix=f".mvd_{output.stem}_", suffix=".part.mp4", dir=output.parent
-    )
-    os.close(fd_o)
-    out_part = Path(out_tmp)
+    def _assess_disk() -> MixDiskSpacePlan | None:
+        try:
+            return check_mix_mux_disk_space(output.parent, estimated_output_bytes)
+        except OSError as exc:
+            log.warning("Could not check free disk space on %s: %s", output.parent, exc)
+            return None
+
+    def _try_reclaim(needed_bytes: int, *, phase: str) -> None:
+        if phase in reclaimed_phases or reclaim_disk is None:
+            return
+        reclaimed_phases.add(phase)
+        try:
+            reclaim_disk(needed_bytes)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Disk reclamation hook failed (%s): %s", phase, exc)
+
+    disk_plan = _assess_disk()
+    if disk_plan is not None and not disk_plan.use_faststart:
+        _try_reclaim(disk_plan.faststart_required_bytes, phase="preflight")
+        disk_plan = _assess_disk()
+
+    if disk_plan is not None and not disk_plan.sufficient:
+        raise MediaToolError(
+            f"Insufficient free disk space in {output.parent} to mux {output.name} "
+            f"({_format_bytes(disk_plan.free_bytes)} free; estimated output "
+            f"{_format_bytes(disk_plan.estimated_output_bytes)}, need at least "
+            f"{_format_bytes(disk_plan.single_pass_required_bytes)} for single-pass mux or "
+            f"{_format_bytes(disk_plan.faststart_required_bytes)} for +faststart). "
+            "Free disk space or prune cached segment/workspace files and retry."
+        )
+
+    use_faststart = True if disk_plan is None else disk_plan.use_faststart
+    if not use_faststart and disk_plan is not None:
+        log.warning(
+            "Low free disk space in %s (%s free < %s +faststart headroom for ~%s output); "
+            "muxing single-pass MP4 without +faststart to avoid 2x rewrite disk amplification.",
+            output.parent,
+            _format_bytes(disk_plan.free_bytes),
+            _format_bytes(disk_plan.faststart_required_bytes),
+            _format_bytes(disk_plan.estimated_output_bytes),
+        )
+
+    concat_path: Path | None = None
+    meta_path: Path | None = None
+    out_part: Path | None = None
+    tracked_parts: list[Path] = []
+
+    def _new_out_part() -> Path:
+        fd_part, tmp_name = tempfile.mkstemp(
+            prefix=f".mvd_{output.stem}..p{os.getpid()}_", suffix=".part.mp4", dir=output.parent
+        )
+        os.close(fd_part)
+        created = Path(tmp_name)
+        resolved = created.resolve()
+        with _ACTIVE_MUX_PARTS_LOCK:
+            _ACTIVE_MUX_PARTS.add(resolved)
+        tracked_parts.append(resolved)
+        return created
+
+    def _release_out_part(part: Path | None) -> None:
+        if part is None:
+            return
+        part.unlink(missing_ok=True)
+        try:
+            resolved = part.resolve()
+        except OSError:
+            return
+        with _ACTIVE_MUX_PARTS_LOCK:
+            _ACTIVE_MUX_PARTS.discard(resolved)
 
     try:
+        fd_c, concat_tmp = tempfile.mkstemp(
+            prefix=".mvd_concat_", suffix=".txt", dir=project.segments_dir
+        )
+        os.close(fd_c)
+        concat_path = Path(concat_tmp)
+
+        fd_m, meta_tmp = tempfile.mkstemp(prefix=".mvd_ffmeta_", suffix=".txt", dir=output.parent)
+        os.close(fd_m)
+        meta_path = Path(meta_tmp)
+
+        out_part = _new_out_part()
+
         concat_path.write_text("\n".join(concat_entries) + "\n", encoding="utf-8")
         meta_path.write_text(
             format_ffmetadata_chapters(manifest.chapters, manifest.title), encoding="utf-8"
         )
-        media.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-f",
-                "concat",
-                "-i",
-                str(concat_path.resolve()),
-                "-protocol_whitelist",
-                "file",
-                "-i",
-                str(mix_path.resolve()),
-                "-protocol_whitelist",
-                "file",
-                "-f",
-                "ffmetadata",
-                "-i",
-                str(meta_path.resolve()),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-map_metadata",
-                "2",
-                "-map_chapters",
-                "2",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "320k",
-                # -shortest alone is not reliable with stream-copied video on FFmpeg 7/8; the
-                # exact video length caps the output deterministically.
-                "-shortest",
-                "-t",
-                f"{video_seconds:.6f}",
-                "-movflags",
-                "+faststart",
-                str(out_part.resolve()),
-            ]
-        )
+        try:
+            media.run(
+                _build_mix_mux_cmd(
+                    concat_path,
+                    mix_path,
+                    meta_path,
+                    out_part,
+                    video_seconds=video_seconds,
+                    use_faststart=use_faststart,
+                )
+            )
+        except (MediaToolError, OSError) as exc:
+            _release_out_part(out_part)
+            out_part = None
+            if not (use_faststart and _is_enospc_error(exc)):
+                raise
+            # Mid-mux ENOSPC during +faststart (e.g. concurrent disk contention): reclaim space
+            # if possible and retry once in single-pass MP4 mode without +faststart.
+            _try_reclaim(
+                math.ceil(estimated_output_bytes * _SINGLE_PASS_HEADROOM_MULTIPLIER),
+                phase="enospc_retry",
+            )
+            retry_plan = _assess_disk()
+            if retry_plan is not None and not retry_plan.sufficient:
+                raise MediaToolError(
+                    f"ffmpeg ran out of disk space while muxing {output.name} "
+                    f"({_format_bytes(retry_plan.free_bytes)} free after cleaning partial output; "
+                    f"need at least {_format_bytes(retry_plan.single_pass_required_bytes)} for "
+                    "single-pass mux). Free disk space or prune cached segment/workspace files "
+                    "and retry."
+                ) from exc
+            log.warning(
+                "Mix mux hit ENOSPC with +faststart on %s; retrying once in single-pass MP4 mode.",
+                output.name,
+            )
+            out_part = _new_out_part()
+            media.run(
+                _build_mix_mux_cmd(
+                    concat_path,
+                    mix_path,
+                    meta_path,
+                    out_part,
+                    video_seconds=video_seconds,
+                    use_faststart=False,
+                )
+            )
         os.replace(out_part, output)
     finally:
-        concat_path.unlink(missing_ok=True)
-        meta_path.unlink(missing_ok=True)
-        out_part.unlink(missing_ok=True)
+        if concat_path is not None:
+            concat_path.unlink(missing_ok=True)
+        if meta_path is not None:
+            meta_path.unlink(missing_ok=True)
+        _release_out_part(out_part)
+        if tracked_parts:
+            with _ACTIVE_MUX_PARTS_LOCK:
+                for tracked in tracked_parts:
+                    _ACTIVE_MUX_PARTS.discard(tracked)
+
+    if prune_segments_after_mux:
+        pruned = _prune_rendered_segments(plans, project.segments_dir)
+        log.info("Pruned %d rendered chapter segment file(s) after mux.", pruned)
 
     if project.config.mix.chapters_sidecar:
         yt_text, yt_warnings = format_youtube_chapters(manifest.chapters, manifest.duration)
