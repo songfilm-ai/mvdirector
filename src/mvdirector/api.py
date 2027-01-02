@@ -21,7 +21,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from importlib import resources
 from pathlib import Path
@@ -347,15 +347,12 @@ def _open_qc_llm(project: Project, primary_llm: LLMClient | None) -> Iterator[LL
 
 @contextmanager
 def _optional_qc_judge(
-    project: Project,
-    llm_client: LLMClient | None = None,
+    project: Project, llm_client: LLMClient | None = None
 ) -> Iterator[tuple[VisionJudge | None, str | None]]:
     """Yield ``(VisionJudge | None, skip_reason | None)``, failing open if LLM setup fails."""
+    rules = project.config.planning.learned_rules
     if llm_client is not None:
-        yield (
-            VisionJudge(llm_client, extra_learned_rules=project.config.planning.learned_rules),
-            None,
-        )
+        yield VisionJudge(llm_client, extra_learned_rules=rules), None
         return
     if not project.config.qc.vision_enabled:
         yield None, "vision QC is disabled"
@@ -370,10 +367,7 @@ def _optional_qc_judge(
         if client is None:
             yield None, "no vision-capable LLM configured"
             return
-        yield (
-            VisionJudge(client, extra_learned_rules=project.config.planning.learned_rules),
-            None,
-        )
+        yield VisionJudge(client, extra_learned_rules=rules), None
 
 
 @contextmanager
@@ -1626,6 +1620,24 @@ def audit_post_composition_reference_sheet(
         )
 
 
+def _run_seed_domain_check(
+    project: Project,
+    manifest: Manifest,
+    photos: Sequence[Path],
+    llm_client: LLMClient | None,
+) -> UploadStyleDomainCheckResult:
+    with _optional_qc_judge(project, llm_client) as (judge, skip_reason):
+        check = reference_mod.check_upload_style_domain_mismatch(
+            list(photos)[: reference_mod.MAX_AUDIT_SOURCE_PHOTOS],
+            manifest=manifest,
+            judge=judge,
+            skip_reason=skip_reason,
+        )
+    if check.mismatch_detected and check.warning:
+        log.warning("Seeded reference domain warning: %s", check.warning)
+    return check
+
+
 def seed_reference_from_photos(
     project_dir: ProjectRef,
     photos: Sequence[Path],
@@ -1659,14 +1671,14 @@ def seed_reference_from_photos(
         load_rgb_candidate(Path(photo), f"Seed photo #{idx + 1}")
 
     project = open_project(project_dir)
-    judge_ctx = (
-        _optional_qc_judge(project, llm_client)
-        if check_upload_domain
-        else nullcontext((None, None))
-    )
+    domain_check: UploadStyleDomainCheckResult | None = None
     if mode == "direct":
-        with judge_ctx as (judge, skip_reason), project.edit_manifest() as manifest:
-            return reference_mod.seed_from_photos(
+        if check_upload_domain:
+            snapshot = project.load_manifest()
+            reference_mod.target_state(snapshot, state, character)
+            domain_check = _run_seed_domain_check(project, snapshot, photos, llm_client)
+        with project.edit_manifest() as manifest:
+            result = reference_mod.seed_from_photos(
                 project,
                 manifest,
                 photos,
@@ -1678,10 +1690,8 @@ def seed_reference_from_photos(
                 include_back=include_back,
                 count=count,
                 lock=lock,
-                check_upload_domain=check_upload_domain,
-                vision_judge=judge,
-                vision_skip_reason=skip_reason,
             )
+        return replace(result, domain_check=domain_check) if domain_check is not None else result
 
     manifest = project.load_manifest()
     reference_mod.target_state(manifest, state, character)
@@ -1690,14 +1700,12 @@ def seed_reference_from_photos(
         raise ConfigError(
             f"Workflow '{templates['still'].name}' must bind 'reference_image' to seed from photos."
         )
+    if check_upload_domain:
+        domain_check = _run_seed_domain_check(project, manifest, photos, llm_client)
     budget = _build_run_budget(
         project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
     )
-    with (
-        judge_ctx as (judge, skip_reason),
-        project.run_lock(),
-        _lease(project, comfy_provider) as comfy,
-    ):
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
         manifest = project.load_manifest()
         result = reference_mod.seed_from_photos(
             project,
@@ -1713,12 +1721,11 @@ def seed_reference_from_photos(
             lock=lock,
             comfy=comfy,
             templates=templates,
-            check_upload_domain=check_upload_domain,
-            vision_judge=judge,
-            vision_skip_reason=skip_reason,
             cancel_event=cancel_event,
             budget=budget,
         )
+        if domain_check is not None:
+            result = replace(result, domain_check=domain_check)
         if lock:
             project.save_manifest(manifest)
             return result

@@ -3296,8 +3296,7 @@ class VisionJudge:
         return verdict
 
     def classify_source_portrait_medium(
-        self,
-        photos: Path | Sequence[Path],
+        self, photos: Path | Sequence[Path]
     ) -> SourcePortraitMediumVerdict:
         """Classify uploaded character portrait(s) as photorealistic, stylized, or unknown."""
         validated = normalize_portrait_photos(photos)
@@ -3312,8 +3311,7 @@ class VisionJudge:
             content += [text_block(label, cacheable=True), image_block(photo, cacheable=True)]
         content.append(
             text_block(
-                "Classify the rendering medium of the uploaded character portrait(s) as "
-                "'photorealistic', 'stylized', or 'unknown'."
+                "Classify the uploaded portrait(s) as 'photorealistic', 'stylized', or 'unknown'."
             )
         )
         verdict = call_complete_json(
@@ -3348,25 +3346,24 @@ class VisionJudge:
         )
         if not clean_replaced:
             raise ValueError("replaced_panels must contain at least one panel name.")
-        bible = manifest.visual_bible
         st = resolve_character_state(character, state_id)
         wardrobe_desc = (
             merge_active_accessories_into_description(st.description, st.accessories) if st else ""
         )
-        clean_style = " ".join((bible.style or "").split())
+        clean_style = " ".join((manifest.visual_bible.style or "").split())
+        mode_line = (
+            "Target style mode: realistic live-action"
+            if is_manifest_realistic_style(manifest)
+            else "Target style mode: stylized"
+        )
         spec_lines = [
             "POST-COMPOSITION CHARACTER TURNAROUND SHEET CHECK",
-            f"Character: {character.name or 'lead'}",
-            f"Layout: {layout}",
+            f"Character: {character.name or 'lead'} | Layout: {layout}",
             f"Verbatim user-uploaded panels pasted after candidate audit: {clean_replaced}",
             *([f"Appearance: {character.appearance}"] if character.appearance else []),
             *([f"Wardrobe: {wardrobe_desc}"] if wardrobe_desc else []),
             *([f"Target Look: {clean_style}"] if clean_style else []),
-            (
-                "Target style mode: realistic live-action"
-                if is_manifest_realistic_style(manifest)
-                else "Target style mode: stylized"
-            ),
+            mode_line,
         ]
         verdict = call_complete_json(
             self._llm,
@@ -3388,39 +3385,35 @@ class VisionJudge:
 PortraitMedium = Literal["photorealistic", "stylized", "unknown"]
 _VALID_PORTRAIT_MEDIUMS: frozenset[str] = frozenset({"photorealistic", "stylized", "unknown"})
 
-_SOURCE_PORTRAIT_MEDIUM_SYSTEM = """Classify the rendering medium of the uploaded character
-portrait(s) into exactly one value for 'medium':
-- 'photorealistic': genuine camera photos or indistinguishable live-action portraits (natural
-  skin pores, optical lens cues, real lighting). Studio lighting, shallow bokeh, color grading,
-  film grain, stage lighting, makeup, or ordinary photo retouching are STILL 'photorealistic' —
-  never misclassify a real camera photo as stylized.
+_SOURCE_PORTRAIT_MEDIUM_SYSTEM = """Classify the rendering medium of the uploaded portrait(s) \
+into one 'medium' value:
+- 'photorealistic': genuine camera photos or live-action portraits (natural skin pores, optical
+  lens cues, real lighting). Studio/stage lighting, shallow bokeh, color grading, film grain, or
+  makeup are STILL 'photorealistic' — never misclassify a real camera photo as stylized.
 - 'stylized': clearly non-photographic art — 3D CG renders, glossy synthetic 3D art, anime/manga/
-  cel-shaded drawings, 2D illustrations, digital paintings, painterly/watercolor/oil/ink work,
-  vector/cartoon/comic art, stop-motion/clay/puppet figures, or pixel art.
-- 'unknown': blurry, occluded, ambiguous, or sharply mixed photographic + stylized uploads (note
-  the conflict in 'reason' with low 'confidence').
-
+  cel-shaded art, 2D illustrations, digital/oil/watercolor/ink paintings, vector/cartoon/comic art,
+  stop-motion/clay/puppet figures, or pixel art. If multiple portraits mix a photo with clearly
+  stylized art, return 'stylized' and note the mixed uploads in 'reason'.
+- 'unknown': ONLY when too blurry, occluded, or genuinely ambiguous to classify.
 Return 'medium', 'confidence' in [0.0, 1.0], brief 'style_summary', and brief visual 'reason'."""
 
 _POST_COMPOSITION_SHEET_SYSTEM = (
-    """You are running a SINGLE-PASS, NON-RETRYING consistency check on a recomposed character
-turnaround sheet where one or more panels were replaced verbatim with immutable user-uploaded
-portrait(s) AFTER initial candidate synthesis. Score 0 to 1:
+    """SINGLE-PASS, NON-RETRYING consistency check on a recomposed character turnaround sheet where
+one or more panels were replaced verbatim with immutable user-uploaded portrait(s) AFTER initial
+candidate synthesis. Score 0 to 1:
 - spec_match: uniform rendering medium, surface finish, lighting, and framing across BOTH pasted
   original panel(s) and synthesized panel(s). Fail (<= 0.4) and name offending panels in 'issues'
-  on any cross-panel rendering-domain split (e.g. glossy 3D CG/illustrated/anime pasted panel
-  beside photorealistic synthesized panels, or photographic pasted panel beside stylized panels).
+  on any cross-panel domain split (e.g. glossy 3D CG/illustrated/anime pasted panel beside
+  photorealistic synthesized panels, or photographic pasted panel beside stylized panels).
 - artifact_free: no broken dividers, awkward crops, duplicate figures, or glaring paste seams.
-- character_match: consistent identity, hair, proportions, wardrobe, and rendering finish across
-  pasted original and synthesized panels.
+- character_match: consistent identity, hair, proportions, wardrobe, and finish across all panels.
 
 """
     + _SCORING_CALIBRATION
     + """
 
-List concrete cross-panel splits or mismatches in 'issues' (empty if coherent). In 'fix', give a
-user-level recommendation (e.g. restyle all angles into the project's visual style instead of
-pasting raw uploaded panels verbatim)."""
+List concrete cross-panel splits in 'issues' (empty if coherent). In 'fix', give a user-level
+recommendation (e.g. restyle all angles into the project style instead of verbatim paste)."""
 )
 
 

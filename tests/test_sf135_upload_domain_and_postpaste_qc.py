@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from mvdirector.qc.vision import (
     VisionJudge,
     VisionVerdict,
 )
+from mvdirector.store import LocalAssetStorage
 from tests.conftest import FakeComfy
 
 
@@ -85,10 +87,53 @@ def _init_project(
     return project
 
 
+class _FakeStorage(LocalAssetStorage):
+    def __init__(self, *, fail_delete: bool = False) -> None:
+        self.deleted: list[str] = []
+        self.fail_delete = fail_delete
+
+    def delete_object(self, rel_path: str) -> None:
+        self.deleted.append(rel_path)
+        if self.fail_delete:
+            raise RuntimeError("transient remote storage error")
+
+
+class _FakeFileOnlyStorage(LocalAssetStorage):
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    def delete_file(self, rel_path: str) -> None:
+        self.deleted.append(rel_path)
+
+
+class _FakeComfyProvider:
+    def __init__(self, size: tuple[int, int] = (512, 512)) -> None:
+        buf = io.BytesIO()
+        with Image.new("RGB", size, (140, 140, 140)) as img:
+            img.save(buf, format="PNG")
+        self._fake = FakeComfy(png=buf.getvalue())
+
+    @contextmanager
+    def lease(self, proj: Project) -> Any:
+        with ComfyClient(
+            proj.config.comfy, transport=self._fake.transport(), sleep=lambda _: None
+        ) as client:
+            yield client
+
+
 class _StubLLM:
-    def __init__(self, reply: Any = None, *, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        reply: Any = None,
+        *,
+        replies: list[Any] | None = None,
+        error: Exception | None = None,
+        on_call: Any = None,
+    ) -> None:
         self.reply = reply
+        self.replies = list(replies) if replies is not None else None
         self.error = error
+        self.on_call = on_call
         self.calls: list[dict[str, Any]] = []
 
     def complete_json(
@@ -99,9 +144,17 @@ class _StubLLM:
         schema: Any,
         **kwargs: Any,
     ) -> Any:
+        call_idx = len(self.calls)
         self.calls.append(
             {"system": system, "content": list(content), "schema": schema, "kwargs": kwargs}
         )
+        if self.on_call is not None:
+            self.on_call()
+        if self.replies is not None:
+            item = self.replies[min(call_idx, len(self.replies) - 1)]
+            if isinstance(item, Exception):
+                raise item
+            return item
         if self.error is not None:
             raise self.error
         return self.reply
@@ -164,9 +217,11 @@ def test_matching_and_mismatched_upload_domains_across_styles(tmp_path: Path) ->
     assert res_cg.warning is not None
     assert "glossy 3D CG character render" in res_cg.warning
     assert "mixed-domain" in res_cg.warning.lower()
-    # Both uploaded portraits sent in one lightweight classification call.
-    assert len(cg_llm.calls) == 1
-    assert len([b for b in cg_llm.calls[0]["content"] if b.get("type") == "image"]) == 2
+    # Multi-photo domain check classifies per portrait so mixed uploads never hide as unknown.
+    assert len(cg_llm.calls) == 2
+    assert all(
+        len([b for b in call["content"] if b.get("type") == "image"]) == 1 for call in cg_llm.calls
+    )
 
     # 3. Real camera photo on stylized project -> mismatch + restyle recommendation.
     res_photo_on_stylized = reference_mod.check_upload_style_domain_mismatch(
@@ -361,11 +416,32 @@ def test_post_paste_provenance_invalidates_stale_passed_badge(tmp_path: Path) ->
     assert persisted["attempts"] == 2
     assert persisted["source_photo_audit"] == "applied"
     assert persisted["source_photo_count"] == 1
+    # Stale pre-replacement numeric scores and fix are removed from top-level unverified sidecar
+    # and preserved under pre_replacement_scores so UIs never show pre-paste scores as current.
+    for stale_key in ("score", "spec_match", "artifact_free", "character_match", "fix"):
+        assert stale_key not in persisted
+    assert persisted["pre_replacement_score"] == 0.94
+    assert persisted["pre_replacement_scores"] == {
+        "score": 0.94,
+        "spec_match": 0.95,
+        "artifact_free": 0.93,
+        "character_match": 0.94,
+    }
 
-    # 2. Idempotent re-marking preserves original pre_replacement_passed=True.
+    # 2. Idempotent re-marking preserves original pre_replacement_passed & pre_replacement_scores.
     second = api.mark_reference_sheet_panels_replaced(recomposed_sheet, ["front", "face"])
     assert second.pre_replacement_passed is True
     assert second.passed is False
+    persisted_second = api.read_reference_sheet_qc_sidecar(recomposed_sheet)
+    assert persisted_second is not None
+    assert "score" not in persisted_second
+    assert persisted_second["pre_replacement_score"] == 0.94
+    assert persisted_second["pre_replacement_scores"] == {
+        "score": 0.94,
+        "spec_match": 0.95,
+        "artifact_free": 0.93,
+        "character_match": 0.94,
+    }
 
     # 3. Cannot forge passed=True without a post_composition_verdict.
     with pytest.raises(ConfigError, match="without a post_composition_verdict"):
@@ -473,7 +549,12 @@ def test_non_retrying_post_composition_audit_warning_pass_and_fail_open(tmp_path
     assert skip_res.passed is False
     assert skip_res.post_composition_audit == "skipped"
     assert skip_res.warnings
-    assert api.read_reference_sheet_qc_sidecar(sheet)["passed"] is False  # type: ignore[index]
+    saved_skip = api.read_reference_sheet_qc_sidecar(sheet)
+    assert saved_skip is not None
+    assert saved_skip["passed"] is False
+    for stale_key in ("score", "spec_match", "artifact_free", "character_match", "fix"):
+        assert stale_key not in saved_skip
+    assert "pre_replacement_scores" in saved_skip
 
     # 4. write_sidecar=False leaves existing sidecar untouched.
     before_text = sidecar.read_text(encoding="utf-8")
@@ -562,21 +643,6 @@ def test_lock_and_seed_workflows_prevent_stale_qc_sidecars_and_wire_domain_check
 
     # 5. Generate mode via api.seed_reference_from_photos with check_upload_domain=True.
     project.save_manifest(_make_manifest())
-    buf = io.BytesIO()
-    with Image.new("RGB", (512, 512), (140, 140, 140)) as grid_img:
-        grid_img.save(buf, format="PNG")
-    fake = FakeComfy(png=buf.getvalue())
-
-    from contextlib import contextmanager
-
-    class _FakeProvider:
-        @contextmanager
-        def lease(self, proj: Project) -> Any:
-            with ComfyClient(
-                proj.config.comfy, transport=fake.transport(), sleep=lambda _: None
-            ) as client:
-                yield client
-
     gen_res = api.seed_reference_from_photos(
         project,
         [upload_photo],
@@ -585,7 +651,7 @@ def test_lock_and_seed_workflows_prevent_stale_qc_sidecars_and_wire_domain_check
         mode="generate",
         layout="grid",
         include_back=False,
-        comfy_provider=_FakeProvider(),  # type: ignore[arg-type]
+        comfy_provider=_FakeComfyProvider(),  # type: ignore[arg-type]
         check_upload_domain=True,
         llm_client=cg_llm,  # type: ignore[arg-type]
     )
@@ -717,3 +783,214 @@ def test_security_and_boundary_validation_never_fails_open(tmp_path: Path) -> No
             ["front"],
             llm_client=direct_llm,  # type: ignore[arg-type]
         )
+
+
+def test_remote_storage_and_legacy_qc_sidecar_cleanup_on_lock_and_seed(tmp_path: Path) -> None:
+    """Clearing a sheet QC sidecar deletes canonical & legacy files locally AND via storage."""
+    proj = _init_project(tmp_path / "remote_obj")
+    storage_obj = _FakeStorage()
+    proj.storage = storage_obj
+
+    cand_audited = _write_png(tmp_path / "audited_row.png", size=(640, 160))
+    reference_mod.reference_sheet_qc_sidecar_path(cand_audited).write_text(
+        json.dumps({"passed": True, "score": 0.96, "issues": []}), encoding="utf-8"
+    )
+    cand_unaudited = _write_png(tmp_path / "unaudited_row.png", size=(640, 160))
+
+    # 1. Lock audited sheet, plant a stale legacy <stem>.qc.json, then overwrite with unaudited.
+    ref = api.lock_reference(proj, cand_audited, state="base", character="lead")
+    assert ref.sheet is not None
+    locked_sheet = proj.path(ref.sheet)
+    canonical_sc = reference_mod.reference_sheet_qc_sidecar_path(locked_sheet)
+    legacy_sc = locked_sheet.with_suffix(".qc.json")
+    legacy_sc.write_text(json.dumps({"passed": True, "score": 0.91}), encoding="utf-8")
+    storage_obj.deleted.clear()
+
+    api.lock_reference(proj, cand_unaudited, state="base", character="lead")
+    assert not canonical_sc.exists() and not legacy_sc.exists()
+    assert proj.rel(canonical_sc) in storage_obj.deleted
+    assert proj.rel(legacy_sc) in storage_obj.deleted
+
+    # 2. Locking an audited candidate removes any stale legacy <stem>.qc.json locally & remotely.
+    legacy_sc.write_text(json.dumps({"passed": False, "score": 0.2}), encoding="utf-8")
+    storage_obj.deleted.clear()
+    api.lock_reference(proj, cand_audited, state="base", character="lead")
+    assert canonical_sc.is_file() and not legacy_sc.exists()
+    assert proj.rel(legacy_sc) in storage_obj.deleted
+
+    # 3. Remote storage delete failures are non-fatal and still clear local sidecars.
+    proj.storage = _FakeStorage(fail_delete=True)
+    api.lock_reference(proj, cand_unaudited, state="base", character="lead")
+    assert not canonical_sc.exists() and not legacy_sc.exists()
+
+    # 4. Fallback to storage.delete_file(rel) on both lock_reference and direct seed_from_photos.
+    storage_file = _FakeFileOnlyStorage()
+    proj.storage = storage_file
+    api.lock_reference(proj, cand_audited, state="base", character="lead")
+    legacy_sc.write_text(json.dumps({"passed": True}), encoding="utf-8")
+    storage_file.deleted.clear()
+
+    upload = _write_png(tmp_path / "seed_portrait.png", size=(256, 256))
+    api.seed_reference_from_photos(proj, [upload], state="base", character="lead", mode="direct")
+    assert not canonical_sc.exists() and not legacy_sc.exists()
+    assert proj.rel(canonical_sc) in storage_file.deleted
+    assert proj.rel(legacy_sc) in storage_file.deleted
+
+
+def test_mixed_upload_portraits_detect_domain_mismatch(tmp_path: Path) -> None:
+    """Mixing real camera photos and stylized art never hides behind an 'unknown' verdict."""
+    photo_real = _write_png(tmp_path / "real_photo.png", color=(120, 110, 100))
+    photo_cg = _write_png(tmp_path / "cg_render.png", color=(210, 160, 230))
+    realistic_manifest = _make_manifest(style="35mm live-action film", is_realistic_style=True)
+    stylized_manifest = _make_manifest(style="Cel-shaded 2D animation", is_realistic_style=False)
+
+    # 1. Mixed [real, stylized] on realistic project -> mismatch flagged with restyle warning.
+    for photos, target_manifest, replies, expected_med in (
+        (
+            [photo_real, photo_cg],
+            realistic_manifest,
+            [
+                SourcePortraitMediumVerdict(
+                    medium="photorealistic", confidence=0.95, style_summary="camera portrait"
+                ),
+                SourcePortraitMediumVerdict(
+                    medium="stylized", confidence=0.91, style_summary="glossy 3D CG render"
+                ),
+            ],
+            "stylized",
+        ),
+        (
+            [photo_cg, photo_real],
+            stylized_manifest,
+            [
+                SourcePortraitMediumVerdict(
+                    medium="stylized", confidence=0.93, style_summary="cel-shaded anime art"
+                ),
+                SourcePortraitMediumVerdict(
+                    medium="photorealistic", confidence=0.92, style_summary="DSLR headshot"
+                ),
+            ],
+            "photorealistic",
+        ),
+    ):
+        mixed_llm = _StubLLM(replies=replies)
+        res_mixed = reference_mod.check_upload_style_domain_mismatch(
+            photos,
+            manifest=target_manifest,
+            judge=VisionJudge(mixed_llm),  # type: ignore[arg-type]
+        )
+        assert len(mixed_llm.calls) == 2
+        assert res_mixed.mismatch_detected is True
+        assert res_mixed.uploaded_medium == expected_med
+        assert res_mixed.recommendation == "restyle_all_angles"
+        assert res_mixed.recommended_preserve_uploaded_angles is False
+        assert "mix photorealistic and stylized" in (res_mixed.warning or "").lower()
+
+    # 3. Partial LLM error on one upload never falsely recommends preserve_original.
+    partial_err_llm = _StubLLM(
+        replies=[
+            SourcePortraitMediumVerdict(
+                medium="photorealistic", confidence=0.96, style_summary="camera portrait"
+            ),
+            LLMError("transient vision timeout"),
+        ]
+    )
+    res_partial = reference_mod.check_upload_style_domain_mismatch(
+        [photo_real, photo_cg],
+        manifest=realistic_manifest,
+        judge=VisionJudge(partial_err_llm),  # type: ignore[arg-type]
+    )
+    assert res_partial.mismatch_detected is False
+    assert res_partial.recommendation == "unknown"
+    assert res_partial.recommended_preserve_uploaded_angles is None
+
+
+def test_in_place_panel_bounds_recrop_preserves_valid_qc_sidecar(tmp_path: Path) -> None:
+    """In-place panel_bounds recrop preserves an existing sheet QC sidecar; new sheet clears it."""
+    proj = _init_project(tmp_path / "recrop")
+    storage = _FakeStorage()
+    proj.storage = storage
+
+    cand = _write_png(tmp_path / "audited.png", size=(640, 160))
+    reference_mod.reference_sheet_qc_sidecar_path(cand).write_text(
+        json.dumps({"passed": True, "score": 0.95, "issues": []}), encoding="utf-8"
+    )
+    ref = api.lock_reference(proj, cand, state="base", character="lead")
+    assert ref.sheet is not None
+    locked_sheet = proj.path(ref.sheet)
+    storage.deleted.clear()
+
+    bounds = {
+        "front": (0, 0, 160, 160),
+        "profile": (160, 0, 320, 160),
+        "three_quarter": (320, 0, 480, 160),
+        "face": (480, 0, 640, 160),
+    }
+    # 1. In-place recrop of locked_sheet keeps its valid QC sidecar intact.
+    api.lock_reference(proj, locked_sheet, state="base", character="lead", panel_bounds=bounds)
+    preserved = api.read_reference_sheet_qc_sidecar(locked_sheet)
+    assert preserved is not None and preserved["passed"] is True
+    assert storage.deleted == []
+
+    # 2. Locking a different source image with custom panel_bounds clears the stale QC sidecar.
+    other = _write_png(tmp_path / "other.png", size=(640, 160), color=(90, 90, 120))
+    api.lock_reference(proj, other, state="base", character="lead", panel_bounds=bounds)
+    assert api.read_reference_sheet_qc_sidecar(locked_sheet) is None
+    assert proj.rel(reference_mod.reference_sheet_qc_sidecar_path(locked_sheet)) in storage.deleted
+
+    # 3. Re-locking the same locked_sheet in place with single=True clears the QC sidecar.
+    api.lock_reference(proj, cand, state="base", character="lead")
+    assert api.read_reference_sheet_qc_sidecar(locked_sheet) is not None
+    storage.deleted.clear()
+    api.lock_reference(proj, locked_sheet, state="base", character="lead", single=True)
+    assert api.read_reference_sheet_qc_sidecar(locked_sheet) is None
+    assert proj.rel(reference_mod.reference_sheet_qc_sidecar_path(locked_sheet)) in storage.deleted
+
+
+def test_seed_domain_check_runs_outside_project_locks(tmp_path: Path, project: Project) -> None:
+    """Outbound upload-domain vision checks never hold manifest/run locks in direct or generate."""
+    upload = _write_png(tmp_path / "portrait.png", size=(256, 256))
+
+    def _make_unlock_llm(target_proj: Project, observed: list[bool]) -> _StubLLM:
+        def _check() -> None:
+            observed.append(target_proj.state.lock_path.exists())
+            with target_proj.run_lock():
+                pass
+
+        return _StubLLM(
+            SourcePortraitMediumVerdict(medium="stylized", confidence=0.9, style_summary="3D CG"),
+            on_call=_check,
+        )
+
+    # 1. Direct mode: run_lock must NOT be held during complete_json.
+    direct_proj = _init_project(tmp_path / "direct_lock_check")
+    direct_locks: list[bool] = []
+    direct_res = api.seed_reference_from_photos(
+        direct_proj,
+        [upload],
+        state="base",
+        character="lead",
+        mode="direct",
+        check_upload_domain=True,
+        llm_client=_make_unlock_llm(direct_proj, direct_locks),  # type: ignore[arg-type]
+    )
+    assert direct_locks == [False]
+    assert direct_res.domain_check is not None and direct_res.domain_check.mismatch_detected is True
+
+    # 2. Generate mode: run_lock must NOT be held during complete_json.
+    project.save_manifest(_make_manifest())
+    gen_locks: list[bool] = []
+    gen_res = api.seed_reference_from_photos(
+        project,
+        [upload],
+        state="base",
+        character="lead",
+        mode="generate",
+        layout="grid",
+        include_back=False,
+        comfy_provider=_FakeComfyProvider(),  # type: ignore[arg-type]
+        check_upload_domain=True,
+        llm_client=_make_unlock_llm(project, gen_locks),  # type: ignore[arg-type]
+    )
+    assert gen_locks == [False]
+    assert gen_res.domain_check is not None and gen_res.domain_check.mismatch_detected is True
