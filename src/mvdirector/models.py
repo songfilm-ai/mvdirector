@@ -2007,7 +2007,7 @@ class SubjectTravel(str, Enum):
 def shot_prose_fingerprint(still_scene: str, motion_action: str) -> str:
     """Stable fingerprint of the prose that ``MotionFacts`` describe (whitespace/case-folded)."""
     norm = "\x1f".join(" ".join((t or "").split()).casefold() for t in (still_scene, motion_action))
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 class MotionFacts(StrictModel):

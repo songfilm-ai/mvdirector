@@ -653,14 +653,28 @@ def test_apply_creative_and_prompt_instructions_cover_actor_contact_and_state_ch
     assert facts.state_change is True
 
     # Prompt instructions advertise both fields to planners and rewriters.
+    from mvdirector.planning import glitch_guard
+
     for text in (
         prompts.SHOTS_SYSTEM,
         prompts.VISUAL_SHOTS_SYSTEM,
         prompts.REWRITE_SYSTEM,
         prompts.REWRITE_CLEAN_SLATE_SYSTEM,
+        glitch_guard._GLITCH_REWRITE_SYSTEM,
     ):
         assert "actor_contact" in text
         assert "state_change" in text
+
+    # 1:1 parity between MotionFacts and MotionFactsReply (and all rewrite prompts list every fact).
+    reply_fields = set(MotionFactsReply.model_fields)
+    assert set(MotionFacts.model_fields) - {"prose_hash"} == reply_fields
+    for rewrite_prompt in (
+        prompts.REWRITE_SYSTEM,
+        prompts.REWRITE_CLEAN_SLATE_SYSTEM,
+        glitch_guard._GLITCH_REWRITE_SYSTEM,
+    ):
+        missing = sorted(field for field in reply_fields if field not in rewrite_prompt)
+        assert not missing, f"Rewrite prompt missing MotionFactsReply fields: {missing}"
 
     # Committed schema exposes both fields on MotionFacts.
     import json
@@ -671,3 +685,75 @@ def test_apply_creative_and_prompt_instructions_cover_actor_contact_and_state_ch
     mf_props = schema["$defs"]["MotionFacts"]["properties"]
     assert "actor_contact" in mf_props
     assert "state_change" in mf_props
+
+
+def test_shot_prose_fingerprint_and_to_facts_tolerate_unpaired_surrogates() -> None:
+    fp = shot_prose_fingerprint("Broken \ud800 surrogate", "She hands him a jacket.")
+    assert len(fp) == 16
+    facts = MotionFactsReply(actor_contact=True, state_change=False).to_facts(
+        "Broken \ud800 surrogate", "She hands him a jacket."
+    )
+    assert facts is not None
+    assert facts.prose_hash == fp
+    assert facts.actor_contact is True
+    assert facts.state_change is False
+
+
+def test_glitch_rewrite_stamps_actor_contact_and_state_change_against_sanitized_prose() -> None:
+    from mvdirector.planning.glitch_guard import GlitchFinding
+
+    shot = _shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still="Two friends stand by a cafe window.",
+        motion="She whips the camera 360 degrees around the room.",
+    )
+    findings = [
+        GlitchFinding(
+            shot_id=shot.id,
+            field="motion_prompt",
+            rule_id="unreliable_camera_move",
+            matched="whips the camera 360",
+            reason="Unreliable camera move.",
+            rewrite_guidance="Use one steady motion beat.",
+        )
+    ]
+    sanitizing_llm = _StubLLM(
+        {
+            "shots": [
+                {
+                    "id": shot.id,
+                    "still_prompt": shot.still_prompt,
+                    # Control/zero-width chars stripped by ShotSpec._clean_prose.
+                    "motion_prompt": "She pauses\x00 and\u200b sets the cup down calmly.",
+                    "motion_facts": {"actor_contact": False, "state_change": True},
+                }
+            ]
+        }
+    )
+    rewritten = rewrite_flagged_shots([(shot, findings)], sanitizing_llm)  # type: ignore[arg-type]
+    assert rewritten == [shot.id]
+    facts = current_motion_facts(shot.spec)
+    assert facts is not None
+    assert facts.actor_contact is False
+    assert facts.state_change is True
+
+    # Prose longer than 480 chars (bounded by ShotSpec._clean_prose) must also stay fresh.
+    overlong_llm = _StubLLM(
+        {
+            "shots": [
+                {
+                    "id": shot.id,
+                    "still_prompt": shot.still_prompt,
+                    "motion_prompt": "She slowly steadies the cup on the counter. " * 15,
+                    "motion_facts": {"actor_contact": False, "state_change": False},
+                }
+            ]
+        }
+    )
+    rewritten_long = rewrite_flagged_shots([(shot, findings)], overlong_llm)  # type: ignore[arg-type]
+    assert rewritten_long == [shot.id]
+    facts_long = current_motion_facts(shot.spec)
+    assert facts_long is not None
+    assert facts_long.actor_contact is False
+    assert facts_long.state_change is False
