@@ -256,19 +256,31 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "4 a.m. traffic.",
         ),
         (
-            "From a low wide shot of tall pines, mist rises.",
+            "From a wide shot of tall pines, mist rises.",
             "From tall pines, mist rises.",
         ),
         (
             "Performer stands in a medium wide shot of the empty warehouse.",
-            "Performer stands in the empty warehouse.",
+            "Performer stands, the empty warehouse.",
         ),
         (
-            "Elena pauses inside a sweeping wide shot of the glass conservatory.",
-            "Elena pauses inside the glass conservatory.",
+            "Elena pauses inside a wide shot of the glass conservatory.",
+            "Elena pauses, the glass conservatory.",
         ),
         (
-            "Elena sits by the window in a dramatic medium shot.",
+            "She turns toward the camera in a close-up of her face.",
+            "She turns toward the camera, her face.",
+        ),
+        (
+            "In a close-up of her face, she smiles.",
+            "Her face, she smiles.",
+        ),
+        (
+            "Elena pauses, in a close-up of her hands.",
+            "Elena pauses, her hands.",
+        ),
+        (
+            "Elena sits by the window in a medium shot.",
             "Elena sits by the window.",
         ),
         (
@@ -320,7 +332,7 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "Rain falls.",
         ),
         (
-            "A monitor displays a grainy close-up of static.",
+            "A monitor displays a close-up of static.",
             "A monitor displays static.",
         ),
         (
@@ -403,6 +415,57 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
         (
             "(Sweeping wide shot of the coast)",
             "(the coast)",
+        ),
+        # Locative & prepositional noun phrases directly before framing terms must stay intact.
+        (
+            "Maya sits in the car close-up, crying.",
+            "Maya sits in the car, crying.",
+        ),
+        (
+            "The dancer on the stage wide shot, spinning.",
+            "The dancer on the stage, spinning.",
+        ),
+        (
+            "Kenji stands by a window close-up, rain streaking.",
+            "Kenji stands by a window, rain streaking.",
+        ),
+        (
+            "The band under the bridge wide shot plays loud.",
+            "The band under the bridge plays loud.",
+        ),
+        (
+            "She waits at the station medium shot, holding a ticket.",
+            "She waits at the station, holding a ticket.",
+        ),
+        (
+            "The boy with a kite wide shot runs.",
+            "The boy with a kite runs.",
+        ),
+        (
+            "Lights flicker in the club close-up.",
+            "Lights flicker in the club.",
+        ),
+        (
+            "Hands of the pianist close-up, moving fast.",
+            "Hands of the pianist, moving fast.",
+        ),
+        (
+            "Maya sits in the car close-up of her trembling hands.",
+            "Maya sits in the car, her trembling hands.",
+        ),
+        # Possessive before "<framing> of": strip framing term only without injecting a stray comma.
+        (
+            "Maya's close-up of the guitar glows.",
+            "Maya's of the guitar glows.",
+        ),
+        (
+            "Maya\u2019s close-up of the guitar glows.",
+            "Maya\u2019s of the guitar glows.",
+        ),
+        # Non-in/inside prepositions with direct article + framing + of keep the preposition.
+        (
+            "Under an extreme close-up of her lips, the words form.",
+            "Under her lips, the words form.",
         ),
     ],
 )

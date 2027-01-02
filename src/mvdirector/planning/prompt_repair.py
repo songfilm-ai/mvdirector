@@ -405,40 +405,48 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
     consume_of = False
     mid_clause_of_comma = False
 
-    # Rule A: prepositional framing wrapper ("in a [mod] <framing>", "from a low wide shot of",
-    # "framed/captured in a tight close-up") or mid-clause indefinite "<a/an> [mod] <framing> of".
+    # Rule A: prepositional framing wrapper ("in a <framing>", "framed/captured in a tight
+    # close-up") or mid-clause indefinite "<a/an> <framing> of", ONLY when the article sits
+    # directly before the match so locative phrases ("in the car close-up") are never deleted.
     rule_a_matched = False
-    for art_idx in (len(seg_tokens) - 1, len(seg_tokens) - 2):
-        if art_idx < 1:
-            continue
+    art_idx = len(seg_tokens) - 1
+    if art_idx >= 1:
         art_core = _tok_core(seg_tokens[art_idx][2])
-        if art_core not in _FRAMING_ARTICLES:
-            continue
-        prev_core = _tok_core(seg_tokens[art_idx - 1][2])
-        if prev_core in _CLAUSE_PREPOSITIONS or prev_core == "inside":
-            prep_idx = art_idx - 1
-            intro_idx = (
-                prep_idx - 1
-                if prep_idx >= 1
-                and _tok_core(seg_tokens[prep_idx - 1][2]) in _FRAMING_INTRO_PARTICIPLES
-                else None
-            )
-            if has_of:
-                del_start = (
-                    seg_tokens[intro_idx][0] if intro_idx is not None else seg_tokens[art_idx][0]
+        if art_core in _FRAMING_ARTICLES:
+            prev_core = _tok_core(seg_tokens[art_idx - 1][2])
+            if prev_core in _CLAUSE_PREPOSITIONS or prev_core == "inside":
+                prep_idx = art_idx - 1
+                intro_idx = (
+                    prep_idx - 1
+                    if prep_idx >= 1
+                    and _tok_core(seg_tokens[prep_idx - 1][2]) in _FRAMING_INTRO_PARTICIPLES
+                    else None
                 )
+                if has_of:
+                    if prev_core in ("in", "inside") or intro_idx is not None:
+                        del_start = (
+                            seg_tokens[intro_idx][0]
+                            if intro_idx is not None
+                            else seg_tokens[prep_idx][0]
+                        )
+                        if del_start > seg_start:
+                            mid_clause_of_comma = True
+                        else:
+                            consume_of = True
+                    else:
+                        del_start = seg_tokens[art_idx][0]
+                        consume_of = True
+                else:
+                    del_start = (
+                        seg_tokens[intro_idx][0]
+                        if intro_idx is not None
+                        else seg_tokens[prep_idx][0]
+                    )
+                rule_a_matched = True
+            elif has_of and art_core in ("a", "an"):
+                del_start = seg_tokens[art_idx][0]
                 consume_of = True
-            else:
-                del_start = (
-                    seg_tokens[intro_idx][0] if intro_idx is not None else seg_tokens[prep_idx][0]
-                )
-            rule_a_matched = True
-            break
-        if has_of and art_core in ("a", "an"):
-            del_start = seg_tokens[art_idx][0]
-            consume_of = True
-            rule_a_matched = True
-            break
+                rule_a_matched = True
 
     if not rule_a_matched:
         if not seg_tokens:
@@ -469,6 +477,11 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
                 if is_short_lead:
                     del_start = seg_tokens[0][0]
                     consume_of = True
+                elif _tok_core(seg_tokens[-1][2]).endswith(("'s", "\u2019s")):
+                    # Possessive before "<framing> of" ("Maya's close-up of the guitar"): strip
+                    # only the framing term without injecting a stray comma.
+                    del_start = m_start
+                    consume_of = False
                 else:
                     mid_clause_of_comma = True
             # Rule E (implicit): preserve all preceding subjects, names, and verbs intact.
