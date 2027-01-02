@@ -806,7 +806,7 @@ def _find_regex_redos_hazards(pattern: str | re.Pattern[str], flags: int = 0) ->
             re_parser.CATEGORY,
         )
 
-    repeat_ops = (re_parser.MAX_REPEAT, re_parser.MIN_REPEAT)
+    repeat_ops = (re_parser.MAX_REPEAT, re_parser.MIN_REPEAT, re_parser.POSSESSIVE_REPEAT)
 
     def _unwrap_unbounded_sub(node: tuple[Any, Any]) -> list[Any] | None:
         cur: tuple[Any, Any] = node
@@ -872,6 +872,8 @@ def _find_regex_redos_hazards(pattern: str | re.Pattern[str], flags: int = 0) ->
                     hazards.append("alternation inside unbounded quantifier")
                 for branch in av[1]:
                     _walk(branch, in_unbounded=in_unbounded, finite_product=finite_product)
+            elif op == re_parser.ATOMIC_GROUP:
+                _walk(av, in_unbounded=in_unbounded, finite_product=finite_product)
             elif op == re_parser.SUBPATTERN:
                 _walk(av[3], in_unbounded=in_unbounded, finite_product=finite_product)
             elif op in (re_parser.ASSERT, re_parser.ASSERT_NOT):
@@ -882,6 +884,17 @@ def _find_regex_redos_hazards(pattern: str | re.Pattern[str], flags: int = 0) ->
                 hazards.append("wildcard ANY inside repeating group")
 
     _walk(parsed)
+    # Unanchored leading unbounded run followed by more pattern: re.search/sub restart at every
+    # position inside the run and rescan it, so a long non-matching run costs O(n^2).
+    top = list(parsed)
+    sequences = (
+        [list(b) for b in top[0][1][1]]
+        if len(top) == 1 and top[0][0] == re_parser.BRANCH
+        else [top]
+    )
+    for seq in sequences:
+        if len(seq) > 1 and _unwrap_unbounded_sub(seq[0]) is not None:
+            hazards.append("unanchored leading unbounded quantifier (quadratic search restarts)")
     return hazards
 
 
@@ -1015,6 +1028,10 @@ def test_qa_cut2_split_unique_audio_slice_no_lipsync_stretch_long_id_and_redos()
         r"\w+\w+x",
         r"(?:.*a)+$",
         r"(?:a{1,5}){1,5}$",
+        r"\s+([,.;!?])",
+        r"x|\s+y",
+        r"(?>(a+)+)$",
+        r"(?:(a+)+)++$",
     )
     for bad in catastrophic_patterns:
         assert _find_regex_redos_hazards(bad), f"AST checker failed to reject ReDoS pattern {bad!r}"
@@ -1022,6 +1039,8 @@ def test_qa_cut2_split_unique_audio_slice_no_lipsync_stretch_long_id_and_redos()
         r"\bwide\s+(?:shot|view)\b",
         r"(?:\S+\s+){1,5}collarbone",
         r"[^.!?]{0,40}[.!?]",
+        r"(?<!\s)\s+([,.;!?])",
+        r"\s+",
     )
     for good in linear_patterns:
         assert not _find_regex_redos_hazards(good), f"False positive on linear pattern {good!r}"
@@ -1045,6 +1064,15 @@ def test_qa_cut2_split_unique_audio_slice_no_lipsync_stretch_long_id_and_redos()
         assert _scrub_prose_framing(scrubbed_framing) == scrubbed_framing
         assert _scrub_prose_body_crops(scrubbed_crops) == scrubbed_crops
 
+    # Long whitespace runs (with and without trailing punctuation) keep exact outputs through the
+    # run-anchored inline space-before-punctuation scrub.
+    long_ws = " " * 5000
+    assert _scrub_prose_body_crops("a" + long_ws + "b") == "A b"
+    assert _scrub_prose_body_crops("a" + long_ws + ", b" + long_ws + "!") == "A, b!"
+    assert _scrub_prose_body_crops("a \t\n ; b .") == "A; b."
+    assert _scrub_prose_framing("Wide shot: rain" + long_ws + ". Close-up: eyes" + long_ws) == (
+        "Rain. Eyes"
+    )
     # Repeated framing-lead sentences exercise the O(1) possessive guard path cleanly.
     repeated_leads = "Wide shot: neon rain falls. " * 250
     cleaned_leads = _scrub_prose_framing(repeated_leads)

@@ -305,7 +305,9 @@ def _scrub_prose_body_crops(text: str) -> str:
     out = _PROSE_BODY_CROP_RE.sub("", text)
     if "collarbone" in out.lower():
         out = _PROSE_COLLARBONE_CROP_RE.sub("", out)
-    out = re.sub(r"\s+([,.;!?])", r"\1", out)
+    # ``(?<!\s)`` anchors each attempt at the start of a whitespace run, so a long run that is
+    # not followed by punctuation is scanned once (O(n)) instead of once per start (O(n^2)).
+    out = re.sub(r"(?<!\s)\s+([,.;!?])", r"\1", out)
     out = _MULTI_SPACE_RE.sub(" ", out).strip(" ,;:-")
     return _SENTENCE_CAP_RE.sub(lambda m: m.group(1) + m.group(2).upper(), out)
 
