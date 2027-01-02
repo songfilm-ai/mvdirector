@@ -1286,6 +1286,32 @@
           ],
           "default": null,
           "title": "Mood Mismatch"
+        },
+        "actor_contact": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Two or more characters make physical contact (hugging, grabbing, handoffs, spilling onto another person) in a single take.",
+          "title": "Actor Contact"
+        },
+        "state_change": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A visible mid-shot physical state change (spill, shatter, garment removal/addition) occurs inside the take.",
+          "title": "State Change"
         }
       },
       "required": [

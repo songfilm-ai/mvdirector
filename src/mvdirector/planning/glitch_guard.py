@@ -480,7 +480,8 @@ Rules:
 4. For each rewritten shot, include an optional 'motion_facts' object reporting truthfully what
    YOUR rewritten still_prompt and motion_prompt stage (people_visible, action_zone,
    hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks,
-   complex_prop_or_timing).
+   complex_prop_or_timing, liquid_or_multi_stage, static_prop_moves, doorway_parallax,
+   mood_mismatch, actor_contact, state_change).
 5. Return a JSON object with a 'shots' list containing one entry per input shot with its exact 'id',
    updated 'still_prompt', updated 'motion_prompt', and optional 'motion_facts'."""
 

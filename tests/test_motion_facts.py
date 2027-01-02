@@ -583,3 +583,91 @@ def test_travel_fact_bypass_logs_disagreement_without_altering_behavior(
     _apply_stationary_lipsync_constraint(clean_shot, prompt_event_sink=events.append)
     assert prompts.get_travel_fact_disagreement_count() == 1
     assert len(events) == 1
+
+
+# --- SF-222: actor_contact & state_change typed facts -----------------------------------------
+
+
+def test_actor_contact_and_state_change_round_trip_and_strict_validation() -> None:
+    from pydantic import ValidationError
+
+    fp = shot_prose_fingerprint("Two dancers at a cafe table.", "She hands him a jacket.")
+    facts = MotionFacts(prose_hash=fp, actor_contact=True, state_change=False)
+    spec = ShotSpec(
+        still_scene="Two dancers at a cafe table.",
+        motion_action="She hands him a jacket.",
+        motion_facts=facts,
+    )
+    dumped = spec.model_dump(mode="json")
+    assert dumped["motion_facts"] == {
+        "prose_hash": fp,
+        "actor_contact": True,
+        "state_change": False,
+    }
+    assert ShotSpec.model_validate(dumped) == spec
+
+    # Unset fields stay omitted so existing serialized manifests stay compact.
+    minimal = MotionFacts(prose_hash=fp).model_dump(mode="json")
+    assert "actor_contact" not in minimal
+    assert "state_change" not in minimal
+
+    # StrictModel must reject non-boolean values on both fields.
+    for field in ("actor_contact", "state_change"):
+        for bad in ("true", "false", 1, 0, ["yes"]):
+            with pytest.raises(ValidationError):
+                MotionFacts.model_validate({"prose_hash": fp, field: bad})
+
+
+def test_reply_tolerates_and_stamps_actor_contact_and_state_change() -> None:
+    reply = MotionFactsReply.model_validate({"actor_contact": "true", "state_change": "FALSE"})
+    assert reply.actor_contact is True
+    assert reply.state_change is False
+    facts = reply.to_facts("Scene A", "Action B")
+    assert facts is not None
+    assert facts.actor_contact is True
+    assert facts.state_change is False
+    assert facts.prose_hash == shot_prose_fingerprint("Scene A", "Action B")
+
+    malformed = MotionFactsReply.model_validate({"actor_contact": "maybe", "state_change": 2})
+    assert malformed.actor_contact is None
+    assert malformed.state_change is None
+    assert malformed.to_facts("Scene A", "Action B") is None
+
+
+def test_apply_creative_and_prompt_instructions_cover_actor_contact_and_state_change() -> None:
+    shot = _shot(still="", motion="")
+    creative = planner.ShotCreative(
+        id="s001",
+        type=ShotType.PERFORMANCE,
+        setting="Stage",
+        framing=Framing.MEDIUM,
+        still_scene="Two performers stand by a rain-slicked curb.",
+        motion_action="One helps the other off with an overcoat.",
+        motion_facts={"actor_contact": True, "state_change": True},
+    )
+    bible = VisualBible(style="35mm", settings=[SetDesign(name="Stage", description="street")])
+    planner._apply_creative(shot, creative, bible)
+    facts = current_motion_facts(shot.spec)
+    assert facts is not None
+    assert facts.actor_contact is True
+    assert facts.state_change is True
+
+    # Prompt instructions advertise both fields to planners and rewriters.
+    for text in (
+        prompts.SHOTS_SYSTEM,
+        prompts.VISUAL_SHOTS_SYSTEM,
+        prompts.REWRITE_SYSTEM,
+        prompts.REWRITE_CLEAN_SLATE_SYSTEM,
+    ):
+        assert "actor_contact" in text
+        assert "state_change" in text
+
+    # Committed schema exposes both fields on MotionFacts.
+    import json
+    from pathlib import Path
+
+    schema_path = Path(__file__).resolve().parent.parent / "schemas" / "manifest.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    mf_props = schema["$defs"]["MotionFacts"]["properties"]
+    assert "actor_contact" in mf_props
+    assert "state_change" in mf_props

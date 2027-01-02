@@ -228,7 +228,7 @@ Hard ShotSpec rules:
    none|darken|brighten|strobe|moving_source, expected_open_mouth, expected_oscillation,
    expected_extra_faces, ensemble_stage, inhabited_background: false for solitary beats in communal
    sets, true for soft-focus background figures on non-close-up narrative/establishing shots), and
-   truthful motion_facts.
+   truthful motion_facts (incl. actor_contact, state_change).
 9. Instrument Grounding: match present_stems/absent_stems — omit drumming when drums are absent,
    keep silent-band breakdowns vocal/atmospheric, reserve percussion peaks for active drums.
 
@@ -253,7 +253,7 @@ distinct physical hero objects in focal_objects
 (omit characters, wardrobe, architecture, lighting). Populate contains_people, subject_locomotion
 (stationary|in_place|traveling), lighting_change (none|darken|brighten|strobe|moving_source),
 optional expected_open_mouth/expected_oscillation/expected_extra_faces/ensemble_stage hints when
-relevant, and truthful motion_facts for the prose you wrote.
+relevant, and truthful motion_facts (incl. actor_contact, state_change) for the prose you wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -313,7 +313,8 @@ RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose
 - When returning still_scene or motion_action, also return motion_facts reporting truthfully what
   the rewritten prose stages (people_visible, action_zone, hands_in_frame, head_moves,
   rhythmic_gesture, travel: none|in_place|travels, speaks, complex_prop_or_timing,
-  liquid_or_multi_stage, static_prop_moves, doorway_parallax, mood_mismatch).
+  liquid_or_multi_stage, static_prop_moves, doorway_parallax, mood_mismatch, actor_contact,
+  state_change).
 Return strictly valid JSON matching the requested schema."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
@@ -327,7 +328,8 @@ closed-mouth directives on active lip-sync shots (use concrete dynamic pose verb
 and open-eyed grounded upper-body rhythm on upbeat lip-sync shots), and include motion_facts
 truthfully describing the rewritten prose (people_visible, action_zone, hands_in_frame, head_moves,
 rhythmic_gesture, travel: none|in_place|travels, speaks, complex_prop_or_timing,
-liquid_or_multi_stage, static_prop_moves, doorway_parallax, mood_mismatch).
+liquid_or_multi_stage, static_prop_moves, doorway_parallax, mood_mismatch, actor_contact,
+state_change).
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
