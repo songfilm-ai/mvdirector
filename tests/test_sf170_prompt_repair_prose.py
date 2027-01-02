@@ -384,6 +384,26 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "Young dancer close-up of hands gripping the rail.",
             "Young dancer, hands gripping the rail.",
         ),
+        (
+            "The guitarist plays, Maya close-up of his hands.",
+            "The guitarist plays, Maya, his hands.",
+        ),
+        (
+            "He watches (Maya close-up, eyes shut).",
+            "He watches (Maya, eyes shut).",
+        ),
+        (
+            "He watches (Maya close-up of hands).",
+            "He watches (Maya, hands).",
+        ),
+        (
+            "Elena watches (the singer close-up, eyes shut).",
+            "Elena watches (the singer, eyes shut).",
+        ),
+        (
+            "(Sweeping wide shot of the coast)",
+            "(the coast)",
+        ),
     ],
 )
 def test_strip_still_trespass_eliminates_orphaned_modifier_of_seams(

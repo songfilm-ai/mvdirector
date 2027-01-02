@@ -445,30 +445,33 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
             # Rule B: framing sits directly at clause, comma, or parenthetical start.
             del_start = m_start
             consume_of = has_of
-        elif (
-            after_open_paren and len(seg_tokens) <= 2 and (has_of or has_delim or in_closing_paren)
-        ):
-            # Rule C: standalone parenthetical framing note like "(dramatic medium shot)".
-            del_start = seg_tokens[0][0]
-            consume_of = has_of
-        elif has_of:
-            # Rule D: segment-initial leading modifier(s) before "<framing> of" (1 bare modifier,
-            # "a/an <mod>", or "<mod> angle"). Longer/subject prefixes are preserved intact.
+        else:
+            first_raw = seg_tokens[0][2]
+            first_core = _tok_core(first_raw)
+            at_clause_open = not text[clause_start:seg_start].strip(" \t(\"'")
+            mid_clause_proper_noun = not at_clause_open and first_raw[:1].isupper()
             is_short_lead = (
-                len(seg_tokens) == 1 and not _tok_core(seg_tokens[0][2]).endswith(("'s", "\u2019s"))
+                len(seg_tokens) == 1
+                and not mid_clause_proper_noun
+                and not first_core.endswith(("'s", "\u2019s"))
             ) or (
                 len(seg_tokens) == 2
-                and (
-                    _tok_core(seg_tokens[0][2]) in ("a", "an")
-                    or _tok_core(seg_tokens[1][2]) == "angle"
-                )
+                and (first_core in ("a", "an") or _tok_core(seg_tokens[1][2]) == "angle")
             )
-            if is_short_lead:
+            if after_open_paren and is_short_lead and (has_of or has_delim or in_closing_paren):
+                # Rule C: standalone parenthetical framing note like "(dramatic medium shot)".
                 del_start = seg_tokens[0][0]
-                consume_of = True
-            else:
-                mid_clause_of_comma = True
-        # Rule E (implicit): preserve all preceding subjects, names, and verbs intact.
+                consume_of = has_of
+            elif has_of:
+                # Rule D: segment-initial leading modifier(s) before "<framing> of" (1 bare
+                # modifier, "a/an <mod>", or "<mod> angle"). Longer/subject prefixes and
+                # mid-clause proper nouns are preserved intact.
+                if is_short_lead:
+                    del_start = seg_tokens[0][0]
+                    consume_of = True
+                else:
+                    mid_clause_of_comma = True
+            # Rule E (implicit): preserve all preceding subjects, names, and verbs intact.
 
     # 4. Splice cleanly, repairing punctuation seams and sentence-initial capitalization.
     if mid_clause_of_comma:
