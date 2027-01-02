@@ -484,12 +484,66 @@ def test_genuine_dangling_articles_and_broken_joins_still_flagged_and_cleaned(
             "His eyes, tears fall.",
         ),
         (
+            "In the close-up of her face, she smiles.",
+            "Her face, she smiles.",
+        ),
+        (
+            "The singer in the close-up of the poster smiles.",
+            "The singer in the of the poster smiles.",
+        ),
+        (
             "Maya whispers (in a close-up of her lips) softly.",
             "Maya whispers (her lips) softly.",
         ),
         (
             "Elena pauses \u2014 in a close-up of her hands.",
             "Elena pauses \u2014 her hands.",
+        ),
+        # Attributive framing modifiers before a head noun must keep "<prep> <article>".
+        (
+            "Maya sings into a close-up mic.",
+            "Maya sings into a mic.",
+        ),
+        (
+            "She sits in the close-up booth, waiting.",
+            "She sits in the booth, waiting.",
+        ),
+        (
+            "He stares at a wide shot poster on the wall.",
+            "He stares at a poster on the wall.",
+        ),
+        (
+            "The photographer in a close-up lens reflection smiles.",
+            "The photographer in a lens reflection smiles.",
+        ),
+        (
+            "She sings to the close-up camera.",
+            "She sings to the camera.",
+        ),
+        (
+            "He points at a medium shot monitor.",
+            "He points at a monitor.",
+        ),
+        (
+            "Under the extreme close-up lamp, she reads.",
+            "Under the lamp, she reads.",
+        ),
+        # Phrase-ending prepositional wrappers (delimiter or following preposition) still strip.
+        (
+            "Maya runs in a wide shot across the bridge.",
+            "Maya runs across the bridge.",
+        ),
+        (
+            "Framed in a tight close-up, Maya whispers.",
+            "Maya whispers.",
+        ),
+        (
+            "In a wide shot, the city glows.",
+            "The city glows.",
+        ),
+        (
+            "Maya, in the wide shot, runs.",
+            "Maya, runs.",
         ),
         # Non-in/inside prepositions with direct article + framing + of keep the preposition.
         (

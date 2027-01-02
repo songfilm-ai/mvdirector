@@ -432,24 +432,39 @@ def _strip_one_framing_match(text: str, match: re.Match[str]) -> str:
                 )
                 if has_of:
                     if prev_core in ("in", "inside") or intro_idx is not None:
+                        if intro_idx is None and prep_idx > 0 and art_core == "the":
+                            del_start = m_start
+                            consume_of = False
+                        else:
+                            del_start = (
+                                seg_tokens[intro_idx][0]
+                                if intro_idx is not None
+                                else seg_tokens[prep_idx][0]
+                            )
+                            if del_start > seg_start:
+                                mid_clause_of_comma = True
+                            else:
+                                consume_of = True
+                    else:
+                        del_start = seg_tokens[art_idx][0]
+                        consume_of = True
+                else:
+                    ends_phrase = (
+                        after_r >= n
+                        or text[after_r] in ",;:.!?)\u2014\u2013"
+                        or (
+                            word_after is not None
+                            and _tok_core(word_after[2]) in _CLAUSE_PREPOSITIONS
+                        )
+                    )
+                    if ends_phrase:
                         del_start = (
                             seg_tokens[intro_idx][0]
                             if intro_idx is not None
                             else seg_tokens[prep_idx][0]
                         )
-                        if del_start > seg_start:
-                            mid_clause_of_comma = True
-                        else:
-                            consume_of = True
                     else:
-                        del_start = seg_tokens[art_idx][0]
-                        consume_of = True
-                else:
-                    del_start = (
-                        seg_tokens[intro_idx][0]
-                        if intro_idx is not None
-                        else seg_tokens[prep_idx][0]
-                    )
+                        del_start = m_start
                 rule_a_matched = True
             elif has_of and art_core in ("a", "an"):
                 del_start = seg_tokens[art_idx][0]
