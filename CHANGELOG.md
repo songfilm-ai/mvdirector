@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.20.1] - 2027-01-02
+
+Patch release: a deterministic ReDoS linearity check replaces a flaky wall-clock timing test, and two quadratic-time prose scrubs in the prompt renderer become linear (SF-214). There are no API, configuration or manifest changes, and compiled prompts are unchanged.
+
+### Fixed
+
+- **Deterministic ReDoS linearity check** (#346, SF-214): `tests/test_cut2_one_way_spec.py` no longer compares wall-clock timings (`time.perf_counter()` ratios), which failed intermittently on loaded CI runners. It now audits the parsed regex AST of every pattern used by `_scrub_prose_framing` and `_scrub_prose_body_crops`, rejecting nested unbounded quantifiers, alternations or backreferences inside unbounded repeats, adjacent overlapping unbounded quantifiers, wildcards inside repeating groups and deep bounded-repeat nesting. Self-tests prove that classic catastrophic patterns such as `(a+)+$` are caught. The functional checks on long adversarial inputs (exact prose preservation, framing removal, idempotence) are kept.
+- **Space-before-punctuation scrub in `_scrub_prose_body_crops`** (#346, SF-214): the whitespace-before-punctuation cleanup (`\s+([,.;!?])`) was retried from every position inside a long whitespace run not followed by punctuation, taking O(n²) time. It now starts only at the beginning of a run (`(?<!\s)\s+([,.;!?])`), so it is O(n), with identical output.
+- **Possessive guard in `_scrub_prose_framing`** (#346, SF-214): the check that keeps possessive anatomy ("His head and shoulders …") at a framing-lead match re-scanned the whole prefix of the prompt on every match, taking O(n²) time on prompts with many framing leads. It now looks at a bounded window just before the match, with identical output.
+
 ## [2.20.0] - 2027-01-02
 
 Minor release: bounded Mix Mode mux disk footprint with ENOSPC recovery (SF-176); per-clip Mix Mode motion, camera moves and populated lighting/palette (SF-171); solo close-up cast hygiene, affirmative prompt templates, `POSE_MISMATCH` escalation and rhythmic lip-sync direction (SF-29); typed `inhabited_background` for populated venues (SF-111); upload style-domain checks and post-paste reference QC provenance (SF-135); and prompt-repair fixes for dotted abbreviations and framing seams (SF-170).
