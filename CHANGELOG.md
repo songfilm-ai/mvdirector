@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Mix assembly disk hooks** (#336, SF-176): `api.assemble()` and `mix_assemble.assemble_mix()` accept `reclaim_disk` (a callback given the bytes still needed, called when free space is tight) and `prune_segments_after_mux` (delete this run's rendered chapter segments and their stamps after a successful mux). Both are off by default, and only Mix Mode uses them.
+
+### Fixed
+
+- **Mix mux disk footprint** (#336, SF-176): before the final mux, free space is checked against the estimated output. With at least 2.5× headroom the mux uses `+faststart`. Between 1.15× and 2.5× it calls `reclaim_disk` if given, and if space is still tight, writes a single-pass MP4 without `+faststart`, avoiding the second full rewrite. Below 1.15× it raises `MediaToolError` before `ffmpeg` starts, leaving no partial files.
+- **Mid-mux ENOSPC** (#336): a `+faststart` mux that runs out of space (`errno` 28, "No space left on device" or FFmpeg error -28, including chained causes) calls `reclaim_disk` if given and retries once in single-pass mode instead of failing with a generic error.
+- **Orphan `.part.mp4` cleanup** (#336): stale mux parts from crashed runs are removed, but parts owned by another process (or legacy unowned parts) are only removed after 10 minutes without a write. This protects muxes running in other containers on a shared volume.
+
 ## [2.19.0] - 2027-01-01
 
 Minor release: Mix Mode `visual_pacing` modes and an 8 s default loop clip (SF-178); compact, typed character prompts for reference-conditioned shots (SF-131); style-aware turnarounds, A/B candidate variety and explicit sheet layouts (SF-134, SF-133, SF-146); new deterministic QC for full-bleed borders and mid-clip dissolves (SF-120, SF-29); and lip-sync staging, vocal-effort and Vision QC direction-beat refinements (SF-128, SF-145, SF-28, SF-127).
