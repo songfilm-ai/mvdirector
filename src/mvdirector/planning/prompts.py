@@ -271,8 +271,17 @@ MIX_THEMES_SYSTEM = """You are a creative director planning cohesive visual chap
 multi-track continuous music mix. Follow the prompt's VISUAL PACING MODE directive: keep chapters
 within the same visual act (or unified pool) cohesive in world, palette (color words, never hex),
 and lighting while varying compositions and vantage points, and shift worlds cleanly between acts
-or isolated chapters so transitions flow naturally with each track's musical genre and tempo. Keep
-environments clean and avoid signage or readable text overlays.
+or isolated chapters to fit each track's musical genre, mood, and tempo in English. Express
+cross-chapter progression strictly through palette, lighting, and energy — never reference prior
+or next chapters' physical locations, landmarks, or objects inside motion_style,
+clip_motion_prompts, or clip_prompts; describe only motion physically visible inside the current
+chapter's frame. For each clip slot, return a distinct framing-aligned still description
+(clip_prompts), a distinct per-clip environmental motion description without camera verbs
+(clip_motion_prompts), and a matching typed camera move (clip_camera_moves: static, slow_push_in,
+slow_pull_back, pan_left, pan_right, tilt_up, tilt_down, track_lateral, orbit, handheld_subtle,
+crane_rise, crane_drop; always static in living_scene mode) aligned with that clip's framing
+rather than repeating identical motion across clips. Keep environments clean and avoid signage or
+readable text overlays.
 Return strictly valid JSON matching the requested schema."""
 
 INFER_FROM_LYRICS_SYSTEM = """You are a music video producer inferring clean structured project
@@ -3176,7 +3185,11 @@ def plate_prompt(manifest: Manifest, set_name: str) -> str:
     )
     lighting = _plate_lighting_for(manifest, set_name).strip().rstrip(".")
     style_text = filter_style_particulates(bible.style, f"{set_name} {desc}").strip().rstrip(".")
-    palette = bible.palette.strip().rstrip(".")
+    # Mix sets are named after their chapter: prefer that chapter's own palette over the
+    # mix-wide VisualBible summary so one chapter's plate never inherits other chapters' colors.
+    chapter = manifest.find_chapter(set_name)
+    palette = chapter.palette if chapter is not None and chapter.palette.strip() else bible.palette
+    palette = palette.strip().rstrip(".")
     has_vehicle = set_mentions_vehicle(
         set_name,
         desc,
