@@ -71,6 +71,8 @@ Pass `background: false` on any async tool when you want to run synchronously (f
 | **Generate, Review & Export** | `mvd_generate`, `mvd_upscale`, `mvd_approve`, `mvd_reject`, `mvd_assemble`, `mvd_clean` |
 | **Async Job Control** | `mvd_task_status`, `mvd_task_stop` |
 
+`mvd_lock_reference` accepts an optional `layout` (`row`, `grid`, `columns`, `headless_3panel`, `auto`; since v2.19.0) that overrides the candidate's recorded layout and `reference.layout`, and returns the effective `layout`.
+
 ## Bundled Agent Guides
 
 The server exposes two Markdown guides as MCP resources that MCP-capable agents can read via `resources/read`:
