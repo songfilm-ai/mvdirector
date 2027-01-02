@@ -2,9 +2,9 @@
 
 How the lip-synced music video pipeline works, how its code is organized, and how to change it.
 
-Version 2.20.1 (Stable Release, Manifest Schema v2). Updated January 2027\.
+Version 2.21.0 (Stable Release, Manifest Schema v2). Updated January 2027\.
 
-> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, [Pipeline, Assets, Quality Checks & Review](docs/pipeline-and-qc.md) for full v2.20.1 feature coverage, and [Architecture, System Internals & Development](docs/architecture.md) for the layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
+> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, [Pipeline, Assets, Quality Checks & Review](docs/pipeline-and-qc.md) for full v2.21.0 feature coverage, and [Architecture, System Internals & Development](docs/architecture.md) for the layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
 
 # **Summary**
 
@@ -22,7 +22,7 @@ Four design decisions shape the rest of the system:
 
 ## **Verification status**
 
-`mvdirector` `v2.20.1` is a **stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
+`mvdirector` `v2.21.0` is a **stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
 
 In addition, the repository includes an extensive automated test suite (`pytest`, `ruff`, `mypy`, JSON Schema checks, and security/QA regressions) covering full-pipeline execution against a fake ComfyUI server with real `ffmpeg`, socket-level tests against a fake multi-protocol LLM server (OpenAI, Ollama, Gemini), MCP server transport and security boundaries, and ComfyUI version-agnostic HTTP/workflow parsing. Default QC thresholds remain starting points that should be calibrated on your own labeled clips (`mvd calibrate`), and singing lip-sync quality depends on the ComfyUI video/lip-sync model you choose (for tight singing mouth sync, pair your workflow with a dedicated audio-conditioned lip-sync model).
 
