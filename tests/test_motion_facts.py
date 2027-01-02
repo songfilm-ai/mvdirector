@@ -583,3 +583,177 @@ def test_travel_fact_bypass_logs_disagreement_without_altering_behavior(
     _apply_stationary_lipsync_constraint(clean_shot, prompt_event_sink=events.append)
     assert prompts.get_travel_fact_disagreement_count() == 1
     assert len(events) == 1
+
+
+# --- SF-222: actor_contact & state_change typed facts -----------------------------------------
+
+
+def test_actor_contact_and_state_change_round_trip_and_strict_validation() -> None:
+    from pydantic import ValidationError
+
+    fp = shot_prose_fingerprint("Two dancers at a cafe table.", "She hands him a jacket.")
+    facts = MotionFacts(prose_hash=fp, actor_contact=True, state_change=False)
+    spec = ShotSpec(
+        still_scene="Two dancers at a cafe table.",
+        motion_action="She hands him a jacket.",
+        motion_facts=facts,
+    )
+    dumped = spec.model_dump(mode="json")
+    assert dumped["motion_facts"] == {
+        "prose_hash": fp,
+        "actor_contact": True,
+        "state_change": False,
+    }
+    assert ShotSpec.model_validate(dumped) == spec
+
+    # Unset fields stay omitted so existing serialized manifests stay compact.
+    minimal = MotionFacts(prose_hash=fp).model_dump(mode="json")
+    assert "actor_contact" not in minimal
+    assert "state_change" not in minimal
+
+    # StrictModel must reject non-boolean values on both fields.
+    for field in ("actor_contact", "state_change"):
+        for bad in ("true", "false", 1, 0, ["yes"]):
+            with pytest.raises(ValidationError):
+                MotionFacts.model_validate({"prose_hash": fp, field: bad})
+
+
+def test_reply_tolerates_and_stamps_actor_contact_and_state_change() -> None:
+    reply = MotionFactsReply.model_validate({"actor_contact": "true", "state_change": "FALSE"})
+    assert reply.actor_contact is True
+    assert reply.state_change is False
+    facts = reply.to_facts("Scene A", "Action B")
+    assert facts is not None
+    assert facts.actor_contact is True
+    assert facts.state_change is False
+    assert facts.prose_hash == shot_prose_fingerprint("Scene A", "Action B")
+
+    malformed = MotionFactsReply.model_validate({"actor_contact": "maybe", "state_change": 2})
+    assert malformed.actor_contact is None
+    assert malformed.state_change is None
+    assert malformed.to_facts("Scene A", "Action B") is None
+
+
+def test_apply_creative_and_prompt_instructions_cover_actor_contact_and_state_change() -> None:
+    shot = _shot(still="", motion="")
+    creative = planner.ShotCreative(
+        id="s001",
+        type=ShotType.PERFORMANCE,
+        setting="Stage",
+        framing=Framing.MEDIUM,
+        still_scene="Two performers stand by a rain-slicked curb.",
+        motion_action="One helps the other off with an overcoat.",
+        motion_facts={"actor_contact": True, "state_change": True},
+    )
+    bible = VisualBible(style="35mm", settings=[SetDesign(name="Stage", description="street")])
+    planner._apply_creative(shot, creative, bible)
+    facts = current_motion_facts(shot.spec)
+    assert facts is not None
+    assert facts.actor_contact is True
+    assert facts.state_change is True
+
+    # Prompt instructions advertise both fields to planners and rewriters.
+    from mvdirector.planning import glitch_guard
+
+    for text in (
+        prompts.SHOTS_SYSTEM,
+        prompts.VISUAL_SHOTS_SYSTEM,
+        prompts.REWRITE_SYSTEM,
+        prompts.REWRITE_CLEAN_SLATE_SYSTEM,
+        glitch_guard._GLITCH_REWRITE_SYSTEM,
+    ):
+        assert "actor_contact" in text
+        assert "state_change" in text
+
+    # 1:1 parity between MotionFacts and MotionFactsReply (and all rewrite prompts list every fact).
+    reply_fields = set(MotionFactsReply.model_fields)
+    assert set(MotionFacts.model_fields) - {"prose_hash"} == reply_fields
+    for rewrite_prompt in (
+        prompts.REWRITE_SYSTEM,
+        prompts.REWRITE_CLEAN_SLATE_SYSTEM,
+        glitch_guard._GLITCH_REWRITE_SYSTEM,
+    ):
+        missing = sorted(field for field in reply_fields if field not in rewrite_prompt)
+        assert not missing, f"Rewrite prompt missing MotionFactsReply fields: {missing}"
+
+    # Committed schema exposes both fields on MotionFacts.
+    import json
+    from pathlib import Path
+
+    schema_path = Path(__file__).resolve().parent.parent / "schemas" / "manifest.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    mf_props = schema["$defs"]["MotionFacts"]["properties"]
+    assert "actor_contact" in mf_props
+    assert "state_change" in mf_props
+
+
+def test_shot_prose_fingerprint_and_to_facts_tolerate_unpaired_surrogates() -> None:
+    fp = shot_prose_fingerprint("Broken \ud800 surrogate", "She hands him a jacket.")
+    assert len(fp) == 16
+    facts = MotionFactsReply(actor_contact=True, state_change=False).to_facts(
+        "Broken \ud800 surrogate", "She hands him a jacket."
+    )
+    assert facts is not None
+    assert facts.prose_hash == fp
+    assert facts.actor_contact is True
+    assert facts.state_change is False
+
+
+def test_glitch_rewrite_stamps_actor_contact_and_state_change_against_sanitized_prose() -> None:
+    from mvdirector.planning.glitch_guard import GlitchFinding
+
+    shot = _shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still="Two friends stand by a cafe window.",
+        motion="She whips the camera 360 degrees around the room.",
+    )
+    findings = [
+        GlitchFinding(
+            shot_id=shot.id,
+            field="motion_prompt",
+            rule_id="unreliable_camera_move",
+            matched="whips the camera 360",
+            reason="Unreliable camera move.",
+            rewrite_guidance="Use one steady motion beat.",
+        )
+    ]
+    sanitizing_llm = _StubLLM(
+        {
+            "shots": [
+                {
+                    "id": shot.id,
+                    "still_prompt": shot.still_prompt,
+                    # Control/zero-width chars stripped by ShotSpec._clean_prose.
+                    "motion_prompt": "She pauses\x00 and\u200b sets the cup down calmly.",
+                    "motion_facts": {"actor_contact": False, "state_change": True},
+                }
+            ]
+        }
+    )
+    rewritten = rewrite_flagged_shots([(shot, findings)], sanitizing_llm)  # type: ignore[arg-type]
+    assert rewritten == [shot.id]
+    facts = current_motion_facts(shot.spec)
+    assert facts is not None
+    assert facts.actor_contact is False
+    assert facts.state_change is True
+
+    # Prose longer than 480 chars (bounded by ShotSpec._clean_prose) must also stay fresh.
+    overlong_llm = _StubLLM(
+        {
+            "shots": [
+                {
+                    "id": shot.id,
+                    "still_prompt": shot.still_prompt,
+                    "motion_prompt": "She slowly steadies the cup on the counter. " * 15,
+                    "motion_facts": {"actor_contact": False, "state_change": False},
+                }
+            ]
+        }
+    )
+    rewritten_long = rewrite_flagged_shots([(shot, findings)], overlong_llm)  # type: ignore[arg-type]
+    assert rewritten_long == [shot.id]
+    facts_long = current_motion_facts(shot.spec)
+    assert facts_long is not None
+    assert facts_long.actor_contact is False
+    assert facts_long.state_change is False

@@ -480,7 +480,8 @@ Rules:
 4. For each rewritten shot, include an optional 'motion_facts' object reporting truthfully what
    YOUR rewritten still_prompt and motion_prompt stage (people_visible, action_zone,
    hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks,
-   complex_prop_or_timing).
+   complex_prop_or_timing, liquid_or_multi_stage, static_prop_moves, doorway_parallax,
+   mood_mismatch, actor_contact, state_change).
 5. Return a JSON object with a 'shots' list containing one entry per input shot with its exact 'id',
    updated 'still_prompt', updated 'motion_prompt', and optional 'motion_facts'."""
 
@@ -1029,23 +1030,13 @@ def rewrite_flagged_shots(
                     if parsed_mv is not None:
                         spec_updates["camera_move"] = parsed_mv
             if spec_updates:
-                new_still = str(
-                    spec_updates.get(
-                        "still_scene",
-                        shot.spec.still_scene if shot.spec is not None else shot.still_prompt,
-                    )
-                )
-                new_motion = str(
-                    spec_updates.get(
-                        "motion_action",
-                        shot.spec.motion_action if shot.spec is not None else shot.motion_prompt,
-                    )
-                )
+                updated_spec = update_shot_spec(shot, **spec_updates)
                 if item.motion_facts is not None:
-                    stamped = item.motion_facts.to_facts(new_still, new_motion)
+                    stamped = item.motion_facts.to_facts(
+                        updated_spec.still_scene, updated_spec.motion_action
+                    )
                     if stamped is not None:
-                        spec_updates["motion_facts"] = stamped
-                update_shot_spec(shot, **spec_updates)
+                        update_shot_spec(shot, motion_facts=stamped)
                 rewritten_ids.append(shot.id)
     return rewritten_ids
 

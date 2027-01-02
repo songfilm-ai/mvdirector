@@ -2007,7 +2007,7 @@ class SubjectTravel(str, Enum):
 def shot_prose_fingerprint(still_scene: str, motion_action: str) -> str:
     """Stable fingerprint of the prose that ``MotionFacts`` describe (whitespace/case-folded)."""
     norm = "\x1f".join(" ".join((t or "").split()).casefold() for t in (still_scene, motion_action))
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 class MotionFacts(StrictModel):
@@ -2053,6 +2053,20 @@ class MotionFacts(StrictModel):
     static_prop_moves: bool | None = None
     doorway_parallax: bool | None = None
     mood_mismatch: bool | None = None
+    actor_contact: bool | None = Field(
+        default=None,
+        description=(
+            "Two or more characters make physical contact (hugging, grabbing, handoffs, "
+            "spilling onto another person) in a single take."
+        ),
+    )
+    state_change: bool | None = Field(
+        default=None,
+        description=(
+            "A visible mid-shot physical state change (spill, shatter, garment removal/addition) "
+            "occurs inside the take."
+        ),
+    )
 
     @field_validator(
         "people_visible",
@@ -2065,6 +2079,8 @@ class MotionFacts(StrictModel):
         "static_prop_moves",
         "doorway_parallax",
         "mood_mismatch",
+        "actor_contact",
+        "state_change",
         mode="before",
     )
     @classmethod

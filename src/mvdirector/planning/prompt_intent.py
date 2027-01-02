@@ -296,6 +296,20 @@ class MotionFactsReply(BaseModel):
         default=None,
         description="true if shot mood/expression contradicts the section's declared tone.",
     )
+    actor_contact: bool | None = Field(
+        default=None,
+        description=(
+            "true if two or more characters make physical contact (hugging, kissing, grabbing, "
+            "fighting, handoffs, or spilling onto another person) in one take."
+        ),
+    )
+    state_change: bool | None = Field(
+        default=None,
+        description=(
+            "true if a visible mid-shot state change (spill, shatter, breaking, or putting on / "
+            "removing a garment) occurs inside the take."
+        ),
+    )
 
     @field_validator(
         "people_visible",
@@ -308,6 +322,8 @@ class MotionFactsReply(BaseModel):
         "static_prop_moves",
         "doorway_parallax",
         "mood_mismatch",
+        "actor_contact",
+        "state_change",
         mode="before",
     )
     @classmethod
